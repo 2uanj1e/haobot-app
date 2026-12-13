@@ -22,3 +22,6 @@ haobot-backup-*.tar.gz
 .idea/
 .vscode/
 *.swp
+
+# Local build caches, simulator data and walkthrough screenshots
+/.cache/

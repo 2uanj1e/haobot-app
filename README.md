@@ -23,6 +23,44 @@
 - 一台常开的 Linux 机器或 NAS，模组插在它的 USB 口上，由 USB 供电。
 - 只用语音和短信，不用 SIM 卡的流量。
 
+## 从零构建
+
+需要 macOS、Go 1.25 以上、带 iOS 18 SDK 和 Swift 6 的 Xcode（作者用 Xcode 27）。在 Mac 上用 USB 直连模组还要 `brew install libusb pkg-config`；只用模拟模组可以不装。
+
+**1. 后端**
+
+```sh
+make build            # 生成 bin/haobot-agent
+go test ./...         # 后端测试
+```
+
+**2. iOS App（模拟器）**
+
+```sh
+handoff-ios/build.sh  # 编译模拟器版本
+handoff-ios/check.sh  # 跑 HandoffKit 测试
+```
+
+**3. 没有硬件时，用模拟模组把后端和 App 一起跑起来**
+
+```sh
+handoff-ios/dev/run-sim.sh          # 两张卡；只要一张卡用 run-sim.sh single
+```
+
+它会在 `127.0.0.1:9191` 起一个带样例短信和通话的后端，并打印一条 `phonehandoff://pair?...` 配对链接。在 Xcode 里把 App 跑到模拟器上，然后用 `xcrun simctl openurl booted '<配对链接>'` 打开这条链接完成配对。只有 Debug 版本允许连 `http://127.0.0.1`。
+
+**4. 装到自己的 iPhone**
+
+1. 在 Xcode → Settings → Apple Accounts 登录 Apple 账号（免费账号也行，7 天要重装一次）。
+2. 新建 `handoff-ios/Config/Local.xcconfig`，写一行 `DEVELOPMENT_TEAM = 你的10位团队编号`。这个文件不会进仓库。
+3. 手机连上 Mac，运行 `handoff-ios/dev/install-device.sh`。
+
+真机配对要求后端用 HTTPS 和域名（例如 `https://phone.example.com`），不接受 IP 地址。配对二维码在后端网页「设置 → 通用 → 手机 App」里生成。
+
+**5. 部署到群晖 NAS**
+
+见 [deploy/README.md](deploy/README.md)：在 Mac 上用 Docker 构建 `linux/amd64` 镜像，拷到 NAS 上用 `docker compose` 启动。
+
 ## 使用须知
 
 只给自己的号码用，不做对外服务；AI 代接不会报验证码、不替你答应任何事。录音前请了解所在地区的法律要求。本项目按 MIT 许可证提供，不附带任何担保。

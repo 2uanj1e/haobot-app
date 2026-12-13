@@ -1,0 +1,35 @@
+# 给 AI 编程助手的说明
+
+这个仓库是 [haobot](https://github.com/f0rmatting/haobot)（MIT）的二次开发版本：Go 后端连接 Quectel EC20 模组收发短信、接打电话，外加一个原生 iOS App。和上游的每一处改动记在 `FORK.md`，改上游文件时同步更新它。
+
+## 目录
+
+- `cmd/haobot-agent/`、`internal/agent/`：后端（Go，SQLite）。
+- `ui/`：网页管理后台（React）。构建产物已提交在 `internal/agent/web/dist/`，Go 构建不需要 Node；改了 `ui/` 才需要 `make ui`（要 pnpm）。
+- `handoff-ios/`：iOS App。`Handoff/` 是 SwiftUI 界面，`HandoffKit/` 是可单测的 Swift 包，`HandoffUITests/` 是 UI 测试，`dev/` 是开发脚本。
+- `deploy/`：群晖 NAS 的 Docker 部署。
+
+## 常用命令
+
+```sh
+make build                       # 后端，产出 bin/haobot-agent
+go test ./...                    # 后端测试
+. scripts/env.sh                 # 把 Go 缓存放进仓库的 .cache/，沙箱里也能编译
+handoff-ios/build.sh             # App 模拟器构建
+handoff-ios/check.sh             # HandoffKit 测试
+handoff-ios/dev/run-sim.sh       # 模拟模组后端 + 样例数据，打印配对链接
+```
+
+`run-sim.sh` 起的后端在 `127.0.0.1:9191`，模拟模组的控制接口在 `127.0.0.1:9192`，可以往里注入短信，例如：
+
+```sh
+curl -d '{"from":"95555","text":"【银行】验证码123456"}' -H 'Content-Type: application/json' http://127.0.0.1:9192/devices/sim0/sms
+```
+
+## 约定
+
+- 不要提交 `.cache/`、`bin/`、`handoff-ios/Config/Local.xcconfig`、数据库、录音、证书和备份（`.gitignore` 已经排除）。
+- 测试和截图只用假号码（如 `138 0000 1001`、`139 0000 0002`）和占位 IMEI（`866000000001001`）。不要把真实号码、短信、域名或内网地址写进代码、测试或文档。
+- 只用语音和短信，不要让模组打开数据连接（不用 SIM 卡流量）。
+- 真机配对只接受 HTTPS 加域名；`http://127.0.0.1` 只在 Debug 版本允许。
+- 界面文案是中文，口语化、简短。

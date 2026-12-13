@@ -1,0 +1,57 @@
+{
+ "rules": {
+  "sms": true,
+  "maskCodes": false,
+  "skipCategories": [],
+  "ringing": false,
+  "missed": true,
+  "summaries": true,
+  "skipCallCategories": [],
+  "skipUrgentToo": false
+ },
+ "callCategories": [
+  "快递外卖",
+  "工作",
+  "家人朋友",
+  "商务合作",
+  "客服通知",
+  "推销广告",
+  "疑似诈骗",
+  "其他"
+ ],
+ "telegram": {
+  "enabled": false,
+  "chatId": "",
+  "proxy": "",
+  "apiBase": "",
+  "hasToken": false,
+  "tokenHint": ""
+ },
+ "feishu": {
+  "enabled": false,
+  "hasUrl": false,
+  "urlHint": "",
+  "hasSecret": false
+ },
+ "dingtalk": {
+  "enabled": false,
+  "hasUrl": false,
+  "urlHint": "",
+  "hasSecret": false
+ },
+ "wecom": {
+  "enabled": false,
+  "hasUrl": false,
+  "urlHint": "",
+  "hasSecret": false
+ },
+ "bark": {
+  "enabled": false,
+  "server": "https://api.day.app",
+  "link": "",
+  "openApp": false,
+  "hasKey": false,
+  "keyHint": "",
+  "hasSecret": false
+ }
+}

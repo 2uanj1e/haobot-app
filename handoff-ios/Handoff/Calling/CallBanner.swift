@@ -1,0 +1,121 @@
+import HandoffKit
+import SwiftUI
+
+extension AppModel {
+    func callCardName(_ cardID: String) -> String? {
+        guard let cards = session.library?.cards, cards.count > 1 else { return nil }
+        return cards.first { $0.id == cardID }?.smsLabel
+    }
+}
+
+struct CallBanner: View {
+    @Environment(AppModel.self) private var model
+    @State private var declining = false
+    let center: CallCenter
+    var insideCall = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let other = center.otherRinging, let cards = model.session.library?.cards, cards.count > 1,
+               let card = cards.first(where: { $0.calls.contains(other) }) {
+                strip { Text("\(card.smsLabel)来电，交给 AI 接") }
+            }
+            if !insideCall {
+                switch center.phase {
+                case let .ringing(cardID, call, _, _):
+                    incoming(cardID, call)
+                case let .elsewhere(id, _):
+                    strip { Text("\(model.callCardName(id) ?? "")在网页上通话中") }
+                case .connecting:
+                    reopen { Text("正在接通…") }
+                case let .active(_, call):
+                    reopen { CallDuration(call: call, prefix: "通话中 ") }
+                case let .assistant(_, call, _):
+                    let name = model.names.name(call.number, server: call.name)
+                    reopen(.assistant) { Text("AI 正在替你接 \(name)") }
+                case let .ended(message) where !model.endedWhileHidden:
+                    strip { Text(model.endMessage(message)) }
+                default: EmptyView()
+                }
+            }
+        }
+    }
+
+    private func incoming(_ cardID: String, _ call: LiveCall) -> some View {
+        let name = model.names.name(call.number, server: call.name)
+        let unavailable = !model.freshStatus || model.isOffline || model.requestingCall
+        return strip {
+            HStack(spacing: 12) {
+                Button {
+                    if center.isRinging(cardID, call) { model.callPage = .phone }
+                } label: {
+                    Text("来电：\(name)")
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityHint("打开来电界面")
+                .accessibilityIdentifier("incoming.banner")
+                Button {
+                    guard !declining else { return }
+                    declining = true
+                    Task {
+                        defer { declining = false }
+                        guard model.freshStatus, !model.isOffline, center.isRinging(cardID, call) else { return }
+                        await center.decline()
+                    }
+                } label: {
+                    bannerIcon("phone.down.fill", color: .red)
+                }
+                .accessibilityLabel("拒接")
+                .accessibilityHint(model.callRules?.rules?.decline == "assistant" ? "交给 AI" : "")
+                .accessibilityIdentifier("incoming.banner.decline")
+                .disabled(unavailable)
+                Button {
+                    if center.isRinging(cardID, call) { model.answer(center) }
+                } label: {
+                    bannerIcon("phone.fill", color: .green)
+                }
+                .accessibilityLabel("接听")
+                .accessibilityIdentifier("incoming.banner.answer")
+                .disabled(unavailable)
+            }
+            .buttonStyle(.plain)
+            .disabled(declining)
+        }
+    }
+
+    private func bannerIcon(_ name: String, color: Color) -> some View {
+        Image(systemName: name)
+            .resizable().scaledToFit()
+            .frame(width: 20, height: 20)
+            .foregroundStyle(.white)
+            .frame(width: 44, height: 44)
+            .background(color, in: Circle())
+    }
+
+    private func reopen<Label: View>(_ page: AppModel.CallPage = .phone, @ViewBuilder _ label: () -> Label) -> some View {
+        Button { model.callPage = page } label: {
+            strip {
+                HStack {
+                    Image(systemName: "phone.fill").foregroundStyle(.green).accessibilityHidden(true)
+                    label()
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func strip<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .font(.subheadline.weight(.semibold))
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(.bar, ignoresSafeAreaEdges: [])
+            .contentShape(Rectangle())
+    }
+}

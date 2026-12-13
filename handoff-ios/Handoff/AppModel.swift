@@ -1,0 +1,515 @@
+import HandoffKit
+import Observation
+import SwiftUI
+import UIKit
+
+struct MessageRoute: Hashable {
+    let conversation: Conversation.ID
+    var message: Int? = nil
+}
+
+@MainActor @Observable final class AppModel {
+    enum Tab: Hashable { case home, messages, calls, cards, settings }
+
+    var tab: Tab = .home
+    var messageFilter = MessageFilter()
+    var messagesPath: [MessageRoute] = []
+    var callsPath: [Int] = []
+    var cardsPath: [String] = []
+    var settingsPath: [SettingsPage] = []
+    var selectedCardID: String?
+    private(set) var drafts: MessageDrafts?
+    var showsComposer = false
+    let session: Session
+    let names = NameBook()
+    let contacts: ContactsLoader
+    private(set) var live: Live?
+    private(set) var callCenter: CallCenter?
+    private(set) var callRules: CallRulesStore?
+    private(set) var voice: VoiceEngine?
+    @ObservationIgnored private var callKit: CallKitBridge?
+    let recording = RecordingPlayback()
+    private let ringer = Ringer()
+    enum CallPage: Equatable {
+        case dial(number: String = "", cardID: String? = nil)
+        case phone, assistant
+    }
+    var callPage: CallPage?
+    private(set) var dialPadID = UUID()
+    private(set) var endedAssistantID: Int?
+    private(set) var endedWhileHidden = false
+    private var takingOver = false
+    var requestingCall: Bool {
+        if case .connecting = callCenter?.phase { return true }
+        return takingOver
+    }
+    @ObservationIgnored private var inBackground = false
+    @ObservationIgnored private weak var notifiedLibrary: Library?
+    private(set) var freshStatus = false
+    @ObservationIgnored private var rulesLoaded = false
+    private(set) var link: Live.Link = .connecting
+    var isOffline: Bool {
+        if case .offline = link { return true }
+        return false
+    }
+    var waitingForFirstSync: Bool { !firstSyncFinished && !isOffline }
+    var toast: String?
+    var replacement: PairingLink?
+    var showsPairing = false
+    private(set) var isPairing = false
+    var pairingError: String?
+    private(set) var firstSyncFinished = false
+
+    @ObservationIgnored private var liveLibrary: Library?
+    @ObservationIgnored private var offlineDelay: Task<Void, Never>?
+    @ObservationIgnored private var toastDelay: Task<Void, Never>?
+    @ObservationIgnored private let avatars = NSCache<NSString, UIImage>()
+
+    #if DEBUG
+    private let allowLoopback = true
+    #else
+    private let allowLoopback = false
+    #endif
+
+    init() {
+        contacts = ContactsLoader(names: names)
+        session = Session(store: KeychainPairingStore(), urlSession: API.makeSession(),
+                          folder: URL.applicationSupportDirectory.appending(path: "Copy"))
+    }
+
+    func updateLive(scenePhase: ScenePhase) {
+        if scenePhase == .active { inBackground = false }
+        if scenePhase == .background { inBackground = true }
+        if liveLibrary !== session.library {
+            messageFilter = MessageFilter()
+            messagesPath = []
+            callsPath = []
+            cardsPath = []
+            settingsPath = []
+            selectedCardID = nil
+            showsComposer = false
+            live?.stop()
+            ringer.stop()
+            recording.close()
+            callKit?.invalidate()
+            callKit = nil
+            voice?.invalidate()
+            voice = nil
+            callCenter = nil
+            callRules = nil
+            callPage = nil
+            endedAssistantID = nil
+            freshStatus = false
+            rulesLoaded = false
+            offlineDelay?.cancel()
+            avatars.removeAllObjects()
+            drafts = session.library.map(MessageDrafts.init)
+            liveLibrary = session.library
+            firstSyncFinished = false
+            link = .connecting
+            if let library = session.library, let api = session.api {
+                let rules = CallRulesStore(api: api)
+                let audio = VoiceEngine(api: api)
+                let center = CallCenter(api: api, audio: audio, rules: { rules.rules })
+                voice = audio
+                callRules = rules
+                callCenter = center
+                callKit = CallKitBridge(center: center, voice: audio, names: names)
+                observeCards(library, rules: rules)
+                observeCall(center, previous: .idle)
+                let next = Live(api: api) { [weak self] topic in
+                    try await library.sync(topic)
+                    try Task.checkCancellation()
+                    guard let self, self.liveLibrary === library else { return }
+                    if topic == nil { self.firstSyncFinished = true }
+                    if topic == nil || topic == .status, !self.freshStatus || self.notifiedLibrary === library {
+                        self.receiveStatus(library)
+                    }
+                    if topic == nil {
+                        await rules.load()
+                        try Task.checkCancellation()
+                        guard self.callRules === rules else { return }
+                        self.rulesLoaded = rules.rules != nil && rules.notice == nil
+                        if self.freshStatus { center.update(library.cards) }
+                        self.updateRinger()
+                        if !self.rulesLoaded { throw APIError.unreachable } // Live retries the full refresh.
+                    }
+                }
+                live = next
+                observeLink(next)
+            } else {
+                live = nil
+                tab = .home
+                replacement = nil
+                showsPairing = false
+            }
+        }
+        if scenePhase == .active { live?.start() }
+        updateBackground()
+        updateRinger()
+    }
+
+    private func updateBackground() {
+        guard inBackground else { return }
+        switch callCenter?.phase {
+        case .connecting, .active: return
+        case .assistant where callCenter?.listening == true: return
+        default:
+            live?.stop()
+            freshStatus = false
+            rulesLoaded = false
+        }
+    }
+
+    // Observe independently of SwiftUI. A locked screen still needs to
+    // process hangups. Never ring for the copy loaded from disk at launch.
+    private func observeCards(_ library: Library, rules: CallRulesStore) {
+        withObservationTracking {
+            _ = library.cards
+            _ = rules.rules
+        } onChange: { [weak self, weak library, weak rules] in
+            Task { @MainActor in
+                guard let self, let library, let rules, self.liveLibrary === library else { return }
+                self.observeCards(library, rules: rules)
+                if self.freshStatus { self.callCenter?.update(library.cards) }
+            }
+        }
+    }
+
+    private func receiveStatus(_ library: Library) {
+        freshStatus = true
+        callCenter?.update(library.cards)
+        if notifiedLibrary === library {
+            notifiedLibrary = nil
+            if case .assistant = callCenter?.phase { callPage = .assistant }
+        }
+        updateRinger()
+    }
+
+    private func updateRinger() {
+        guard let center = callCenter, case let .ringing(_, call, _, false) = center.phase,
+              !center.ringerSilenced, !inBackground, freshStatus,
+              call.silent != nil || rulesLoaded else {
+            ringer.stop()
+            return
+        }
+        recording.pause()
+        ringer.start(vibrateOnly: false)
+    }
+
+    private func observeCall(_ center: CallCenter, previous: CallCenter.Phase) {
+        let phase = center.phase
+        withObservationTracking {
+            _ = center.listening
+            _ = center.ringerSilenced
+            _ = center.muted
+            _ = center.requestedMute
+            _ = center.phase
+        } onChange: { [weak self, weak center] in
+            Task { @MainActor in
+                guard let self, let center, self.callCenter === center else { return }
+                self.observeCall(center, previous: phase)
+            }
+        }
+        updateBackground()
+        updateRinger()
+        switch phase {
+        case .active, .assistant: voice?.expectsMedia = true
+        default: voice?.expectsMedia = false
+        }
+        callKit?.apply(center.systemCalls.update(phase))
+        endedAssistantID = nil
+        endedWhileHidden = false
+        switch phase {
+        case .ringing, .connecting:
+            // Keep the current presentation across status updates for the same caller.
+            if case let .ringing(id, call, _, _) = previous, center.isRinging(id, call) { return }
+            if case .connecting = previous, case .connecting = phase { return }
+            showsComposer = false
+            showsPairing = false
+            callPage = .phone
+        case .active:
+            if case .active = previous { return }
+            if case .connecting = previous { return }
+            callPage = .phone
+        case .assistant:
+            if case .connecting = previous, center.notice != nil { callPage = .assistant }
+            else if callPage != .assistant { callPage = nil }
+        case .ended:
+            if case .ringing = previous { endedWhileHidden = callPage == nil }
+            if case let .assistant(_, call, _) = previous { endedAssistantID = call.recordId }
+            if callPage == .phone { callPage = nil }
+        case .idle:
+            if case .dial = callPage { return }
+            if case let .connecting(cardID, number) = previous, callPage == .phone, center.notice != nil {
+                // A rejected dial has no live record. Retain the original
+                // destination only for the lifetime of this dial pad.
+                callPage = .dial(number: number, cardID: cardID)
+            } else {
+                callPage = nil
+            }
+        case .elsewhere:
+            callPage = nil
+        }
+    }
+
+    var canDial: Bool {
+        guard !isOffline, !requestingCall else { return false }
+        if VoiceEngine.simulatedIO && session.serverAddress != "127.0.0.1:9191" { return false }
+        switch callCenter?.phase {
+        case .idle, .ended: return true
+        default: return false
+        }
+    }
+
+    func prefillDialPad(_ number: String) {
+        switch callCenter?.phase {
+        case .idle, .ended:
+            openCalls()
+            showsPairing = false
+            // A dial pad already on screen has its own editable @State.
+            dialPadID = UUID()
+            callPage = .dial(number: number)
+        default: break
+        }
+    }
+
+    func dial(_ number: String, cardID: String) {
+        guard canDial, !inBackground, let center = callCenter else { return }
+        let request = center.beginDial(number, cardID: cardID) {
+            try await self.prepareCall(center)
+            guard let card = self.session.library?.cards.first(where: { $0.id == cardID }) else {
+                throw APIError.rejected("没找到 SIM 卡")
+            }
+            guard card.state.tone == .good else { throw APIError.rejected(card.state.label) }
+            UserDefaults.standard.set(cardID, forKey: "lastCallCardID")
+        }
+        if request != nil { callPage = .phone }
+    }
+
+    func answer(_ center: CallCenter) {
+        guard freshStatus, center === callCenter, !requestingCall, !isOffline, !inBackground else { return }
+        let request = center.beginAnswer { try await self.prepareCall(center) }
+        if request != nil { ringer.stop() }
+    }
+
+    func takeOver(_ center: CallCenter) {
+        guard !requestingCall, case let .assistant(card, call, _) = center.phase else { return }
+        takingOver = true
+        Task {
+            defer { takingOver = false }
+            await run {
+                try await prepareMicrophone(center)
+                guard case let .assistant(id, current, _) = center.phase, id == card, current.generation == call.generation,
+                      current.recordId == call.recordId, current.startedAt == call.startedAt else { return }
+                await center.takeOver { try await self.prepareSystemStart(center) }
+            }
+        }
+    }
+
+    func endMessage(_ fallback: String) -> String {
+        guard let id = endedAssistantID else { return fallback }
+        let summary = session.library?.calls.first { $0.id == id }?.summary
+        return summary != nil ? "AI 接完了，小结在通话记录里" : "AI 接完了"
+    }
+
+    private func prepareMicrophone(_ center: CallCenter) async throws {
+        guard callCenter === center, !inBackground else { throw CancellationError() }
+        let allowed = await VoiceEngine.requestMicrophone()
+        guard callCenter === center, !inBackground else { throw CancellationError() }
+        guard !isOffline else { throw APIError.unreachable }
+        guard allowed else { throw APIError.rejected("没有麦克风权限，请在设置里打开") }
+        recording.pause()
+    }
+
+    private func prepareCall(_ center: CallCenter) async throws {
+        try await prepareMicrophone(center)
+        try await prepareSystemStart(center)
+    }
+
+    private func prepareSystemStart(_ center: CallCenter) async throws {
+        guard callCenter === center, case .connecting = center.phase else { throw CancellationError() }
+        if let callKit {
+            // Permission can return before the observation task runs.
+            callKit.apply(center.systemCalls.update(center.phase))
+            try await callKit.waitForStart()
+        } else {
+            try await center.prepareAudio(using: nil)
+        }
+        guard callCenter === center, !inBackground else { throw CancellationError() }
+        guard !isOffline else { throw APIError.unreachable }
+    }
+
+    private func observeLink(_ source: Live) {
+        let current = withObservationTracking { source.link } onChange: { [weak self, weak source] in
+            Task { @MainActor in
+                guard let self, let source, self.live === source else { return }
+                self.observeLink(source)
+            }
+        }
+        offlineDelay?.cancel()
+        guard case .offline(let since) = current else {
+            link = current
+            return
+        }
+        let remaining = 3 + since.timeIntervalSinceNow
+        if remaining <= 0 {
+            link = current
+            return
+        }
+        offlineDelay = Task {
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            guard live?.link == current else { return }
+            link = current
+        }
+    }
+
+    func open(_ url: URL) {
+        guard url.scheme?.lowercased() == "phonehandoff" else { return }
+        switch url.host()?.lowercased() {
+        case "pair": pair(url, confirmReplacement: true)
+        case "home" where session.api != nil: tab = .home
+        case "messages" where session.api != nil: openMessages()
+        case "calls" where session.api != nil:
+            openCalls()
+            // All call notifications use the same URL. Resolve it against
+            // fresh status, including a cold launch before updateLive runs.
+            guard let library = session.library else { return }
+            notifiedLibrary = library
+            guard liveLibrary === library else { return }
+            Task {
+                do { try await library.sync(.status) } catch { return }
+                guard session.library === library, notifiedLibrary === library else { return }
+                receiveStatus(library)
+            }
+        default: break
+        }
+    }
+
+    func openMessages(_ conversation: Conversation.ID? = nil) {
+        showsComposer = false
+        messageFilter = MessageFilter()
+        messagesPath = conversation.map { [MessageRoute(conversation: $0)] } ?? []
+        tab = .messages
+    }
+
+    func send(to id: Conversation.ID, newMessage: Bool, library: Library) async {
+        guard session.library === library, let drafts else { return }
+        await drafts.send(to: id, newMessage: newMessage) { composer in
+            guard session.library === library else { return }
+            if newMessage, let message = composer.sentMessage {
+                UserDefaults.standard.set(message.deviceId, forKey: "lastMessageCardID")
+            }
+            let serverName = library.messages.first { $0.conversationID == id }?.name
+            let name = names.name(id.peer, server: serverName)
+            let onPage = newMessage ? showsComposer : !showsComposer && messagesPath.last?.conversation == id
+            let visible = tab == .messages && !showsPairing && onPage
+            switch composer.feedback(name: name, visible: visible, newMessage: newMessage) {
+            case .open(let destination): openMessages(destination)
+            case .toast(let text): showToast(text)
+            case .none: break
+            }
+        }
+    }
+
+    func openCalls(_ id: Int? = nil) {
+        showsComposer = false
+        callsPath = id.map { [$0] } ?? []
+        tab = .calls
+    }
+
+    func openCards(_ id: String? = nil) {
+        showsComposer = false
+        cardsPath = []
+        if let id { selectedCardID = id }
+        tab = .cards
+    }
+
+    func pair(_ url: URL?, confirmReplacement: Bool = false) {
+        guard !isPairing else { return }
+        replacement = nil
+        do {
+            guard let url else { throw PairingLinkError.notOurs }
+            let link = try PairingLink(url, allowLoopback: allowLoopback)
+            if confirmReplacement && session.api != nil {
+                replacement = link
+            } else {
+                pair(link)
+            }
+        } catch {
+            showsPairing = session.api != nil
+            pairingError = pairingMessage(error, host: nil)
+        }
+    }
+
+    func pair(_ link: PairingLink) {
+        guard !isPairing else { return }
+        showsPairing = session.api != nil
+        pairingError = nil
+        isPairing = true
+        Task {
+            defer { isPairing = false }
+            do {
+                try await session.pair(link, name: UIDevice.current.name)
+                tab = .home
+                showsPairing = false
+            } catch {
+                pairingError = pairingMessage(error, host: link.server.host())
+            }
+        }
+    }
+
+    private func pairingMessage(_ error: any Error, host: String?) -> String? {
+        switch error {
+        case PairingLinkError.needsDomain: return "这个二维码里是家里的内部地址，手机在外面连不上。请在电脑上用域名打开网页，再扫一次"
+        case PairingLinkError.needsHTTPS: return "这个二维码不安全：网址不是 https 开头。请在电脑上用 https 的网址打开网页，再扫一次"
+        case PairingLinkError.notOurs: return "这不是号码托管的二维码"
+        case APIError.untrusted: return "\(host ?? "家里") 的证书没通过检查，没有连"
+        case APIError.unreachable, APIError.lost: return "连不上 \(host ?? "家里")，看看手机有没有网"
+        case is ExpiredPairingCode:
+            return "二维码过期了，请在网页上再来一个"
+        case APIError.badData: return operationErrorText(error)
+        case is CancellationError: return nil
+        default: return "配对没成功，请再试一次"
+        }
+    }
+
+    func run(_ work: () async throws -> Void) async {
+        do {
+            try await work()
+        } catch {
+            if let text = operationErrorText(error) { showToast(text) }
+        }
+    }
+
+    func copy(_ text: String) {
+        UIPasteboard.general.string = text
+        showToast("已复制")
+    }
+
+    func copy(_ m: Message) async {
+        guard let code = m.code, !code.isEmpty else { return }
+        copy(code.filter { !$0.isWhitespace })
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        try? await session.library?.markRead(cardID: m.deviceId, peer: m.peer)
+    }
+
+    func showToast(_ text: String) {
+        toastDelay?.cancel()
+        toast = text
+        UIAccessibility.post(notification: .announcement, argument: text)
+        toastDelay = Task {
+            do { try await Task.sleep(for: .seconds(max(2, 0.2 * Double(text.count)))) } catch { return }
+            toast = nil
+        }
+    }
+
+    func avatar(path: String) async -> UIImage? {
+        guard let api = session.api, let library = session.library else { return nil }
+        if library === liveLibrary, let image = avatars.object(forKey: path as NSString) { return image }
+        guard let data = try? await api.data(path), !Task.isCancelled, session.library === library,
+              let image = UIImage(data: data) else { return nil }
+        avatars.setObject(image, forKey: path as NSString)
+        return image
+    }
+}

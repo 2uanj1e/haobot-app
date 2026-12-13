@@ -1,0 +1,315 @@
+import Foundation
+import Observation
+
+private struct Block: Decodable {
+    let id: Int
+    let hash: String
+
+    // appCopy uses a nonnegative range number and the first eight SHA-256 bytes.
+    var isValid: Bool {
+        id >= 0 && hash.utf8.count == 16 && hash.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
+    }
+
+    func filename(_ name: String) -> String { "\(name)-\(id)-\(hash).json" }
+
+    static func parse(_ filename: String, name: String) -> Self? {
+        guard filename.hasSuffix(".json") else { return nil }
+        let parts = filename.dropLast(5).split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == name, let id = Int(parts[1]), String(id) == parts[1] else { return nil }
+        let block = Self(id: id, hash: String(parts[2]))
+        return block.isValid ? block : nil
+    }
+}
+
+private struct Manifest: Decodable {
+    let blocks: [Block]
+}
+
+private struct CacheFolder {
+    let url: URL
+
+    init(url: URL) {
+        self.url = url
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            try? excludeFromBackup()
+        }
+    }
+
+    private func excludeFromBackup() throws {
+        var directory = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try directory.setResourceValues(values)
+    }
+
+    func write(_ data: Data, named name: String) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try excludeFromBackup()
+            try data.write(to: url.appendingPathComponent(name), options: [.atomic, .completeFileProtection])
+            return true
+        } catch { return false }
+    }
+
+    func read<T: Decodable>(_ name: String) -> T? {
+        guard let data = try? Data(contentsOf: url.appendingPathComponent(name)) else { return nil }
+        return try? API.decode(data)
+    }
+}
+
+private final class BlockCache<Row: Identifiable & Decodable & Sendable> where Row.ID == Int {
+    let name: String
+    private let folder: CacheFolder
+    private let date: KeyPath<Row, Date>
+    // A nil hash keeps the rows visible and requests the block again after a failed write.
+    private var blocks: [Int: (hash: String?, rows: [Row])] = [:]
+
+    init(_ name: String, folder: CacheFolder, date: KeyPath<Row, Date>, files: [URL]) {
+        self.name = name
+        self.folder = folder
+        self.date = date
+        for file in files {
+            guard let block = Block.parse(file.lastPathComponent, name: name), blocks[block.id] == nil,
+                  let page: Items<Row> = folder.read(file.lastPathComponent) else { continue }
+            blocks[block.id] = (block.hash, page.items)
+        }
+    }
+
+    var rows: [Row] {
+        blocks.values.flatMap(\.rows).sorted { ($0[keyPath: date], $0.id) > ($1[keyPath: date], $1.id) }
+    }
+
+    func contains(_ block: Block) -> Bool {
+        blocks[block.id]?.hash == block.hash
+    }
+
+    func add(_ block: Block, data: Data) throws {
+        let page: Items<Row> = try API.decode(data)
+        let saved = folder.write(data, named: block.filename(name))
+        if saved { removeFiles { $0.id == block.id && $0.hash != block.hash } }
+        blocks[block.id] = (saved ? block.hash : nil, page.items)
+    }
+
+    func reconcile(_ wanted: Set<Int>) -> Bool {
+        let count = blocks.count
+        for id in blocks.keys where !wanted.contains(id) { blocks.removeValue(forKey: id) }
+        removeFiles { file in
+            guard wanted.contains(file.id) else { return true }
+            guard let savedHash = blocks[file.id]?.hash else { return false }
+            return file.hash != savedHash
+        }
+        return count != blocks.count
+    }
+
+    private func removeFiles(where shouldRemove: (Block) -> Bool) {
+        let manager = FileManager.default
+        let files = try? manager.contentsOfDirectory(at: folder.url, includingPropertiesForKeys: [.isRegularFileKey])
+        for file in files ?? [] {
+            guard let block = Block.parse(file.lastPathComponent, name: name), shouldRemove(block),
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            try? manager.removeItem(at: file)
+        }
+    }
+
+    func clear() {
+        blocks.removeAll()
+    }
+}
+
+@MainActor @Observable public final class Library {
+    public private(set) var messages: [Message] = []
+    public private(set) var calls: [CallRecord] = []
+    public private(set) var cards: [Card] = []
+    public private(set) var hasStatus = false
+    public private(set) var callbacks: [Callback] = []
+
+    public private(set) var resending: Set<Int> = []
+
+    private let api: API
+    private let folder: CacheFolder
+    private let messageBlocks: BlockCache<Message>
+    private let callBlocks: BlockCache<CallRecord>
+    @ObservationIgnored private var erased = false
+    private enum Part { case messages, calls, callbacks, status }
+    private typealias Pass = [Task<Void, any Error>]
+    @ObservationIgnored private var running: [Topic: Pass] = [:]
+    @ObservationIgnored private var queued: [Topic: Pass] = [:]
+
+    public init(api: API, folder: URL) {
+        self.api = api
+        self.folder = CacheFolder(url: folder)
+        // Try the most recently written file of each block first.
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
+        let contents = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
+        let files = (contents ?? []).compactMap { url -> (URL, Date)? in
+            guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { return nil }
+            return (url, values.contentModificationDate ?? .distantPast)
+        }.sorted { ($0.1, $0.0.lastPathComponent) > ($1.1, $1.0.lastPathComponent) }.map(\.0)
+        messageBlocks = BlockCache("messages", folder: self.folder, date: \.sentAt, files: files)
+        callBlocks = BlockCache("calls", folder: self.folder, date: \.startedAt, files: files)
+        messages = messageBlocks.rows
+        calls = callBlocks.rows
+        let status: Status? = self.folder.read("status.json")
+        let storedCallbacks: Items<Callback>? = self.folder.read("callbacks.json")
+        hasStatus = status != nil
+        cards = status?.devices ?? []
+        callbacks = storedCallbacks?.items.filter { $0.handledBy != "rule" } ?? []
+    }
+
+    public func sync(_ topic: Topic?) async throws {
+        guard !erased else { return }
+        let topics = topic.map { [$0] } ?? [.messages, .calls, .status]
+        let passes = topics.flatMap(schedule)
+        if passes.count == 1 { return try await passes[0].value }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for pass in passes { group.addTask { try await pass.value } }
+            try await group.waitForAll()
+        }
+    }
+
+    // One running pass and one shared successor per topic. Both requests for
+    // calls belong to that pass. Each waiter can observe their errors separately.
+    private func schedule(_ topic: Topic) -> Pass {
+        if let next = queued[topic] { return next }
+        let parts: [Part]
+        switch topic {
+        case .messages: parts = [.messages]
+        case .calls: parts = [.calls, .callbacks]
+        case .status: parts = [.status]
+        case .events: return []
+        }
+
+        let previous = running[topic] ?? []
+        let start = Task {
+            for task in previous { _ = await task.result }
+            running[topic] = queued.removeValue(forKey: topic)
+        }
+        var remaining = parts.count
+        let next = parts.map { part in
+            Task {
+                await start.value
+                defer {
+                    remaining -= 1
+                    if remaining == 0 { running[topic] = nil }
+                }
+                if !erased { try await fetch(part) }
+            }
+        }
+        queued[topic] = next
+        return next
+    }
+
+    private func fetch(_ part: Part) async throws {
+        switch part {
+        case .messages: try await refresh(messageBlocks) { messages = $0 }
+        case .calls: try await refresh(callBlocks) { calls = $0 }
+        case .callbacks:
+            let data = try await api.data("/api/calls/callbacks")
+            guard !erased else { return }
+            let page: Items<Callback> = try API.decode(data)
+            _ = folder.write(data, named: "callbacks.json")
+            callbacks = page.items.filter { $0.handledBy != "rule" }
+        case .status:
+            let data = try await api.data("/api/status")
+            guard !erased else { return }
+            let status: Status = try API.decode(data)
+            _ = folder.write(data, named: "status.json")
+            cards = status.devices
+            if !hasStatus { hasStatus = true }
+        }
+    }
+
+    private func refresh<Row>(_ cache: BlockCache<Row>, publish: ([Row]) -> Void) async throws {
+        let path = "/api/app/" + cache.name
+        let manifest: Manifest = try await api.get(path)
+        guard !erased else { return }
+        let ids = Set(manifest.blocks.map(\.id))
+        guard manifest.blocks.allSatisfy(\.isValid), ids.count == manifest.blocks.count else {
+            throw APIError.badData
+        }
+        for block in manifest.blocks.sorted(by: { $0.id > $1.id }) where !cache.contains(block) {
+            let data = try await api.data(path + "/\(block.id)")
+            guard !erased else { return }
+            try cache.add(block, data: data)
+            publish(cache.rows)
+        }
+        if cache.reconcile(ids) { publish(cache.rows) }
+    }
+
+    public func erase() {
+        guard !erased else { return }
+        discardContents()
+        try? Self.removeFolder(folder.url)
+    }
+
+    func discardContents() {
+        erased = true
+        messageBlocks.clear()
+        callBlocks.clear()
+        messages = []
+        calls = []
+        cards = []
+        hasStatus = false
+        callbacks = []
+    }
+
+    static func removeFolder(_ url: URL) throws {
+        do { try FileManager.default.removeItem(at: url) }
+        catch CocoaError.fileNoSuchFile { }
+    }
+}
+
+extension Library {
+    func sendMessage(to number: String, cardID: String, text: String) async throws -> Message {
+        guard !erased else { throw APIError.unpaired }
+        return try await api.send("POST", "/api/messages/send", ["deviceId": cardID, "to": number, "text": text])
+    }
+
+    public func resend(_ m: Message) async throws {
+        guard !erased, resending.insert(m.id).inserted else { return }
+        defer { resending.remove(m.id) }
+        do {
+            let _: Message = try await api.send("POST", "/api/messages/\(m.id)/resend")
+        } catch {
+            try? await sync(.messages)
+            throw error
+        }
+        try await sync(.messages)
+    }
+
+    public func deleteConversation(cardID: String, peer: String, upTo: Int) async throws {
+        try await sync(.messages)
+        guard !erased else { return }
+        if messages.contains(where: { $0.deviceId == cardID && $0.peer == peer && $0.direction == "in" && $0.id > upTo }) {
+            throw APIError.rejected("刚来了新短信，没有删")
+        }
+        let _: OK = try await api.send("POST", "/api/conversations/delete", ["deviceId": cardID, "peer": peer])
+        try await sync(.messages)
+    }
+
+    public func markRead(cardID: String, peer: String) async throws {
+        guard !erased, messages.contains(where: {
+            $0.deviceId == cardID && $0.peer == peer && $0.direction == "in" && !$0.read
+        }) else { return }
+        let _: OK = try await api.send("POST", "/api/conversations/read", ["deviceId": cardID, "peer": peer])
+        try await sync(.messages)
+    }
+
+    public func callbackDone(_ id: Int) async throws {
+        guard !erased else { return }
+        let _: OK = try await api.send("POST", "/api/calls/\(id)/callback-done")
+        try await sync(.calls)
+    }
+
+    public func callsSeen() async throws {
+        guard !erased, calls.contains(where: { !$0.seen }) else { return }
+        let _: OK = try await api.send("POST", "/api/calls/seen")
+        try await sync(.calls)
+    }
+
+    public func deleteCall(_ id: Int) async throws {
+        guard !erased else { return }
+        let _: OK = try await api.send("POST", "/api/calls/delete", ["ids": [id]])
+        try await sync(.calls)
+    }
+}

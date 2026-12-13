@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
+<key>UIBackgroundModes</key><array><string>audio</string></array>
+<key>NSUserActivityTypes</key><array><string>INStartCallIntent</string></array>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>app.phonehandoff</string><key>CFBundleURLSchemes</key><array><string>phonehandoff</string></array></dict></array>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+</dict></plist>

@@ -1,0 +1,392 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import HandoffKit
+
+private final class TestSocket: AudioSocket {
+    private let input = AsyncThrowingStream<Data, any Error>.makeStream()
+    let sent = Mutex<[Data]>([])
+    let reads = Mutex(0)
+    let closed = Mutex(false)
+
+    func send(_ data: Data) async throws { sent.withLock { $0.append(data) } }
+    func receive() async throws -> Data {
+        reads.withLock { $0 += 1 }
+        var reader = input.stream.makeAsyncIterator()
+        guard let frame = try await reader.next() else { throw URLError(.networkConnectionLost) }
+        return frame
+    }
+    func frame(_ byte: UInt8) { input.continuation.yield(Data([byte])) }
+    func fail() { input.continuation.finish(throwing: URLError(.networkConnectionLost)) }
+    func reject(_ code: String) { input.continuation.finish(throwing: audioRejection(code)) }
+    func close() {
+        closed.withLock { $0 = true }
+        input.continuation.finish()
+    }
+}
+
+// Hold individual connection attempts so observation of .retrying never depends on a timer.
+private final class Dialer: Sendable {
+    private enum Reply: Sendable { case socket(TestSocket), failure }
+    private let replies = AsyncStream<Reply>.makeStream()
+    let attempts = Mutex(0)
+    let times = Mutex<[ContinuousClock.Instant]>([])
+
+    func connect() async throws -> any AudioSocket {
+        times.withLock { $0.append(.now) }
+        attempts.withLock { $0 += 1 }
+        var iterator = replies.stream.makeAsyncIterator()
+        guard case let .socket(socket) = await iterator.next() else { throw URLError(.cannotConnectToHost) }
+        return socket
+    }
+    func succeed(_ socket: TestSocket) { replies.continuation.yield(.socket(socket)) }
+    func fail() { replies.continuation.yield(.failure) }
+}
+
+@MainActor struct AudioLinkTests {
+    @Test func reconnectsThenGivesUp() async throws {
+        let dialer = Dialer(), first = TestSocket(), third = TestSocket()
+        let frames = Mutex<[Data]>([])
+        let link = AudioLink(connect: dialer.connect, retry: Array(repeating: .zero, count: 4))
+        defer { link.stop() }
+        link.start { frame in frames.withLock { $0.append(frame) } }
+        dialer.succeed(first)
+        first.frame(1)
+        try await waitUntil { first.reads.withLock { $0 } == 2 }
+        first.fail()
+        try await waitUntil { link.state == .retrying && dialer.attempts.withLock { $0 } == 2 }
+        dialer.fail()
+        try await waitUntil { dialer.attempts.withLock { $0 } == 3 }
+        dialer.succeed(third)
+        third.frame(2)
+        try await waitUntil { frames.withLock { $0 } == [Data([1]), Data([2])] }
+        #expect(link.state == .open)
+        #expect(first.closed.withLock { $0 })
+
+        let down = Dialer()
+        let backoff: [Duration] = [.milliseconds(4), .milliseconds(8), .milliseconds(12), .milliseconds(16)]
+        let unavailable = AudioLink(connect: down.connect, retry: backoff)
+        defer { unavailable.stop() }
+        for _ in 0..<5 { down.fail() }
+        unavailable.start { _ in Issue.record("Unexpected audio") }
+        try await waitUntil { unavailable.state == .lost }
+        let attempts = down.times.withLock { $0 }
+        try #require(attempts.count == 5)
+        var earliest = attempts[0]
+        for (delay, attempt) in zip(backoff, attempts.dropFirst()) {
+            earliest += delay
+            #expect(attempt >= earliest)
+        }
+    }
+
+    @Test func sendWhileDownIsDropped() async throws {
+        let dialer = Dialer(), first = TestSocket(), next = TestSocket()
+        let link = AudioLink(connect: dialer.connect, retry: [.zero])
+        defer { link.stop() }
+        link.start { _ in }
+        dialer.succeed(first)
+        try await waitUntil { link.state == .open }
+        first.fail()
+        try await waitUntil { link.state == .retrying }
+        link.send(Data([1]))
+        dialer.succeed(next)
+        try await waitUntil { link.state == .open }
+        link.send(Data([2]))
+        link.send(Data([3]))
+        try await waitUntil { next.sent.withLock { $0.count >= 2 } }
+        #expect(first.sent.withLock { $0.isEmpty })
+        #expect(next.sent.withLock { $0 } == [Data([2]), Data([3])])
+        link.stop()
+        #expect(next.closed.withLock { $0 })
+    }
+
+    @Test func stalledReconnectTimesOut() async throws {
+        let dialer = Dialer(), socket = TestSocket()
+        let link = AudioLink(connect: dialer.connect, retry: [.zero])
+        defer { link.stop() }
+        dialer.succeed(socket)
+        link.start { _ in }
+        try await waitUntil { link.state == .open }
+        socket.fail()
+        try await waitUntil { dialer.attempts.withLock { $0 } == 2 }
+        // A stalled handshake must also exhaust the retry budget.
+        try await waitUntil { link.state == .lost }
+        #expect(dialer.attempts.withLock { $0 } == 2)
+    }
+
+    @Test func liveRequest() throws {
+        let server = StubServer()
+        defer { server.close() }
+        let pairing = Pairing(server: URL(string: "https://example.com:8787")!, token: "test-only")
+        let api = API(pairing, session: server.session, onUnpaired: {})
+        let task = try api.audioTask(cardID: "866000000001001")
+        #expect(task.state == .suspended)
+        let request = try #require(task.originalRequest)
+        #expect(request.url?.absoluteString == "wss://example.com:8787/api/devices/866000000001001/call/audio")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-only")
+        #expect(request.value(forHTTPHeaderField: "Origin") == nil)
+        let scope = CallScope(generation: "leg", operation: "one", state: "owned", stream: "session")
+        let scoped = try #require(api.audioTask(cardID: "sim", call: scope).originalRequest)
+        #expect(scoped.value(forHTTPHeaderField: "X-Call-Generation") == "leg")
+        #expect(scoped.value(forHTTPHeaderField: "X-Call-Operation") == "one")
+        #expect(scoped.value(forHTTPHeaderField: "X-Call-State") == "owned")
+        #expect(scoped.value(forHTTPHeaderField: "X-Call-Stream") == "session")
+        #expect(server.requests.isEmpty)
+        let local = Pairing(server: URL(string: "http://127.0.0.1:9191")!, token: "test-only")
+        let localAPI = API(local, session: server.session, onUnpaired: {})
+        #if DEBUG
+        #expect(try localAPI.audioTask(cardID: "sim").originalRequest?.url?.scheme == "ws")
+        #else
+        #expect(throws: APIError.badData) { try localAPI.audioTask(cardID: "sim") }
+        #endif
+        let remote = Pairing(server: URL(string: "http://example.com")!, token: "test-only")
+        let remoteAPI = API(remote, session: server.session, onUnpaired: {})
+        #expect(throws: APIError.badData) { try remoteAPI.audioTask(cardID: "sim") }
+    }
+}
+
+@MainActor extension AudioLinkTests {
+    @Test func stalledMediaAndManualReconnect() async throws {
+        let dialer = Dialer()
+        let first = TestSocket()
+        let second = TestSocket()
+        let link = AudioLink(connect: dialer.connect, retry: [], silence: .milliseconds(100))
+        defer { link.stop() }
+        dialer.succeed(first)
+        link.start { _ in }
+        first.packet()
+        try await waitUntil { link.state == .lost }
+        #expect(first.closed.withLock { $0 })
+        #expect(first.sent.withLock { $0.isEmpty })
+        dialer.succeed(second)
+        link.reconnect()
+        try await waitUntil { link.state == .open }
+        #expect(dialer.attempts.withLock { $0 } == 2)
+        #expect(AudioLink.retrySchedule.reduce(.zero, +) == .seconds(30))
+    }
+
+    @Test func audioPathSwitch() async throws {
+        let dialer = Dialer()
+        let first = TestSocket()
+        let second = TestSocket()
+        let (paths, emitter) = AsyncStream<LivePath>.makeStream()
+        let link = AudioLink(connect: dialer.connect, retry: [.seconds(30)], paths: { paths })
+        defer { link.stop() }
+        dialer.succeed(first)
+        emitter.yield(LivePath(isAvailable: true, usedInterfaces: [.wifi], availableInterfaces: [], isExpensive: false))
+        link.start { _ in }
+        try await waitUntil { link.state == .open }
+        dialer.succeed(second)
+        emitter.yield(
+            LivePath(isAvailable: true, usedInterfaces: [.cellular], availableInterfaces: [], isExpensive: true))
+        try await waitUntil { first.closed.withLock { $0 } && link.state == .open }
+        #expect(dialer.attempts.withLock { $0 } == 2)
+    }
+}
+
+extension TestSocket {
+    fileprivate func packet() { input.continuation.yield(Data(repeating: 1, count: PCM.frameBytes)) }
+}
+
+@MainActor extension AudioLinkTests {
+    @Test func noWatchdogBeforeActiveMedia() async throws {
+        let dialer = Dialer()
+        let first = TestSocket()
+        let link = AudioLink(connect: dialer.connect, retry: [], silence: .milliseconds(30))
+        defer { link.stop() }
+        link.expectsMedia = false
+        dialer.succeed(first)
+        link.start { _ in }
+        try await waitUntil { link.state == .open }
+        first.frame(1)
+        try await waitUntil { first.reads.withLock { $0 } == 2 }
+        #expect(!first.closed.withLock { $0 })
+        link.expectsMedia = true
+        try await waitUntil { link.state == .lost }
+        #expect(first.closed.withLock { $0 })
+    }
+}
+
+@MainActor extension AudioLinkTests {
+    @Test func rejectedStreamStopsAndExplains() async throws {
+        let attempts = Mutex(0)
+        let link = AudioLink(connect: {
+            attempts.withLock { $0 += 1 }
+            throw APIError.rejected("这通电话已在别处接听")
+        }, retry: [.zero, .zero])
+        defer { link.stop() }
+        link.start { _ in Issue.record("Unexpected audio") }
+        try await waitUntil { link.state == .lost }
+        #expect(attempts.withLock { $0 } == 1)
+        #expect(link.notice == "这通电话已在别处接听")
+        link.stop()
+        #expect(link.notice == nil)
+    }
+
+    @Test func rejectionWireCodes() {
+        #expect(audioRejection("generation") == .rejected("通话已变化，请确认当前通话"))
+        #expect(audioRejection("stream") == .rejected("当前声音连接与接听时不一致"))
+        #expect(audioRejection("owner") == .rejected("这通电话已在别处接听"))
+        #expect(audioRejection(nil, status: 401) == .rejected("声音连接未通过验证，请检查配对"))
+        #expect(audioRejection("untrusted text", status: 422) == .rejected("家里拒绝了声音连接"))
+        #expect(audioRejection("paused") == .lost)
+        #expect(audioRejection("pending") == .lost)
+        #expect(audioRejection(nil, status: 502) == nil)
+    }
+}
+
+// Use the actual CallCenter, system start, WSS request builder and link. Only
+// the hardware graph and the remote socket are replaced.
+@MainActor private final class DeviceAudio: CallAudio {
+    let io = VoiceIO()
+    let server: StubServer
+    let dialer = Dialer()
+    var audioNotice: String? { link?.notice ?? io.failure }
+    var scope: CallScope?
+    var request: URLRequest?
+    var link: AudioLink?
+    var attempts: [Bool] = []
+    init(_ server: StubServer) { self.server = server }
+    func bind(_ scope: CallScope) { self.scope = scope }
+    func prepareAppCall() throws { Issue.record("unexpected local fallback") }
+    func start(cardID: String, mic: Bool) async throws {
+        #expect(mic)
+        let task = try server.api.audioTask(cardID: cardID, call: scope)
+        request = task.originalRequest
+        task.cancel()
+        let link = AudioLink(connect: dialer.connect)
+        self.link = link
+        io.start(link: link, onFrame: { _ in }) { [weak self] processing in
+            self?.attempts.append(processing)
+            // The graph cannot use voice processing on the selected route.
+            if processing { throw APIError.badData }
+        }
+    }
+    func setMic(_ on: Bool) {}
+    func stop() { io.stop(); link?.stop(); link = nil }
+}
+
+@MainActor extension AudioLinkTests {
+    @Test(arguments: [true, false], [true, false])
+    func acceptedAnswerMedia(statusFirst: Bool, reactivatedAfterSocket: Bool) async throws {
+        let server = StubServer()
+        defer { server.close() }
+        let audio = DeviceAudio(server)
+        let center = CallCenter(api: server.api, audio: audio, rules: { nil })
+        let start = SystemCallStart()
+        func card(_ state: String) throws -> Card {
+            try API.decode(Data("""
+            {"id":"sim","calls":[{"id":1,"recordId":25,"generation":"ring-leg","state":"\(state)","incoming":true,"number":"101"}]}
+            """.utf8))
+        }
+        center.update([try card("incoming")])
+        let reply = server.exchange()
+        let answer = try #require(center.beginAnswer {
+            try await center.prepareAudio(using: start)
+        })
+        defer { answer.cancel(); reply.finish(); audio.stop() }
+        start.accept()
+        start.activate()
+        audio.io.activate()
+        try await waitUntil { server.requests.count == 1 }
+        if reactivatedAfterSocket { audio.io.deactivate() }
+        let active = try card("active")
+        if statusFirst { center.update([active]) }
+        reply.yield(.headers(200))
+        reply.yield(.bytes(Data("{}".utf8)))
+        reply.yield(.end)
+        reply.finish()
+        await answer.value
+        if !statusFirst { center.update([active]) }
+        #expect(center.phase == .active(cardID: "sim", call: active.calls[0]))
+        let post = server.requests[0]
+        let ws = try #require(audio.request)
+        for name in ["Authorization", "X-Call-Stream", "X-Call-Generation"] {
+            let value = try #require(post.value(forHTTPHeaderField: name))
+            #expect(!value.isEmpty)
+            #expect(ws.value(forHTTPHeaderField: name) == value)
+        }
+        #expect(ws.value(forHTTPHeaderField: "X-Call-Generation") == "ring-leg")
+        #expect(post.value(forHTTPHeaderField: "X-Call-State") == "ringing")
+        #expect(ws.value(forHTTPHeaderField: "X-Call-State") == "owned")
+        #expect(ws.url?.scheme == "wss")
+        #expect(ws.value(forHTTPHeaderField: "X-Call-Audio-Errors") == "1")
+        let link = try #require(audio.link)
+        let socket = TestSocket()
+        audio.dialer.succeed(socket)
+        try await waitUntil { link.state == .open }
+        if reactivatedAfterSocket {
+            #expect(audio.attempts.isEmpty)
+            audio.io.activate()
+        }
+        #expect(audio.attempts == [true, false])
+        let packet = Data(repeating: 8, count: PCM.frameBytes)
+        link.send(packet)
+        try await waitUntil { socket.sent.withLock { $0 } == [packet] }
+        #expect(center.notice == nil)
+        #expect(server.requests.count == 1)
+        #expect(audio.dialer.attempts.withLock { $0 } == 1)
+        socket.reject("generation")
+        try await waitUntil { link.state == .lost }
+        #expect(center.notice == "通话已变化，请确认当前通话")
+        #expect(audio.dialer.attempts.withLock { $0 } == 1)
+        link.reconnect()
+        #expect(center.notice == nil)
+        #expect(server.requests.count == 1)
+    }
+
+    @Test func localGraphFailureKeepsSocket() async throws {
+        let io = VoiceIO(delays: [.zero])
+        let socket = TestSocket()
+        let link = AudioLink(connect: { socket })
+        defer { io.stop(); link.stop() }
+        var attempts = 0
+        var ready = false
+        io.activate()
+        io.start(link: link, onFrame: { _ in }) { _ in
+            attempts += 1
+            if !ready { throw APIError.badData }
+        }
+        try await waitUntil { io.failure != nil && link.state == .open }
+        #expect(attempts == 4)
+        ready = true
+        io.restart()
+        #expect(attempts == 5)
+        #expect(io.failure == nil)
+        #expect(!socket.closed.withLock { $0 })
+        io.deactivate()
+        io.restart()
+        io.stop()
+        io.activate()
+        #expect(attempts == 5)
+    }
+}
+
+@MainActor extension AudioLinkTests {
+    @Test func silentInputFallsBackOnceAndHonorsMute() async throws {
+        let io = VoiceIO(delays: [])
+        let socket = TestSocket()
+        let link = AudioLink(connect: { socket })
+        defer { io.stop(); link.stop() }
+        var attempts: [Bool] = []
+        var discarded = 0
+        io.activate()
+        io.start(link: link, onFrame: { _ in }) { [weak io] processing in
+            attempts.append(processing)
+            io?.expectInput(processing: processing, timeout: .zero) { discarded += 1 }
+        }
+        try await waitUntil { io.failure != nil }
+        #expect(attempts == [true, false])
+        #expect(discarded == 1)
+        #expect(io.failure == "没收到麦克风的声音，请检查麦克风和耳机")
+        io.inputArrived()
+        #expect(io.failure == nil)
+        // Removing the tap (mute, interruption or End) must cancel its timer.
+        io.expectInput(processing: true, timeout: .zero) { Issue.record("muted input reopened") }
+        io.cancelInput()
+        io.expectInput(processing: false, timeout: .zero) { Issue.record("unexpected rebuild") }
+        try await waitUntil { io.failure != nil }
+        #expect(attempts == [true, false])
+        #expect(!socket.closed.withLock { $0 })
+    }
+}

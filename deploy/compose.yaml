@@ -1,0 +1,21 @@
+services:
+  handoff:
+    image: phone-handoff-backend:${TAG:?}
+    container_name: phone-handoff
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-9081}:9081"
+    volumes:
+      - ${DATA_DIR:?}:/data
+      - /dev/bus/usb:/dev/bus/usb
+    device_cgroup_rules:
+      - "c 189:* rmw"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: ${CPU_LIMIT:-1.0}
+    cpu_shares: 512
+    mem_limit: 512m
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

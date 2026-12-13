@@ -1,0 +1,300 @@
+import HandoffKit
+import SwiftUI
+
+struct ThreadView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let composer: Composer
+    @State private var followsNewest = true
+    @State private var position = ScrollPosition(idType: Int.self)
+    @State private var retry: Message?
+    let library: Library
+    let route: MessageRoute
+    private var id: Conversation.ID { route.conversation }
+
+    init(composer: Composer, library: Library, route: MessageRoute) {
+        self.composer = composer
+        self.library = library
+        self.route = route
+        if let message = route.message {
+            _position = State(initialValue: ScrollPosition(id: message, anchor: .center))
+            _followsNewest = State(initialValue: false)
+        }
+    }
+
+    var body: some View {
+        let messages = thread(library.messages, cardID: id.cardID, peer: id.peer)
+        let name = model.names.name(id.peer, server: messages.last?.name)
+        let unread = Set(messages.lazy.filter { $0.direction == "in" && !$0.read }.map(\.id))
+        let feed = ScrollView {
+            LazyVStack(spacing: 8) {
+                ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+                    VStack(spacing: 8) {
+                        if index == 0 || message.sentAt.timeIntervalSince(messages[index - 1].sentAt) > 3600 {
+                            TimelineView(.everyMinute) { clock in
+                                Text(verbatim: threadTimeText(message.sentAt, now: clock.date))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 6)
+                            }
+                        }
+                        MessageBubble(message: message,
+                                      resending: library.resending.contains(message.id)) {
+                            retry = message
+                        }
+                    }
+                    .id(message.id)
+                }
+            }
+            .scrollTargetLayout()
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+        }
+        .scrollPosition($position)
+        .onChange(of: messages.last?.id) {
+            if followsNewest { position.scrollTo(edge: .bottom) }
+        }
+        .defaultScrollAnchor(route.message == nil ? .bottom : nil, for: .initialOffset)
+        .defaultScrollAnchor(.top, for: .alignment)
+        .onScrollGeometryChange(for: ThreadViewport.self, of: ThreadViewport.init) { _, viewport in
+            // A push, the keyboard, or a growing input can change the insets after first layout.
+            guard followsNewest, viewport.availableHeight > 0 else { return }
+            position.scrollTo(edge: viewport.contentHeight <= viewport.availableHeight ? .top : .bottom)
+        }
+        .onScrollPhaseChange { _, phase, context in
+            switch phase {
+            case .tracking, .interacting, .decelerating:
+                followsNewest = false
+            case .idle:
+                followsNewest = context.geometry.visibleRect.maxY >= context.geometry.contentSize.height - 2
+            default: break
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(PageFeedback())
+
+        VStack(spacing: 0) {
+            feed
+            inputBar
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if typeSize.isAccessibilitySize {
+                heading(name)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal)
+                    .background(.bar, ignoresSafeAreaEdges: [])
+            }
+        }
+        .navigationTitle(typeSize.isAccessibilitySize ? "" : name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !typeSize.isAccessibilitySize {
+                ToolbarItem(placement: .principal) { heading(name) }
+            }
+        }
+        .toolbar(.hidden, for: .tabBar)
+        .task(id: model.live?.link) { await markRead() }
+        .onChange(of: unread) { previous, current in
+            if !current.isSubset(of: previous) { Task { await markRead() } }
+        }
+        .alert("再发一次？", isPresented: Binding(
+            get: { retry != nil }, set: { if !$0 { retry = nil } }
+        ), presenting: retry) { message in
+            Button("重发") {
+                Task { await model.run { try await library.resend(message) } }
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private var inputBar: some View {
+        ThreadInputBar(composer: composer) {
+            followsNewest = true
+            position.scrollTo(edge: .bottom)
+            Task { await model.send(to: id, newMessage: false, library: library) }
+        }
+    }
+
+    private func heading(_ name: String) -> some View {
+        let number = phoneText(id.peer)
+        let card = library.cards.count >= 2 ? library.cards.first { $0.id == id.cardID }?.smsLabel : nil
+        let subtitle = [phoneText(name) == number ? nil : number, card].compactMap { $0 }.joined(separator: " · ")
+        return VStack(spacing: 0) {
+            Text(verbatim: name).font(.headline)
+            if !subtitle.isEmpty {
+                Text(verbatim: subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        .contextMenu { Button("拷贝号码") { model.copy(id.peer.filter { !$0.isWhitespace }) } }
+    }
+
+    private func markRead() async {
+        guard model.live?.link == .online, model.tab == .messages, model.messagesPath.last?.conversation == id else { return }
+        try? await library.markRead(cardID: id.cardID, peer: id.peer)
+    }
+}
+
+private struct ThreadViewport: Equatable {
+    let contentHeight: CGFloat
+    let availableHeight: CGFloat
+    let topInset: CGFloat
+
+    init(_ geometry: ScrollGeometry) {
+        contentHeight = geometry.contentSize.height
+        topInset = geometry.contentInsets.top
+        availableHeight = geometry.containerSize.height - topInset - geometry.contentInsets.bottom
+    }
+}
+
+private struct ThreadInputBar: View {
+    @ScaledMetric(relativeTo: .body) private var cornerRadius = 22.0
+    @Bindable var composer: Composer
+    let send: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ComposerFeedback(composer: composer)
+            HStack(alignment: .bottom, spacing: 2) {
+                TextField("短信", text: $composer.text, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...6)
+                    .accessibilityIdentifier("messageBody")
+                    .padding(.leading, 16)
+                    .padding(.trailing, composer.text.isEmpty ? 16 : 0)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                if !composer.text.isEmpty || composer.state == .sending {
+                    Button(action: send) {
+                        Group {
+                            if composer.state == .sending {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "arrow.up")
+                                    .font(.body.bold())
+                                    .foregroundStyle(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(Color.accentColor, in: Circle())
+                            }
+                        }
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!composer.canSend)
+                    .accessibilityLabel(composer.state == .sending ? "发送中…" : "发送")
+                }
+            }
+            .modifier(InputSurface(radius: cornerRadius))
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+    }
+
+    private struct InputSurface: ViewModifier {
+        let radius: CGFloat
+
+        func body(content: Content) -> some View {
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            if #available(iOS 26, *) {
+                content.glassEffect(.regular, in: shape)
+            } else {
+                content.background(.regularMaterial, in: shape)
+                    .overlay { shape.strokeBorder(.quaternary) }
+            }
+        }
+    }
+}
+
+struct ComposerFeedback: View {
+    let composer: Composer
+
+    var body: some View {
+        let parts = smsParts(composer.text)
+        if parts >= 2 {
+            Text("要发 \(parts) 条")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        switch composer.state {
+        case .failed(let reason):
+            Text(verbatim: reason)
+                .font(.footnote)
+                .foregroundStyle(.red)
+        case .unsure:
+            Text("网断了，不确定有没有发出去。先看看短信里有没有这条，再决定要不要重发。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        case .idle, .sending:
+            EmptyView()
+        }
+    }
+}
+
+private struct MessageBubble: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
+    let message: Message
+    let resending: Bool
+    let askToResend: () -> Void
+
+    private var own: Bool { message.direction == "out" }
+
+    var body: some View {
+        VStack(alignment: own ? .trailing : .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: message.displayBody)
+                    .foregroundStyle(textColor)
+                if !message.complete {
+                    Text("还有一段没收到")
+                        .font(.footnote)
+                        .foregroundStyle(own ? Color.white.opacity(0.85) : .secondary)
+                }
+                if let code = message.code, !code.isEmpty {
+                    CopyCodeButton { Task { await model.copy(message) } }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(own ? Color.accentColor : Color(uiColor: .secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+            .contextMenu {
+                Section(message.sentAt.formatted(date: .abbreviated, time: .standard)) {
+                    Button("拷贝") { model.copy(message.displayBody) }
+                    ForEach(links(in: message.displayBody), id: \.self) { url in
+                        if let host = url.host() {
+                            Button("打开 \(host)") { openURL(url) }
+                        }
+                    }
+                }
+            }
+            if own && message.status == "sending" {
+                Text("发送中…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if own && message.status == "failed" {
+                Button(action: askToResend) {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("没发出去，点一下重发")
+                        if let reason = message.error, !reason.isEmpty { Text(verbatim: reason) }
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                }
+                .disabled(resending)
+            }
+        }
+        .containerRelativeFrame(.horizontal, alignment: own ? .trailing : .leading) { width, _ in
+            width * 0.75
+        }
+        .frame(maxWidth: .infinity, alignment: own ? .trailing : .leading)
+    }
+
+    private var textColor: Color {
+        if message.kind == "mms" || message.binary { return own ? .white.opacity(0.85) : .secondary }
+        return own ? .white : .primary
+    }
+}

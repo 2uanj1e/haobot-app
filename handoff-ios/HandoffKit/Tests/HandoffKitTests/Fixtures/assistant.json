@@ -1,0 +1,32 @@
+{
+ "enabled": false,
+ "ringDelaySec": 10,
+ "greeting": "喂，您好，请问是哪位呀？",
+ "instructions": "",
+ "model": "qwen3.8-omni-flash-realtime",
+ "voice": "Tina",
+ "maxDurationSec": 180,
+ "url": "",
+ "ownerName": "",
+ "style": "warm",
+ "discloseAI": false,
+ "speechRate": 1.1,
+ "dailyLimit": 20,
+ "perCallerMax": 3,
+ "maxTurns": 12,
+ "record": "assistant",
+ "keepDays": 90,
+ "endpoint": "",
+ "derivedEndpoint": "",
+ "workspaceId": "",
+ "models": [
+  "qwen3.8-omni-flash-realtime",
+  "qwen3.5-omni-plus-realtime",
+  "qwen3.5-omni-flash-realtime",
+  "qwen3-omni-flash-realtime"
+ ],
+ "hasOwnKey": false,
+ "ownKeyHint": "",
+ "hasSharedKey": false,
+ "problem": "请先在“短信分类”里填写百炼的 Base URL（OpenAI 兼容接口），或在这里填写实时接口地址"
+}

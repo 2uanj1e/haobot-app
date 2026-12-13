@@ -1,0 +1,94 @@
+{
+ "items": [
+  {
+   "id": 7,
+   "deviceId": "866000000001001",
+   "peer": "075512345678",
+   "number": "075512345678",
+   "direction": "in",
+   "status": "missed",
+   "startedAt": "2026-12-11T17:23:03+08:00",
+   "answeredAt": null,
+   "endedAt": "2026-12-11T17:23:11+08:00",
+   "durationSec": 0,
+   "seen": false,
+   "handledBy": "",
+   "hasRecording": false,
+   "summary": null,
+   "transcript": null,
+   "reason": "未接来电",
+   "callback": "",
+   "urgency": ""
+  },
+  {
+   "id": 6,
+   "deviceId": "866000000001001",
+   "peer": "13900000003",
+   "number": "13900000003",
+   "direction": "in",
+   "status": "completed",
+   "startedAt": "2026-12-11T16:41:03+08:00",
+   "answeredAt": "2026-12-11T16:41:23+08:00",
+   "endedAt": "2026-12-11T16:42:05+08:00",
+   "durationSec": 42,
+   "seen": true,
+   "handledBy": "assistant",
+   "hasRecording": true,
+   "summary": {
+    "caller": "张师傅",
+    "purpose": "送冰箱",
+    "urgency": "中",
+    "callback": "今天回个电话",
+    "category": "快递外卖",
+    "brief": "明天十点送冰箱，问家里有没有人"
+   },
+   "transcript": [
+    {
+     "role": "assistant",
+     "text": "您好，请问是哪位？",
+     "final": true,
+     "at": "2026-12-11T05:20:01Z"
+    },
+    {
+     "role": "caller",
+     "text": "你好，我是送冰箱的张师傅。明天上午十点送过去，家里有人吗？",
+     "final": true,
+     "at": "2026-12-11T05:20:07Z"
+    },
+    {
+     "role": "assistant",
+     "text": "好的，我转告他，让他给您回电话。",
+     "final": true,
+     "at": "2026-12-11T05:20:15Z"
+    }
+   ],
+   "name": "张师傅",
+   "nameSource": "contact",
+   "reason": "明天十点送冰箱，问家里有没有人",
+   "callback": "今天回个电话",
+   "urgency": "中"
+  },
+  {
+   "id": 3,
+   "deviceId": "866000000001001",
+   "peer": "02012345678",
+   "number": "02012345678",
+   "direction": "in",
+   "status": "rejected",
+   "startedAt": "2026-12-09T17:21:03+08:00",
+   "answeredAt": null,
+   "endedAt": "2026-12-09T17:21:07+08:00",
+   "durationSec": 0,
+   "seen": true,
+   "handledBy": "",
+   "hasRecording": false,
+   "summary": null,
+   "transcript": null,
+   "name": "物业服务中心",
+   "nameSource": "contact",
+   "reason": "未接来电",
+   "callback": "",
+   "urgency": ""
+  }
+ ]
+}

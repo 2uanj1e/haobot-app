@@ -1,0 +1,185 @@
+{
+ "items": [
+  {
+   "id": 1,
+   "deviceId": "866000000001002",
+   "peer": "13900000004",
+   "number": "13900000004",
+   "direction": "out",
+   "status": "canceled",
+   "startedAt": "2026-12-08T17:31:03+08:00",
+   "answeredAt": null,
+   "endedAt": "2026-12-08T17:31:23+08:00",
+   "durationSec": 0,
+   "seen": true,
+   "handledBy": "",
+   "hasRecording": false,
+   "summary": null,
+   "transcript": null,
+   "name": "老王",
+   "nameSource": "contact"
+  },
+  {
+   "id": 2,
+   "deviceId": "866000000001001",
+   "peer": "13900000004",
+   "number": "13900000004",
+   "direction": "in",
+   "status": "completed",
+   "startedAt": "2026-12-08T18:01:03+08:00",
+   "answeredAt": "2026-12-08T18:01:09+08:00",
+   "endedAt": "2026-12-08T18:03:22+08:00",
+   "durationSec": 133,
+   "seen": true,
+   "handledBy": "",
+   "hasRecording": false,
+   "summary": null,
+   "transcript": null,
+   "name": "老王",
+   "nameSource": "contact"
+  },
+  {
+   "id": 3,
+   "deviceId": "866000000001001",
+   "peer": "02012345678",
+   "number": "02012345678",
+   "direction": "in",
+   "status": "rejected",
+   "startedAt": "2026-12-09T17:21:03+08:00",
+   "answeredAt": null,
+   "endedAt": "2026-12-09T17:21:07+08:00",
+   "durationSec": 0,
+   "seen": true,
+   "handledBy": "",
+   "hasRecording": false,
+   "summary": null,
+   "transcript": null,
+   "name": "物业服务中心",
+   "nameSource": "contact"
+  },
+  {
+   "id": 4,
+   "deviceId": "866000000001001",
+   "peer": "13900000004",
+   "number": "13900000004",
+   "direction": "out",
+   "status": "completed",
+   "startedAt": "2026-12-10T15:01:03+08:00",
+   "answeredAt": "2026-12-10T15:01:12+08:00",
+   "endedAt": "2026-12-10T15:02:00+08:00",
+   "durationSec": 48,
+   "seen": true,
+   "handledBy": "",
+   "hasRecording": false,
+   "summary": null,
+   "transcript": null,
+   "name": "老王",
+   "nameSource": "contact"
+  },
+  {
+   "id": 5,
+   "deviceId": "866000000001001",
+   "peer": "17000000005",
+   "number": "17000000005",
+   "direction": "in",
+   "status": "completed",
+   "startedAt": "2026-12-11T15:01:03+08:00",
+   "answeredAt": "2026-12-11T15:01:23+08:00",
+   "endedAt": "2026-12-11T15:01:38+08:00",
+   "durationSec": 15,
+   "seen": true,
+   "handledBy": "assistant",
+   "hasRecording": true,
+   "summary": {
+    "caller": "某贷款公司",
+    "purpose": "推销贷款",
+    "urgency": "低",
+    "callback": "不需要",
+    "category": "推销广告",
+    "brief": "推销贷款，聊了两句就挂了"
+   },
+   "transcript": [
+    {
+     "role": "assistant",
+     "text": "您好，请问有什么事？",
+     "final": true,
+     "at": "2026-12-11T03:48:01Z"
+    },
+    {
+     "role": "caller",
+     "text": "您好，我们这边有一笔低息贷款。",
+     "final": true,
+     "at": "2026-12-11T03:48:05Z"
+    },
+    {
+     "role": "assistant",
+     "text": "不需要，谢谢，再见。",
+     "final": true,
+     "at": "2026-12-11T03:48:11Z"
+    }
+   ]
+  },
+  {
+   "id": 6,
+   "deviceId": "866000000001001",
+   "peer": "13900000003",
+   "number": "13900000003",
+   "direction": "in",
+   "status": "completed",
+   "startedAt": "2026-12-11T16:41:03+08:00",
+   "answeredAt": "2026-12-11T16:41:23+08:00",
+   "endedAt": "2026-12-11T16:42:05+08:00",
+   "durationSec": 42,
+   "seen": true,
+   "handledBy": "assistant",
+   "hasRecording": true,
+   "summary": {
+    "caller": "张师傅",
+    "purpose": "送冰箱",
+    "urgency": "中",
+    "callback": "今天回个电话",
+    "category": "快递外卖",
+    "brief": "明天十点送冰箱，问家里有没有人"
+   },
+   "transcript": [
+    {
+     "role": "assistant",
+     "text": "您好，请问是哪位？",
+     "final": true,
+     "at": "2026-12-11T05:20:01Z"
+    },
+    {
+     "role": "caller",
+     "text": "你好，我是送冰箱的张师傅。明天上午十点送过去，家里有人吗？",
+     "final": true,
+     "at": "2026-12-11T05:20:07Z"
+    },
+    {
+     "role": "assistant",
+     "text": "好的，我转告他，让他给您回电话。",
+     "final": true,
+     "at": "2026-12-11T05:20:15Z"
+    }
+   ],
+   "name": "张师傅",
+   "nameSource": "contact"
+  },
+  {
+   "id": 7,
+   "deviceId": "866000000001001",
+   "peer": "075512345678",
+   "number": "075512345678",
+   "direction": "in",
+   "status": "missed",
+   "startedAt": "2026-12-11T17:23:03+08:00",
+   "answeredAt": null,
+   "endedAt": "2026-12-11T17:23:11+08:00",
+   "durationSec": 0,
+   "seen": false,
+   "handledBy": "",
+   "hasRecording": false,
+   "summary": null,
+   "transcript": null
+  }
+ ]
+}

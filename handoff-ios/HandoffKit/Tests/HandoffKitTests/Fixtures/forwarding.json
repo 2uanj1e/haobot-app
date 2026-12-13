@@ -1,0 +1,28 @@
+{
+ "items": [
+  {
+   "reason": 0,
+   "name": "无条件转移",
+   "enabled": false,
+   "number": ""
+  },
+  {
+   "reason": 1,
+   "name": "遇忙转移",
+   "enabled": false,
+   "number": ""
+  },
+  {
+   "reason": 2,
+   "name": "无应答转移",
+   "enabled": false,
+   "number": ""
+  },
+  {
+   "reason": 3,
+   "name": "无法接通时转移",
+   "enabled": false,
+   "number": ""
+  }
+ ]
+}

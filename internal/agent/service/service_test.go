@@ -110,6 +110,7 @@ func mmsPush() []byte {
 	subject := append([]byte{0xEA}, cstr("照片")...) // charset UTF-8, then text
 	push = append(push, 0x96, byte(len(subject)))
 	push = append(push, subject...)
+	push = append(push, 0x8A, 0x82) // informational
 	push = append(push, 0x8E, 0x02, 0x10, 0x00, 0x83)
 	return append(push, cstr("http://mmsc.example/x")...)
 }
@@ -160,7 +161,8 @@ func TestSyncStoresTextAndMMSDropsBinaryAndClearsModem(t *testing.T) {
 	if m := kinds["95588"]; m.Body != "SIM 卡里的短信" {
 		t.Fatalf("SIM message %+v", m)
 	}
-	if m := kinds["+8613800000000"]; m.Kind != store.KindMMS || m.Body != "照片" || m.MMSURL != "http://mmsc.example/x" || m.MMSSize != 4096 {
+	if m := kinds["+8613800000000"]; m.Kind != store.KindMMS || m.Body != "照片" || m.MMSClass != "informational" ||
+		m.MMSURL != "http://mmsc.example/x" || m.MMSSize != 4096 {
 		t.Fatalf("MMS message %+v", m)
 	}
 	fake.mu.Lock()

@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/f0rmatting/haobot/internal/agent/classify"
 	"github.com/f0rmatting/haobot/internal/agent/service"
 	"github.com/f0rmatting/haobot/internal/agent/store"
 )
@@ -162,12 +163,86 @@ func absentBarkFields(t *testing.T, fields map[string]string, names ...string) {
 	}
 }
 
+func TestBarkVerificationCopy(t *testing.T) {
+	const mobile = "(验证密码)123456，尊敬的用户，您正在登录中国移动 APP，该验证码5分钟内有效。请勿泄露或转发他人，谨防被骗。【中国移动】"
+	const loose = "本次登录请使用 012345，5 分钟内有效"
+	for _, tc := range []struct{ body, category, want string }{
+		{mobile, "", "123456"},
+		{loose, classify.Verification, "012345"},
+		{loose, "", ""},
+		{loose, classify.Notice, ""},
+		{"本次支付 123456 元", classify.Verification, ""},
+	} {
+		m := store.Message{Kind: store.KindSMS, Body: tc.body, Category: tc.category, Complete: true}
+		for _, secret := range []string{"", barkTestSecret} {
+			for _, mask := range []bool{false, true} {
+				fields, err := barkPayload(BarkConfig{Secret: secret}, MessageNote(m, "", "", mask))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if secret != "" {
+					absentBarkFields(t, fields, "copy", "autoCopy")
+					fields, _ = decryptBark(t, fields, secret)
+				}
+				if mask || tc.want == "" {
+					absentBarkFields(t, fields, "copy", "autoCopy")
+					if tc.want != "" && strings.Contains(fields["body"], tc.want) {
+						t.Error("masked Bark body exposed the code")
+					}
+				} else if fields["copy"] != tc.want || fields["autoCopy"] != "1" {
+					t.Errorf("wrong copy fields for %q, category %q, encrypted %t", tc.body, tc.category, secret != "")
+				}
+			}
+		}
+	}
+}
+
+func TestBarkQueuesOnceBeforeClassification(t *testing.T) {
+	st, ctx, now := openStore(t), t.Context(), time.Now()
+	if _, err := st.SaveSegment(ctx, store.Segment{PDUHash: "sms", PDU: "p", Sender: "10086", SentAt: now,
+		ReceivedAt: now, Total: 1, Seq: 1, Body: "(验证密码)123456，5分钟内有效"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.AssemblePending(ctx, now, time.Hour, nil)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	cfg := Config{Rules: DefaultRules(), Bark: BarkConfig{Enabled: true, Key: barkTestKey}, Telegram: testConfig("")}
+	n := Notifier{Store: st, Config: func(context.Context) (Config, error) { return cfg, nil },
+		ClassifierReady: func(context.Context) bool { return true }}
+	n.init() // Inspect the queues without starting any delivery workers.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n.pushMessage(ctx, rows[0].ID)
+	}()
+	select {
+	case note := <-n.queues[KindBark]:
+		if note.Code != "123456" || len(n.queues[KindTelegram]) != 0 {
+			t.Fatal("missing code or other channel pushed early")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Bark waited for classification")
+	}
+	if err := st.SetCategory(ctx, rows[0].ID, classify.Verification, classify.SourceLLM, now); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+		if len(n.queues[KindBark]) != 0 || len(n.queues[KindTelegram]) != 1 {
+			t.Fatal("duplicate Bark or missed the other channel")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("notification still pending")
+	}
+}
+
 // TestBarkRequestFields checks the plaintext payload, masking and links.
 func TestBarkRequestFields(t *testing.T) {
 	cfg, requests := barkServer(t)
 	fields := sendBark(t, cfg, smsForBark(false), requests).fields
 	want := map[string]string{
-		"device_key": barkTestKey, "copy": "654321", "title": "💬 短信",
+		"device_key": barkTestKey, "copy": "654321", "autoCopy": "1", "title": "💬 短信",
 		"body": "来自 95588 · 01-01 00:00\n\n" + barkTestSMS, "url": barkTestLink + "/messages", "group": "短信",
 	}
 	if !maps.Equal(fields, want) {
@@ -175,7 +250,7 @@ func TestBarkRequestFields(t *testing.T) {
 	}
 	cfg.Link = ""
 	fields = sendBark(t, cfg, smsForBark(true), requests).fields
-	absentBarkFields(t, fields, "copy", "url")
+	absentBarkFields(t, fields, "copy", "autoCopy", "url")
 	if strings.Contains(fields["body"], "654321") || !strings.Contains(fields["body"], "••••••") {
 		t.Errorf("masked body = %q", fields["body"])
 	}
@@ -293,7 +368,7 @@ func TestBarkEncrypts(t *testing.T) {
 	for _, secret := range []string{barkTestSecret, barkTestSecret, strings.Repeat("A", 24), strings.Repeat("B", 32)} {
 		cfg.Secret = secret
 		req := sendBark(t, cfg, n, requests)
-		absentBarkFields(t, req.fields, "title", "body", "copy", "url")
+		absentBarkFields(t, req.fields, "title", "body", "copy", "autoCopy", "url")
 		if bytes.Contains(req.raw, []byte("654321")) || req.fields["device_key"] != barkTestKey || req.fields["group"] != "短信" {
 			t.Errorf("encrypted envelope = %s", req.raw)
 		}
@@ -302,7 +377,8 @@ func TestBarkEncrypts(t *testing.T) {
 		}
 		prevIV = req.fields["iv"]
 		plain, raw := decryptBark(t, req.fields, secret)
-		if plain["copy"] != "654321" || !strings.Contains(plain["body"], "654321") || plain["title"] != n.heading() || plain["url"] != barkTestLink+"/messages" || !strings.Contains(raw, "<手机>&") {
+		if plain["copy"] != "654321" || plain["autoCopy"] != "1" || !strings.Contains(plain["body"], "654321") ||
+			plain["title"] != n.heading() || plain["url"] != barkTestLink+"/messages" || !strings.Contains(raw, "<手机>&") {
 			t.Errorf("decrypted payload = %s", raw)
 		}
 	}

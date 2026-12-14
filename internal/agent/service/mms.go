@@ -52,7 +52,7 @@ func (s *Service) DownloadMMS(ctx context.Context, msg store.Message) error {
 	if err := s.store.StartMMSDownload(ctx, msg.ID); err != nil {
 		s.mmsBusy.Store(false)
 		if errors.Is(err, store.ErrNotFound) {
-			return errors.New("这条彩信正在下载")
+			return errors.New("这条彩信已下载或正在下载")
 		}
 		return err
 	}
@@ -82,6 +82,9 @@ func (s *Service) fetchMMS(msg store.Message, carrier mms.Carrier) {
 			s.log.Error("record MMS download", "id", msg.ID, "error", err)
 		}
 	} else {
+		if s.opts.OnMMSDownloaded != nil {
+			s.opts.OnMMSDownloaded()
+		}
 		s.note(ctx, "info", fmt.Sprintf("已下载来自 %s 的彩信（%d 个部分，用时 %s）", msg.Sender, len(retrieved.Parts), time.Since(start).Round(time.Second)))
 	}
 	s.hub.Publish(TopicMessages)

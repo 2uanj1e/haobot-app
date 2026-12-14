@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Observation
 
 private struct Block: Decodable {
@@ -124,9 +125,11 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
     public private(set) var callbacks: [Callback] = []
 
     public private(set) var resending: Set<Int> = []
+    public private(set) var downloadingMMS: Set<Int> = []
 
     private let api: API
     private let folder: CacheFolder
+    private let mmsFolder: CacheFolder
     private let messageBlocks: BlockCache<Message>
     private let callBlocks: BlockCache<CallRecord>
     @ObservationIgnored private var erased = false
@@ -138,6 +141,7 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
     public init(api: API, folder: URL) {
         self.api = api
         self.folder = CacheFolder(url: folder)
+        mmsFolder = CacheFolder(url: folder.appending(path: "MMS"))
         // Try the most recently written file of each block first.
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
         let contents = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
@@ -260,6 +264,41 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
 }
 
 extension Library {
+    public func downloadMMS(_ message: Message) async throws {
+        guard !erased else { throw APIError.unpaired }
+        // The web client may have started a download while the alert was open.
+        guard message.canDownloadMMS, let current = messages.first(where: { $0.id == message.id }),
+              current.conversationID == message.conversationID, current.sentAt == message.sentAt, current.canDownloadMMS,
+              downloadingMMS.insert(message.id).inserted else { return }
+        defer { downloadingMMS.remove(message.id) }
+        let _: OK = try await api.send("POST", "/api/messages/\(message.id)/mms/download")
+        try await sync(.messages)
+    }
+
+    public func mmsImage(_ part: MMSPart, in message: Message) async -> CGImage? {
+        guard !erased, message.isDownloadedMMS, part.isImage,
+              part.url == "/api/messages/\(message.id)/mms/\(part.id)" else { return nil }
+        // Both SQLite row IDs can be reused after a deletion.
+        let name = "\(message.id)-\(message.sentAt.timeIntervalSince1970)-\(part.id)-\(part.size)"
+        let file = mmsFolder.url.appending(path: name)
+        if let cached = try? Data(contentsOf: file), let image = await Self.thumbnail(cached) {
+            return erased || Task.isCancelled ? nil : image
+        }
+        guard !erased, !Task.isCancelled, let data = try? await api.data(part.url),
+              let image = await Self.thumbnail(data), !erased, !Task.isCancelled else { return nil }
+        _ = mmsFolder.write(data, named: name)
+        return image
+    }
+
+    private nonisolated static func thumbnail(_ data: Data) async -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1024
+        ] as CFDictionary)
+    }
+
     func sendMessage(to number: String, cardID: String, text: String) async throws -> Message {
         guard !erased else { throw APIError.unpaired }
         return try await api.send("POST", "/api/messages/send", ["deviceId": cardID, "to": number, "text": text])

@@ -92,7 +92,7 @@ func MessageNote(m store.Message, name, device string, maskCodes bool) Note {
 	}
 	n.Meta = append(append([]Span{{Text: "来自 "}}, who(m.Sender, name)...), Span{Text: " · " + m.ReceivedAt.Format("01-02 15:04")})
 	body := m.Body
-	code := classify.ExtractCode(body)
+	code := classify.MessageCode(body, m.Category)
 	if maskCodes && code != "" {
 		body = strings.ReplaceAll(body, code, strings.Repeat("•", len([]rune(code))))
 	}

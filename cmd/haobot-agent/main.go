@@ -371,7 +371,8 @@ func runServe(args []string) error {
 			worker.Wake()
 			notifier.Messages(msgs)
 		},
-		Screen: calls.Reject,
+		OnMMSDownloaded: func() { worker.Wake() },
+		Screen:          calls.Reject,
 		OnCall: func(e service.CallEvent) {
 			if !calls.Hush(e) {
 				notifier.Call(e)
@@ -389,6 +390,7 @@ func runServe(args []string) error {
 	worker = classify.NewWorker(st, conf.LLM, client, log,
 		func() { devices.Hub().Publish(service.TopicMessages) },
 		func(level, text string) { devices.Note(ctx, level, text) })
+	worker.Phonebook = book
 	aide.Note = devices.Note
 	notifier.Note = devices.Note
 	srv, err := web.New(web.Deps{

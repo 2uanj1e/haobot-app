@@ -162,6 +162,31 @@ func TestLoginLockout(t *testing.T) {
 	}
 }
 
+func TestMessageJSONCode(t *testing.T) {
+	const mobile = "(验证密码)123456，尊敬的用户，您正在登录中国移动 APP，该验证码5分钟内有效。请勿泄露或转发他人，谨防被骗。【中国移动】"
+	const loose = "本次操作请填写 048216，五分钟内有效"
+	var s Server
+	for _, tc := range []struct {
+		body, category, direction, kind string
+		binary                          bool
+		want                            string
+	}{
+		{mobile, "", store.DirectionIn, store.KindSMS, false, "123456"},
+		{loose, classify.Verification, store.DirectionIn, store.KindSMS, false, "048216"},
+		{loose, "", store.DirectionIn, store.KindSMS, false, ""},
+		{loose, classify.Notice, store.DirectionIn, store.KindSMS, false, ""},
+		{"本次扣款 123456 元", classify.Verification, store.DirectionIn, store.KindSMS, false, ""},
+		{mobile, classify.Verification, store.DirectionOut, store.KindSMS, false, ""},
+		{mobile, classify.Verification, store.DirectionIn, store.KindMMS, false, ""},
+		{mobile, classify.Verification, store.DirectionIn, store.KindSMS, true, ""},
+	} {
+		m := store.Message{Body: tc.body, Category: tc.category, Direction: tc.direction, Kind: tc.kind, Binary: tc.binary}
+		if got := s.toMessageJSON(t.Context(), m).Code; got != tc.want {
+			t.Errorf("code for %+v = %q, want %q", tc, got, tc.want)
+		}
+	}
+}
+
 func TestMessagesListDeleteAndCode(t *testing.T) {
 	e := newTestEnv(t)
 	e.login(t)

@@ -6,19 +6,24 @@ struct MessagesView: View {
     @State private var deletion: (row: Conversation, upTo: Int)?
     let library: Library
 
+    private var hasFilter: Bool {
+        model.messageFilter.unreadOnly || model.messageFilter.cardID != nil || model.messageFilter.category != nil
+    }
+
     var body: some View {
         @Bindable var model = model
-        let rows = conversations(model.messageFilter.apply(library.messages) { model.names.name($0.peer, server: $0.name) })
+        let categories = Set(library.messages.lazy.map(\.category).filter { !$0.isEmpty }).sorted()
+        let rows = conversations(library.messages, filter: model.messageFilter) { model.names.name($0.peer, server: $0.name) }
         messageList(rows)
         .navigationTitle("短信")
         .toolbarTitleDisplayMode(.inlineLarge)
         .searchable(text: $model.messageFilter.search, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if model.messageFilter.unreadOnly || model.messageFilter.cardID != nil {
-                    filterMenu.buttonStyle(.borderedProminent)
+                if hasFilter {
+                    filterMenu(categories).buttonStyle(.borderedProminent)
                 } else {
-                    filterMenu
+                    filterMenu(categories)
                 }
                 Button("写短信", systemImage: "square.and.pencil") { model.showsComposer = true }
             }
@@ -43,6 +48,11 @@ struct MessagesView: View {
         .onChange(of: library.cards.map(\.id), initial: true) { _, ids in
             if let id = model.messageFilter.cardID, ids.count < 2 || !ids.contains(id) {
                 model.messageFilter.cardID = nil
+            }
+        }
+        .onChange(of: categories, initial: true) { _, choices in
+            if let category = model.messageFilter.category, !choices.contains(category) {
+                model.messageFilter.category = nil
             }
         }
         .modifier(PageFeedback())
@@ -83,7 +93,7 @@ struct MessagesView: View {
                 Group {
                     if !model.messageFilter.search.isEmpty {
                         ContentUnavailableView.search(text: model.messageFilter.search)
-                    } else if model.waitingForFirstSync && !model.messageFilter.unreadOnly && model.messageFilter.cardID == nil {
+                    } else if model.waitingForFirstSync && !hasFilter {
                         ProgressView()
                     } else {
                         ContentUnavailableView(model.messageFilter.unreadOnly ? "没有未读短信" : "没有短信", systemImage: "message")
@@ -99,7 +109,7 @@ struct MessagesView: View {
         model.names.name(row.peer, server: row.last.name)
     }
 
-    private var filterMenu: some View {
+    private func filterMenu(_ categories: [String]) -> some View {
         @Bindable var model = model
         return Menu {
             Picker("筛选", selection: $model.messageFilter.unreadOnly) {
@@ -115,9 +125,49 @@ struct MessagesView: View {
                 }
                 .pickerStyle(.inline)
             }
+            if !categories.isEmpty {
+                Divider()
+                Picker("分类", selection: $model.messageFilter.category) {
+                    Text("全部分类").tag(nil as String?)
+                    ForEach(categories, id: \.self) { category in
+                        Text(verbatim: category).tag(Optional(category))
+                    }
+                }
+                .pickerStyle(.inline)
+            }
         } label: {
             Label("筛选", systemImage: "line.3.horizontal.decrease")
         }
+    }
+}
+
+private struct CategoryBadge: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let category: String
+
+    private var tint: Color {
+        switch category {
+        case "验证码": .blue
+        case "账单交易": .green
+        case "快递物流": .teal
+        case "营销推广": .orange
+        case "推销骚扰": .red
+        case "运营商": .indigo
+        case "通知提醒": .purple
+        case "个人消息": .cyan
+        default: .gray
+        }
+    }
+
+    var body: some View {
+        Text(verbatim: category)
+            .font(.caption2.weight(.medium))
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+            .layoutPriority(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .foregroundStyle(.primary)
+            .background(tint.opacity(0.16), in: Capsule())
     }
 }
 
@@ -134,6 +184,7 @@ private struct ConversationRow: View {
         let message = row.last
         let time = timeText(message.sentAt, now: now)
         let code = message.code.flatMap { $0.isEmpty ? nil : $0 }
+        let category = row.category.isEmpty ? nil : row.category
         let preview = (message.direction == "out" ? "你：" : "") + message.displayBody
         let headerLayout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
@@ -166,10 +217,13 @@ private struct ConversationRow: View {
                     if let code {
                         CodeRow(code: code) { Task { await model.copy(message) } }
                     }
-                    Text(verbatim: preview)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(typeSize.isAccessibilitySize ? nil : (code == nil ? 2 : 1))
+                    headerLayout {
+                        if let category { CategoryBadge(category: category) }
+                        Text(verbatim: preview)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : (code == nil ? 2 : 1))
+                    }
                 }
             }
         }
@@ -178,7 +232,7 @@ private struct ConversationRow: View {
             HStack {
                 Button { model.messagesPath.append(route) } label: {
                     let spokenCode = code?.filter { !$0.isWhitespace }.map(String.init).joined(separator: " ")
-                    Text(verbatim: [name, row.unread > 0 ? "未读" : nil, card, spokenCode, time, preview]
+                    Text(verbatim: [name, row.unread > 0 ? "未读" : nil, card, spokenCode, time, category, preview]
                         .compactMap { $0 }.joined(separator: "，"))
                 }
                 if code != nil {

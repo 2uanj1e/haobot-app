@@ -43,6 +43,9 @@ func TestMMSDownloadLifecycle(t *testing.T) {
 	if err := s.SaveMMSContent(ctx, m.ID, "", parts); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.StartMMSDownload(ctx, m.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("already downloaded: %v", err)
+	}
 	got, err := s.GetMessage(ctx, m.ID)
 	if err != nil || got.MMSState != MMSDownloaded || got.Body != "主题" {
 		t.Fatalf("message %+v, %v", got, err)
@@ -101,6 +104,40 @@ func TestMMSDownloadFailureAndRestart(t *testing.T) {
 	defer s.Close()
 	if got, _ := s.GetMessage(ctx, m.ID); got.MMSState != MMSFailed || got.MMSError == "" {
 		t.Fatalf("download left running after restart: %+v", got)
+	}
+}
+
+func TestMMSReclassifiesContent(t *testing.T) {
+	s, ctx, now := openTest(t), t.Context(), time.Now()
+	m := addMMS(t, s)
+	if err := s.SetCategory(ctx, m.ID, "营销推广", "rule", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartMMSDownload(ctx, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveMMSContent(ctx, m.ID, "", []MMSPart{{ContentType: "text/plain", Text: "已签收"}}); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := s.SetPendingCategory(ctx, m, "营销推广", "llm", now); err != nil || saved {
+		t.Fatalf("stale title result: saved=%v err=%v", saved, err)
+	}
+	pending, err := s.Unclassified(ctx, 1)
+	if err != nil || len(pending) != 1 || pending[0].MMSState != MMSDownloaded ||
+		pending[0].CategorySource != "" || !pending[0].ClassifiedAt.IsZero() {
+		t.Fatalf("content not queued: %+v, %v", pending, err)
+	}
+	if saved, err := s.SetPendingCategory(ctx, pending[0], "快递物流", "llm", now); err != nil || !saved {
+		t.Fatalf("content result: saved=%v err=%v", saved, err)
+	}
+	if err := s.SetCategory(ctx, m.ID, "通知提醒", "manual", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveMMSContent(ctx, m.ID, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetMessage(ctx, m.ID); err != nil || got.Category != "通知提醒" || got.CategorySource != "manual" {
+		t.Fatalf("manual category lost: %+v, %v", got, err)
 	}
 }
 

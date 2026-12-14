@@ -184,7 +184,7 @@ func TestOpenMigratesFirstReleaseSchema(t *testing.T) {
 		t.Fatalf("changed=%d err=%v", changed, err)
 	}
 	messages, _, err := s.ListMessages(ctx, Filter{}, 10, 0)
-	if err != nil || len(messages) != 1 || messages[0].Body != "30EB1F" || !messages[0].Binary {
+	if err != nil || len(messages) != 1 || messages[0].Body != "30EB1F" || !messages[0].Binary || messages[0].MMSClass != "" {
 		t.Fatalf("messages=%+v err=%v", messages, err)
 	}
 	// The same decoder version does not run twice.

@@ -48,12 +48,41 @@ func TestParseNotificationUTF8(t *testing.T) {
 		TransactionID: "T123",
 		From:          "+8613800000000",
 		Subject:       "你好",
+		Class:         "personal",
 		Size:          8000,
 		Expiry:        received.Add(72 * time.Hour),
 		URL:           "http://mmsc.example/abc",
 	}
 	if n != want {
 		t.Fatalf("got %+v\nwant %+v", n, want)
+	}
+}
+
+func TestNotificationMessageClass(t *testing.T) {
+	for _, tc := range []struct {
+		value []byte
+		want  string
+	}{
+		{nil, ""},
+		{[]byte{0x80}, "personal"},
+		{[]byte{0x81}, "advertisement"},
+		{[]byte{0x82}, "informational"},
+		{[]byte{0x83}, "auto"},
+		{[]byte{0x84}, ""},
+		{cstr("Advertisement"), "advertisement"},
+		{cstr("Custom-Class"), "Custom-Class"},
+	} {
+		pdu := []byte{0x8C, mmsNotification}
+		if tc.value != nil {
+			pdu = append(pdu, 0x8A)
+			pdu = append(pdu, tc.value...)
+		}
+		pdu = append(pdu, 0x83)
+		pdu = append(pdu, cstr("http://mmsc.example/abc")...)
+		n, err := ParseWAPPush(push(pdu), time.Now())
+		if err != nil || n.Class != tc.want || n.URL != "http://mmsc.example/abc" {
+			t.Fatalf("class %x: got %+v, %v, want %q", tc.value, n, err, tc.want)
+		}
 	}
 }
 

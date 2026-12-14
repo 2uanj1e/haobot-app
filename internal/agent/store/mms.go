@@ -21,7 +21,10 @@ type MMSPart struct {
 }
 
 // IsText reports a part shown as text: plain text, not SMIL layout.
-func (p MMSPart) IsText() bool { return p.ContentType == "text/plain" }
+func (p MMSPart) IsText() bool {
+	media, _, _ := strings.Cut(p.ContentType, ";")
+	return strings.EqualFold(strings.TrimSpace(media), "text/plain")
+}
 
 // interruptDownloads marks downloads cut short by a restart as failed.
 func interruptDownloads(db *sql.DB) error {
@@ -29,11 +32,12 @@ func interruptDownloads(db *sql.DB) error {
 	return err
 }
 
-// StartMMSDownload marks an MMS as downloading. It fails with ErrNotFound
-// for a message that is not an MMS or is downloading already.
+// StartMMSDownload claims an incoming notification once, even if the app
+// and the web client both saw the download button.
 func (s *Store) StartMMSDownload(ctx context.Context, id int64) error {
 	result, err := s.db.ExecContext(ctx, `UPDATE messages SET mms_state = ?, mms_error = ''
-		WHERE id = ? AND kind = ? AND mms_state <> ?`, MMSDownloading, id, KindMMS, MMSDownloading)
+		WHERE id = ? AND kind = ? AND direction = 'in' AND mms_state NOT IN (?, ?)`,
+		MMSDownloading, id, KindMMS, MMSDownloading, MMSDownloaded)
 	if err != nil {
 		return err
 	}
@@ -78,13 +82,18 @@ func (s *Store) SaveMMSContent(ctx context.Context, id int64, subject string, pa
 	if n, err := result.RowsAffected(); err != nil || n == 0 {
 		return cmp.Or(err, ErrNotFound)
 	}
+	// Queue the new content in the same transaction. Keep explicit user choices.
+	if _, err := tx.ExecContext(ctx, `UPDATE messages SET category = '', category_source = '', classified_at = 0
+		WHERE id = ? AND direction = 'in' AND category_source <> 'manual'`, id); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
 // MMSParts lists the parts of an MMS in order, with text inline.
 func (s *Store) MMSParts(ctx context.Context, id int64) ([]MMSPart, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, content_type, name, length(data),
-		CASE WHEN content_type = 'text/plain' THEN CAST(data AS TEXT) ELSE '' END
+		CASE WHEN content_type LIKE 'text/plain%' THEN CAST(data AS TEXT) ELSE '' END
 		FROM mms_parts WHERE message_id = ? ORDER BY seq`, id)
 	if err != nil {
 		return nil, err
@@ -95,6 +104,9 @@ func (s *Store) MMSParts(ctx context.Context, id int64) ([]MMSPart, error) {
 		p := MMSPart{MessageID: id}
 		if err := rows.Scan(&p.ID, &p.ContentType, &p.Name, &p.Size, &p.Text); err != nil {
 			return nil, err
+		}
+		if !p.IsText() {
+			p.Text = ""
 		}
 		out = append(out, p)
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"regexp"
 	"slices"
@@ -169,7 +170,7 @@ func TestPhoneAccess(t *testing.T) {
 	}
 	for _, route := range []string{
 		"POST /api/devices/0/console", "POST /api/devices/0/reboot", "POST /api/devices/0/radio",
-		"POST /api/devices/0/sim/pin", "POST /api/messages/1/mms/download",
+		"POST /api/devices/0/sim/pin",
 		"PUT /api/settings/password", "PUT /api/settings/assistant", "POST /api/app/pairing",
 		"GET /api/app/devices", "DELETE /api/app/devices/1",
 	} {
@@ -202,6 +203,58 @@ func TestPhoneAccess(t *testing.T) {
 	}
 }
 
+func TestPhoneMMSAccess(t *testing.T) {
+	s := retentionServer(t)
+	ctx, now := t.Context(), time.Now()
+	if _, err := s.Store.SaveSegment(ctx, store.Segment{
+		PDUHash: "mms", PDU: "p", Sender: "10655", SentAt: now, ReceivedAt: now,
+		Total: 1, Seq: 1, Body: "00", Binary: true, Port: 2948, DeviceID: "card",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	created, err := s.Store.AssemblePending(ctx, now, time.Hour, func(m *store.Message) {
+		m.Kind, m.Binary, m.MMSURL = store.KindMMS, false, "http://mmsc.example/1"
+		m.MMSClass = "advertisement"
+	})
+	if err != nil || len(created) != 1 {
+		t.Fatal(created, err)
+	}
+	id := created[0].ID
+	h := s.Handler()
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(ctx, method, path, nil)
+		req.Header.Set("Authorization", "Bearer test-phone")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	// The phone reaches the download handler. No modem is attached to this server.
+	resp := request("POST", "/api/messages/"+itoa(id)+"/mms/download")
+	var problem apiError
+	if resp.Code != http.StatusServiceUnavailable || json.Unmarshal(resp.Body.Bytes(), &problem) != nil || problem.Error != "收到这条彩信的设备未连接，无法下载" {
+		t.Fatalf("MMS download: HTTP %d, %s", resp.Code, resp.Body)
+	}
+	const png = "\x89PNG\r\n\x1a\n0000"
+	if err := s.Store.SaveMMSContent(ctx, id, "", []store.MMSPart{
+		{ContentType: "image/png", Data: []byte(png)},
+		{ContentType: "text/plain; charset=utf-8", Text: "物流通知"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var block struct{ Items []messageJSON }
+	resp = request("GET", "/api/app/messages/0")
+	if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &block) != nil || len(block.Items) != 1 || len(block.Items[0].MMSParts) != 2 {
+		t.Fatalf("MMS block: HTTP %d, %s", resp.Code, resp.Body)
+	}
+	if m := block.Items[0]; m.MMSClass != "advertisement" || m.MMSParts[1].Text != "物流通知" {
+		t.Fatalf("MMS metadata: %s", resp.Body)
+	}
+	resp = request("GET", block.Items[0].MMSParts[0].URL)
+	if resp.Code != 200 || resp.Body.String() != png {
+		t.Fatalf("MMS part: HTTP %d, %q", resp.Code, resp.Body)
+	}
+}
+
 func TestPhoneRoutesExist(t *testing.T) {
 	e := newTestEnv(t)
 	e.login(t)
@@ -226,7 +279,8 @@ func TestPhoneRoutesExist(t *testing.T) {
 		"GET /api/devices/{id}/assistant", "PUT /api/devices/{id}/assistant", "PATCH /api/settings/assistant",
 		"GET /api/app/messages", "GET /api/app/messages/{block}", "GET /api/app/calls", "GET /api/app/calls/{block}",
 		"POST /api/conversations/read", "POST /api/conversations/delete",
-		"POST /api/messages/send", "POST /api/messages/{id}/resend",
+		"POST /api/messages/send", "POST /api/messages/{id}/resend", "GET /api/messages/{id}/mms/{part}",
+		"POST /api/messages/{id}/mms/download",
 		"POST /api/calls/seen", "POST /api/calls/delete", "GET /api/calls/callbacks",
 		"POST /api/calls/{id}/callback-done", "GET /api/calls/{id}/recording",
 		"GET /api/settings/assistant", "GET /api/settings/notify", "PUT /api/settings/notify/rules",

@@ -189,6 +189,38 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
     #expect(matches().map(\.id) == [2])
 }
 
+@Test func categoryFilterUsesLastMessageInEachConversation() throws {
+    // 以整段会话的最后一条为准。旧消息命中分类、搜索或未读条件，都不能改变会话分类。
+    let older = try message(30, fields: ["sentAt": "2026-12-10T00:00:00Z", "category": "验证码", "body": "登录"])
+    let latest = try message(3, fields: ["kind": "mms", "category": "通知提醒", "read": true])
+    let secondCard = try message(5, card: "second", fields: ["category": "验证码"])
+    let previous = try message(6, peer: "10086", fields: ["category": "验证码"])
+    let uncategorized = try message(7, peer: "10086", fields: ["direction": "out"])
+    let rows = [latest, older, uncategorized, secondCard, previous]
+    var filter = MessageFilter()
+    func matches() -> [Conversation] { conversations(rows, filter: filter) }
+
+    filter.category = "验证码"
+    #expect(matches().map(\.last.id) == [5])
+    #expect(filter.apply(rows) { _ in "" }.map(\.id) == [5])
+    filter.cardID = "first"
+    filter.unreadOnly = true
+    filter.search = "登录"
+    #expect(matches().isEmpty)
+    filter.category = "通知提醒"
+    #expect(matches().map(\.last.id) == [30])
+    #expect(matches().first?.category == "通知提醒")
+    filter.category = nil
+    #expect(matches().first?.category == "通知提醒")
+    filter.category = "通知提醒"
+    filter.search = ""
+    filter.unreadOnly = false
+    #expect(matches().map(\.last.id) == [3])
+    #expect(matches().first?.unread == 1)
+    filter.category = nil
+    #expect(matches().map(\.last.id) == [7, 3])
+}
+
 @Test func parts() {
     #expect(smsParts("") == 0)
     for (value, count, expected) in [("字", 70, 1), ("字", 71, 2), ("A", 160, 1), ("A", 161, 2),
@@ -337,9 +369,143 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
     #expect(urls.map(\.absoluteString) == ["https://example.com/a", "http://example.org/b"])
     #expect(try message(1, fields: ["body": "正文"]).displayBody == "正文")
     #expect(try message(2, fields: ["binary": true]).displayBody == "这条内容显示不了")
-    #expect(try message(3, fields: ["kind": "mms"]).displayBody == "彩信要用 SIM 卡流量，这里不下载")
+    let legacy = try message(3, fields: ["kind": "mms"])
+    #expect(legacy.mmsState == nil && legacy.mmsParts.isEmpty)
+    #expect(legacy.mmsError == nil && legacy.mmsSize == nil && legacy.mmsExpiry == nil && legacy.mmsClass == nil)
+    #expect(legacy.displayBody == "彩信，点下面的按钮下载" && legacy.canDownloadMMS)
+    #expect(try message(4, fields: ["kind": "mms", "mmsState": "downloading"]).displayBody == "彩信正在下载")
+    #expect(try message(5, fields: ["kind": "mms", "mmsState": "downloaded"]).displayBody == "彩信内容为空")
     let status: Status = try API.decode(Data(#"{"devices":[{"id":"a"},{"id":"b","name":"主号"}]}"#.utf8))
     #expect(status.devices.map(\.smsLabel) == ["SIM 卡", "主号"])
+}
+
+@Test func mmsNotification() throws {
+    let expiry = try #require(Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 12, day: 20)))
+    let pending = try message(1, fields: [
+        "kind": "mms", "mmsState": "pending", "body": "本周优惠", "mmsSize": 35 * 1024,
+        "mmsExpiry": expiry.ISO8601Format(), "mmsClass": "advertisement", "category": "营销推广"
+    ])
+    let now = try #require(goTime("2026-12-12T02:00:00Z"))
+    #expect(pending.canDownloadMMS && pending.displayBody == "彩信，点下面的按钮下载")
+    #expect(pending.category == "营销推广")
+    #expect(pending.mmsInfo(now: now) == "主题：本周优惠 · 35 KB · 12月20日前可下载 · 运营商标为广告")
+    #expect(pending.mmsExpiry == expiry)
+    #expect(pending.mmsInfo(now: expiry).contains("已过期，可能下载不到"))
+    let failed = try message(2, fields: ["kind": "mms", "mmsState": "failed", "mmsError": "彩信中心没有响应"])
+    #expect(failed.canDownloadMMS && failed.displayBody == "彩信下载失败：彩信中心没有响应")
+    #expect(failed.mmsInfo(now: now).isEmpty)
+}
+
+@MainActor @Test func downloadMMS() async throws {
+    let server = StubServer()
+    let folder = try TestFolder()
+    defer { server.close(); folder.remove() }
+    func page(_ state: String) -> String {
+        #"""
+        {"items":[{"id":1,"deviceId":"first","peer":"13812345678","direction":"in",
+        "sentAt":"2026-12-11T06:50:15Z","kind":"mms","mmsState":"\#(state)"}]}
+        """#
+    }
+    try FileManager.default.createDirectory(at: folder.url, withIntermediateDirectories: true)
+    try Data(page("failed").utf8).write(to: folder.file("messages-0-0000000000000001.json"))
+    let library = Library(api: server.api, folder: folder.url)
+    for fields in [[:], ["kind": "mms", "direction": "out"], ["kind": "mms", "mmsState": "downloading"],
+                   ["kind": "mms", "mmsState": "downloaded"]] {
+        let row = try message(1, fields: fields)
+        #expect(!row.canDownloadMMS)
+        try await library.downloadMMS(row)
+    }
+    try await library.downloadMMS(message(1, card: "second", fields: ["kind": "mms"]))
+    try await library.downloadMMS(message(2, fields: ["kind": "mms"]))
+    #expect(server.requests.isEmpty)
+
+    let failed = try #require(library.messages.first)
+    server.reply(503, #"{"error":"正在通话，挂断后再下载彩信"}"#)
+    await #expect(throws: APIError.rejected("正在通话，挂断后再下载彩信")) {
+        try await library.downloadMMS(failed)
+    }
+    #expect(library.downloadingMMS.isEmpty)
+    let pending = server.exchange()
+    server.reply(200, manifest([(0, 2)]))
+    server.reply(200, page("downloading"))
+    let request = Task { try await library.downloadMMS(failed) }
+    try await waitUntil { server.requests.count == 2 }
+    #expect(library.downloadingMMS == [1])
+    try await library.downloadMMS(failed)
+    finishReply(pending, #"{"mmsState":"downloading"}"#)
+    try await request.value
+    #expect(library.downloadingMMS.isEmpty && library.messages.first?.mmsState == "downloading")
+    try await library.downloadMMS(failed) // Stale alert after the status changed.
+    let path = "/api/messages/1/mms/download"
+    #expect(server.requests.compactMap(\.httpMethod) == ["POST", "POST", "GET", "GET"])
+    #expect(server.requests.compactMap { $0.url?.path } == [path, path, syncPath, syncPath + "/0"])
+    #expect(server.requests.first?.value(forHTTPHeaderField: "Authorization") == "Bearer " + server.pairing.token)
+}
+
+@Test func downloadedMMS() throws {
+    func part(_ id: Int, _ type: String, text: String? = nil) -> [String: Any] {
+        var row: [String: Any] = ["id": id, "contentType": type, "size": 42, "url": "/api/messages/1/mms/\(id)"]
+        row["text"] = text
+        return row
+    }
+    func downloaded(_ parts: [[String: Any]]) throws -> Message {
+        try message(1, fields: ["kind": "mms", "binary": true, "mmsState": "downloaded", "mmsParts": parts])
+    }
+    let smil = part(1, "application/smil", text: "<smil/>")
+    var image = part(2, "image/jpeg")
+    image["name"] = "photo.jpg"
+    let mixed = try downloaded([smil, part(3, "text/plain; charset=utf-8", text: "快递到了"), image,
+                                part(4, "text/plain", text: ""), part(5, "text/html", text: "https://example.com/a")])
+    #expect(mixed.mmsAttachments.map(\.id) == [2])
+    #expect(mixed.displayBody == "快递到了\nhttps://example.com/a")
+    #expect(links(in: mixed.displayBody).map(\.absoluteString) == ["https://example.com/a"])
+    var filter = MessageFilter()
+    filter.search = "快递"
+    #expect(filter.apply([mixed], name: { _ in "" }) == [mixed])
+
+    let photo = try downloaded([image])
+    let attachment = try #require(photo.mmsParts.first)
+    #expect(attachment.id == 2 && attachment.name == "photo.jpg" && attachment.size == 42)
+    #expect(attachment.url == "/api/messages/1/mms/2" && attachment.text == nil)
+    #expect(photo.displayBody == "[图片]")
+    #expect(try downloaded([smil, image, part(3, "audio/amr")]).displayBody == "[图片] [附件]")
+    #expect(try downloaded([smil]).displayBody == "彩信内容为空")
+}
+
+@MainActor @Test func mmsImageCache() async throws {
+    let server = StubServer()
+    let folder = try TestFolder()
+    defer { server.close(); folder.remove() }
+    let library = Library(api: server.api, folder: folder.url)
+    let png = try #require(Data(base64Encoded:
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+    let path = "/api/messages/1/mms/2"
+    let photo = try message(1, fields: ["kind": "mms", "mmsState": "downloaded", "mmsParts": [
+        ["id": 2, "contentType": "image/png", "size": png.count, "url": path]
+    ]])
+    let part = try #require(photo.mmsParts.first)
+    server.fail(.notConnectedToInternet)
+    #expect(await library.mmsImage(part, in: photo) == nil)
+    server.reply(200, "broken image")
+    #expect(await library.mmsImage(part, in: photo) == nil)
+    #expect(!folder.exists)
+
+    let reply = server.exchange()
+    reply.yield(.headers(200))
+    reply.yield(.bytes(png))
+    reply.yield(.end)
+    reply.finish()
+    #expect(await library.mmsImage(part, in: photo)?.width == 1)
+    let request = try #require(server.requests.last)
+    #expect(request.httpMethod == "GET" && request.url?.path == path)
+    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + server.pairing.token)
+
+    #expect(try folder.names() == ["MMS"])
+    let reopened = Library(api: server.api, folder: folder.url)
+    #expect(await reopened.mmsImage(part, in: photo)?.width == 1)
+    #expect(server.requests.count == 3)
+    reopened.erase()
+    #expect(!folder.exists)
 }
 
 @MainActor @Test(arguments: [true, false], [true, false]) func draftSurvivesSend(sheet: Bool, lost: Bool) async throws {

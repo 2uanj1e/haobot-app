@@ -23,11 +23,16 @@ type redaction struct {
 	keep func(match string) bool
 }
 
-const codeKeywords = `验证码|校验码|动态码|确认码|识别码|激活码|安全码|动态密码|随机码|verification code|security code|code|Code|CODE|OTP`
+const codeKeywords = `动态验证码|短信验证码|登录验证码|安全验证码|交易验证码|验证码号|验证码|校验码|动态码|确认码|识别码|激活码|安全码|动态密码|随机码|` +
+	`验证密码|短信密码|一次性密码|授权码|登录码|认证码|口令码|` +
+	`(?i:\b(?:(?:verification|verify|confirmation|security|auth|authentication|login|access|pin|2fa) +code|one[- ]time +(?:password|code)|passcode|otp|(?:your +)?code(?: +is)?))`
 
 // codeGap is what may sit between a keyword and the code: punctuation,
 // spaces, Chinese words such as "为", or an English "is".
-const codeGap = `(?:[^0-9A-Za-z\n]|is){0,12}`
+const codeGap = `(?:[^0-9A-Za-z\n]|(?i:is)){0,12}`
+
+// A brand can separate the digits from the keyword, e.g. "123456 is your Google verification code".
+const codeFirst = `\b([0-9]{4,8})\b(?:[^0-9\n]{0,10}|(?i: *(?:is your|是你的|是您的) +[a-z][a-z .-]{0,24} +))(?:` + codeKeywords + `)`
 
 // Separators that may sit between a keyword ("单号") and its value.
 const valueGap = `\s*(?:是|为|:|：|#)?\s*`
@@ -38,7 +43,7 @@ const valueGap = `\s*(?:是|为|:|：|#)?\s*`
 var redactions = []redaction{
 	// Verification codes in both orders: "验证码：123456" and "123456是您的验证码".
 	{kind: "验证码", re: regexp.MustCompile(`(?:` + codeKeywords + `)` + codeGap + `([0-9A-Za-z]{4,8})\b`), group: 1, keep: hasNoDigit},
-	{kind: "验证码", re: regexp.MustCompile(`\b([0-9]{4,8})[^0-9\n]{0,10}(?:` + codeKeywords + `)`), group: 1},
+	{kind: "验证码", re: regexp.MustCompile(codeFirst), group: 1},
 	// Codes that unlock something: lockers, parcels, coupons, gift cards.
 	{kind: "取件码", re: regexp.MustCompile(`(?:取件码|提货码|取货码|取餐码|开箱码|提取码|兑换码|券码|核销码|激活码|邀请码|授权码|卡密|密钥)[^0-9A-Za-z\n]{0,6}([0-9A-Za-z][0-9A-Za-z-]{2,31})`), group: 1},
 	{kind: "密码", re: regexp.MustCompile(`(?:密码|口令|password|Password|PIN码?|pwd)` + valueGap + `([^\s，。,;；]{4,32})`), group: 1},
@@ -183,12 +188,17 @@ func RedactSender(sender string) string {
 // codePattern finds the verification code to offer for copying.
 var codePattern = []*regexp.Regexp{
 	regexp.MustCompile(`(?:` + codeKeywords + `)` + codeGap + `([0-9]{4,8})\b`),
-	regexp.MustCompile(`\b([0-9]{4,8})[^0-9\n]{0,10}(?:` + codeKeywords + `)`),
+	regexp.MustCompile(codeFirst),
 	regexp.MustCompile(`(?:` + codeKeywords + `)` + codeGap + `([0-9A-Za-z]{4,8})\b`),
 }
 
+var nonVerificationCode = regexp.MustCompile(`(?i)\b(?:zip|postal|bar) *code\b`)
+
 // ExtractCode returns the verification code in text, or "".
 func ExtractCode(text string) string {
+	if nonVerificationCode.MatchString(text) {
+		text = nonVerificationCode.ReplaceAllString(text, "\n")
+	}
 	for _, re := range codePattern {
 		for _, sub := range re.FindAllStringSubmatch(text, -1) {
 			if !hasNoDigit(sub[1]) {
@@ -197,4 +207,35 @@ func ExtractCode(text string) string {
 		}
 	}
 	return ""
+}
+
+var (
+	looseDigits = regexp.MustCompile(`\b[0-9]{4,8}\b`)
+	// Standalone years, YYYYMM and YYYYMMDD are often dates in reminders.
+	dateDigits    = regexp.MustCompile(`^(?:19|20)\d{2}(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])?)?$`)
+	notCodeBefore = regexp.MustCompile(`(?i)(?:[¥￥$€£]|[＊*][ -]*|\d[ /.,:-]+|人民币|金额|余额|尾号|末四位|后四位|手机(?:号码?)?|电话|\b(?:cny|rmb|usd)|(?:zip|postal|bar) *code(?: is)?)[\s:：]*$`)
+	notCodeAfter  = regexp.MustCompile(`(?i)^\s*(?:[年月日元]|[ -]*[＊*]|万元|美元|港元|欧元|人民币|块钱|(?:cny|rmb|usd)\b|[./:-]\d|,\d{3})`)
+)
+
+// ExtractCodeLoose is only for messages already classified as verification.
+// Count candidates before excluding dates, amounts and fragments of phone numbers.
+func ExtractCodeLoose(text string) string {
+	matches := looseDigits.FindAllStringIndex(text, 2)
+	if len(matches) != 1 {
+		return ""
+	}
+	start, end := matches[0][0], matches[0][1]
+	code := text[start:end]
+	if dateDigits.MatchString(code) || notCodeBefore.MatchString(text[:start]) || notCodeAfter.MatchString(text[end:]) {
+		return ""
+	}
+	return code
+}
+
+// MessageCode uses the category already available to the app or push channel.
+func MessageCode(text, category string) string {
+	if code := ExtractCode(text); code != "" || category != Verification {
+		return code
+	}
+	return ExtractCodeLoose(text)
 }

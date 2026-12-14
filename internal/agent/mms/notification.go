@@ -24,6 +24,7 @@ type Notification struct {
 	TransactionID string
 	From          string
 	Subject       string
+	Class         string // X-Mms-Message-Class, when given
 	Size          int64
 	// Expiry is the absolute deadline for downloading, zero if not given.
 	Expiry time.Time
@@ -116,6 +117,10 @@ func parseNotification(data []byte, received time.Time) (Notification, error) {
 			}
 		case 0x16: // Subject
 			if n.Subject, err = r.encodedString(); err != nil {
+				return n, err
+			}
+		case 0x0A: // X-Mms-Message-Class
+			if n.Class, err = r.messageClass(); err != nil {
 				return n, err
 			}
 		case 0x0E: // X-Mms-Message-Size
@@ -307,6 +312,28 @@ func (r *reader) from() (string, error) {
 		address = address[:i]
 	}
 	return address, nil
+}
+
+func (r *reader) messageClass() (string, error) {
+	classes := [...]string{"personal", "advertisement", "informational", "auto"}
+	b, err := r.peek()
+	if err != nil {
+		return "", err
+	}
+	if b >= 0x80 && int(b-0x80) < len(classes) {
+		r.i++
+		return classes[b-0x80], nil
+	}
+	if b >= 0x80 || b <= 31 {
+		return "", r.skipValue()
+	}
+	text, err := r.textString()
+	for _, class := range classes {
+		if strings.EqualFold(text, class) {
+			return class, nil
+		}
+	}
+	return text, err
 }
 
 func (r *reader) expiry(received time.Time) (time.Time, error) {

@@ -237,6 +237,17 @@ public struct SignalCell: Decodable, Sendable, Equatable {
     }
 }
 
+public struct MMSPart: Decodable, Sendable, Equatable, Identifiable {
+    public let id: Int
+    public let contentType: String
+    public let name: String?
+    public let size: Int
+    public let text: String?
+    public let url: String
+
+    public var isImage: Bool { contentType.hasPrefix("image/") }
+}
+
 public struct Message: Decodable, Sendable, Equatable, Identifiable {
     public let id: Int
     public let deviceId: String
@@ -257,11 +268,18 @@ public struct Message: Decodable, Sendable, Equatable, Identifiable {
     public let code: String?
     public let complete: Bool
     public let binary: Bool
+    public let mmsState: String?
+    public let mmsError: String?
+    public let mmsSize: Int?
+    public let mmsExpiry: Date?
+    public let mmsClass: String?
+    public let mmsParts: [MMSPart]
 
     private enum CodingKeys: CodingKey {
         case id, deviceId, peer, direction, sentAt, receivedAt, sender
         case body, read, kind, category, status, error, name
         case nameSource, avatar, code, complete, binary
+        case mmsState, mmsError, mmsSize, mmsExpiry, mmsClass, mmsParts
     }
 
     public init(from decoder: Decoder) throws {
@@ -285,6 +303,12 @@ public struct Message: Decodable, Sendable, Equatable, Identifiable {
         code = try fields.optional(.code)
         complete = try fields.value(.complete, default: true)
         binary = try fields.value(.binary, default: false)
+        mmsState = try fields.optional(.mmsState)
+        mmsError = try fields.optional(.mmsError)
+        mmsSize = try fields.optional(.mmsSize)
+        mmsExpiry = try fields.optionalDate(.mmsExpiry)
+        mmsClass = try fields.optional(.mmsClass)
+        mmsParts = try fields.decodeIfPresent(Rows<MMSPart>.self, forKey: .mmsParts)?.elements ?? []
     }
 }
 

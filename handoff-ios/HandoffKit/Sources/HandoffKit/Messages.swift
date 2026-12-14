@@ -14,6 +14,7 @@ public struct Conversation: Identifiable, Equatable, Sendable {
     public let cardID: String
     public let peer: String
     public let last: Message
+    public let category: String
     public let unread: Int
     public var id: ID { ID(cardID: cardID, peer: peer) }
 }
@@ -28,26 +29,44 @@ extension Message {
 public struct MessageFilter: Equatable, Sendable {
     public var search = ""
     public var cardID: String?
+    public var category: String?
     public var unreadOnly = false
 
     public init() {}
 
     public func apply(_ messages: [Message], name: (Message) -> String) -> [Message] {
+        matching(messages, name: name).rows.sorted { $0.order > $1.order }
+    }
+
+    fileprivate func matching(_ messages: [Message], name: (Message) -> String)
+        -> (rows: [Message], latest: [Conversation.ID: Message]) {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let number = phoneKey(query)
-        return messages.filter { message in
+        // Decide on the whole thread before a search or unread filter can hide its latest message.
+        var latest: [Conversation.ID: Message] = [:]
+        if category != nil || unreadOnly || !query.isEmpty {
+            latest = Dictionary(messages.lazy.map { ($0.conversationID, $0) },
+                                uniquingKeysWith: { $0.order > $1.order ? $0 : $1 })
+        }
+        let rows = messages.filter { message in
             guard cardID == nil || cardID == message.deviceId, !unreadOnly || message.isUnread else { return false }
+            if let category, latest[message.conversationID]?.category != category { return false }
             return query.isEmpty || message.body.localizedCaseInsensitiveContains(query)
+                || message.mmsText.localizedCaseInsensitiveContains(query)
                 || message.peer.localizedCaseInsensitiveContains(query) || name(message).localizedCaseInsensitiveContains(query)
                 || (!number.isEmpty && phoneKey(message.peer).localizedCaseInsensitiveContains(number))
-        }.sorted { $0.order > $1.order }
+        }
+        return (rows, latest)
     }
 }
 
-public func conversations(_ messages: [Message]) -> [Conversation] {
-    Dictionary(grouping: messages, by: \.conversationID).compactMap { id, rows in
+public func conversations(_ messages: [Message], filter: MessageFilter = .init(),
+                          name: (Message) -> String = { _ in "" }) -> [Conversation] {
+    let matches = filter.matching(messages, name: name)
+    return Dictionary(grouping: matches.rows, by: \.conversationID).compactMap { id, rows in
         guard let last = rows.max(by: { $0.order < $1.order }) else { return nil }
-        return Conversation(cardID: id.cardID, peer: id.peer, last: last, unread: rows.count(where: \.isUnread))
+        return Conversation(cardID: id.cardID, peer: id.peer, last: last,
+                            category: (matches.latest[id] ?? last).category, unread: rows.count(where: \.isUnread))
     }.sorted { $0.last.order > $1.last.order }
 }
 
@@ -152,9 +171,71 @@ public func smsRecipient(_ text: String) -> String? {
     }
 }
 
+private extension MMSPart {
+    var mediaType: String {
+        contentType.prefix { $0 != ";" }.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+}
+
 public extension Message {
+    var isDownloadedMMS: Bool { kind == "mms" && mmsState == "downloaded" }
+    var canDownloadMMS: Bool {
+        kind == "mms" && direction == "in" && mmsState != "downloaded" && mmsState != "downloading"
+    }
+
+    func mmsInfo(now: Date) -> String {
+        guard kind == "mms", !isDownloadedMMS else { return "" }
+        var info: [String] = []
+        let subject = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !subject.isEmpty { info.append("主题：\(subject)") }
+        if let size = mmsSize, size > 0 {
+            let label = size.formatted(.byteCount(style: .binary, allowedUnits: .all).locale(Locale(identifier: "zh_CN")))
+            info.append(label.replacingOccurrences(of: "\u{a0}", with: " ").uppercased())
+        }
+        if let expiry = mmsExpiry {
+            let date = Calendar(identifier: .gregorian).dateComponents([.month, .day], from: expiry)
+            info.append(expiry <= now ? "已过期，可能下载不到" : "\(date.month!)月\(date.day!)日前可下载")
+        }
+        switch mmsClass {
+        case "advertisement": info.append("运营商标为广告")
+        case "personal": info.append("运营商标为个人")
+        case "informational": info.append("运营商标为资讯")
+        case "auto": info.append("运营商标为自动消息")
+        default: break
+        }
+        return info.joined(separator: " · ")
+    }
+
+    var mmsText: String {
+        guard isDownloadedMMS else { return "" }
+        return mmsParts.filter { $0.mediaType != "application/smil" }
+            .compactMap { $0.text?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    var mmsAttachments: [MMSPart] {
+        guard isDownloadedMMS else { return [] }
+        return mmsParts.filter { part in
+            let type = part.mediaType
+            return part.text == nil && type != "application/smil" && type != "text/plain"
+        }
+    }
+
     var displayBody: String {
-        if kind == "mms" { return "彩信要用 SIM 卡流量，这里不下载" }
+        if isDownloadedMMS {
+            let text = mmsText
+            if !text.isEmpty { return text }
+            let labels = mmsAttachments.map { $0.isImage ? "[图片]" : "[附件]" }
+            return labels.isEmpty ? "彩信内容为空" : labels.joined(separator: " ")
+        }
+        if kind == "mms" {
+            if mmsState == "downloading" { return "彩信正在下载" }
+            if mmsState == "failed" {
+                guard let mmsError, !mmsError.isEmpty else { return "彩信下载失败" }
+                return "彩信下载失败：\(mmsError)"
+            }
+            return "彩信，点下面的按钮下载"
+        }
         if binary { return "这条内容显示不了" }
         return body
     }

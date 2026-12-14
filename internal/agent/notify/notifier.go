@@ -184,8 +184,7 @@ func (n *Notifier) note(ctx context.Context, level, text string) {
 	}
 }
 
-// Messages pushes newly received SMS once they are classified, or after a
-// short wait when classification is slow or off.
+// Messages queues incoming text messages for the enabled channels.
 func (n *Notifier) Messages(msgs []store.Message) {
 	ctx := context.Background()
 	cfg, err := n.Config(ctx)
@@ -201,23 +200,47 @@ func (n *Notifier) Messages(msgs []store.Message) {
 }
 
 func (n *Notifier) pushMessage(ctx context.Context, id int64) {
-	deadline := time.Now().Add(classifyWait)
-	wait := n.ClassifierReady != nil && n.ClassifierReady(ctx)
-	for {
-		m, err := n.Store.GetMessage(ctx, id)
-		if err != nil {
+	m, err := n.Store.GetMessage(ctx, id)
+	if err != nil {
+		return
+	}
+	barkQueued := false
+	if m.Category == "" && n.ClassifierReady != nil && n.ClassifierReady(ctx) {
+		cfg, err := n.Config(ctx)
+		if err != nil || !cfg.Rules.SMS {
 			return
 		}
-		if m.Category != "" || !wait || time.Now().After(deadline) {
-			cfg, err := n.Config(ctx)
-			if err != nil || !cfg.Rules.wantsSMS(m.Category) {
+		// Bark can offer a code immediately unless category filters decide
+		// whether this SMS may be pushed. Other channels keep their usual tags.
+		if m.Kind == store.KindSMS && cfg.Bark.Ready() && len(cfg.Rules.SkipCategories) == 0 {
+			n.enqueue(Config{Bark: cfg.Bark}, n.messageNote(ctx, m, cfg.Rules.MaskCodes))
+			barkQueued = true
+			cfg.Bark.Enabled = false
+			if !cfg.Any() {
 				return
 			}
-			n.enqueue(cfg, MessageNote(m, n.name(m.Peer), n.deviceName(ctx, m.DeviceID), cfg.Rules.MaskCodes))
-			return
 		}
-		time.Sleep(time.Second)
+		deadline := time.Now().Add(classifyWait)
+		for m.Category == "" && time.Now().Before(deadline) {
+			time.Sleep(time.Second)
+			m, err = n.Store.GetMessage(ctx, id)
+			if err != nil {
+				return
+			}
+		}
 	}
+	cfg, err := n.Config(ctx)
+	if err != nil || !cfg.Rules.wantsSMS(m.Category) {
+		return
+	}
+	if barkQueued {
+		cfg.Bark.Enabled = false
+	}
+	n.enqueue(cfg, n.messageNote(ctx, m, cfg.Rules.MaskCodes))
+}
+
+func (n *Notifier) messageNote(ctx context.Context, m store.Message, maskCodes bool) Note {
+	return MessageNote(m, n.name(m.Peer), n.deviceName(ctx, m.DeviceID), maskCodes)
 }
 
 // Call pushes a call event when the rules ask for it.

@@ -47,6 +47,8 @@ type Options struct {
 	PIN func(deviceID string) (string, error)
 	// OnMessages is called with the messages a sync just stored.
 	OnMessages func([]store.Message)
+	// OnMMSDownloaded wakes the classifier without sending a second new-message notification.
+	OnMMSDownloaded func()
 	// Hub receives change notifications; shared by all devices.
 	Hub *Hub
 	// GiveUpAfter makes Run return after that many failed connection
@@ -708,7 +710,7 @@ func finalizeMMS(msg *store.Message) {
 	if u, err := url.Parse(n.URL); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
 		msg.MMSURL = n.URL
 	}
-	msg.MMSSize, msg.MMSExpiry = n.Size, n.Expiry
+	msg.MMSSize, msg.MMSExpiry, msg.MMSClass = n.Size, n.Expiry, n.Class
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {

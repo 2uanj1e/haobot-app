@@ -101,6 +101,9 @@ var appRoutes = map[string]bool{
 	"GET /api/contacts/{id}/avatar":       true,
 	"GET /api/yellowpages/logos/{file}":   true,
 	"GET /api/yellowpages/orgs/{id}/logo": true,
+
+	"GET /api/messages/{id}/mms/{part}":    true,
+	"POST /api/messages/{id}/mms/download": true,
 }
 
 type phoneIDKey struct{}

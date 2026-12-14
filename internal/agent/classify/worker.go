@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/f0rmatting/haobot/internal/agent/phonebook"
 	"github.com/f0rmatting/haobot/internal/agent/store"
 )
 
@@ -29,6 +31,8 @@ const (
 
 // Worker classifies new messages in the background.
 type Worker struct {
+	Phonebook *phonebook.Book
+
 	store  *store.Store
 	config func(context.Context) (Config, error)
 	client *Client
@@ -152,15 +156,24 @@ func (w *Worker) batch(ctx context.Context) (int, error) {
 			waiting = true
 			continue
 		}
-		w.logDecision(ctx, m.ID, d, err)
 		if d.Call != nil {
-			w.setModelDown(err != nil)
+			w.setModelDown(d.Call.Err != "")
+			if d.Source == SourceRule {
+				// Keep the failed title request and the local decision separate.
+				w.logDecision(ctx, m.ID, Decision{Source: SourceLLM, Call: d.Call}, nil)
+				d.Call = nil
+			}
 		}
+		w.logDecision(ctx, m.ID, d, err)
 		if err != nil {
 			return done, w.fail(err)
 		}
-		if err := w.store.SetCategory(ctx, m.ID, d.Category, d.Source, time.Now()); err != nil {
+		saved, err := w.store.SetPendingCategory(ctx, m, d.Category, d.Source, time.Now())
+		if err != nil {
 			return done, w.fail(err)
+		}
+		if !saved {
+			continue
 		}
 		done++
 		if d.Source == SourceLLM {
@@ -228,12 +241,65 @@ func (w *Worker) fail(err error) error {
 type Decision struct {
 	Category string
 	Source   string // SourceRule or SourceLLM
-	Rule     string // why a rule decided; empty for the model
+	Rule     string // why a rule decided, or what the model saw for an MMS
 	Call     *Call  // the model request, when one was made
 }
 
 // ErrNoModel means classification waits for a model to be configured.
 var ErrNoModel = errors.New("大模型未启用或配置不完整，新短信会保持“待分类”，配置好后自动分类")
+
+// RedactMessage shares the model input with the web preview. Without a
+// downloaded text part, an MMS has at most a title to classify.
+func RedactMessage(ctx context.Context, st *store.Store, m store.Message) (text string, findings []Finding, title bool, err error) {
+	body := m.Body
+	if m.Kind == store.KindMMS {
+		body = ""
+		if m.MMSState == store.MMSDownloaded {
+			body, err = st.MMSText(ctx, m.ID)
+			if err != nil {
+				return "", nil, false, err
+			}
+		}
+		if body == "" {
+			title = true
+			body = strings.TrimSpace(m.Body)
+			// finalizeMMS appends the unverified From claim to the subject.
+			if strings.HasSuffix(body, "，未经核实）") {
+				body, _, _ = strings.Cut(body, "（彩信里写的发件人：")
+				body = strings.TrimSpace(body)
+			}
+		}
+	}
+	text, findings = Redact(body)
+	if title && text != "" {
+		text = "彩信标题：" + text
+	}
+	return text, findings, title, nil
+}
+
+func ruleDecision(cfg Config, name, reason string) Decision {
+	if !cfg.Has(name) {
+		name = Other
+	}
+	if !cfg.Has(name) && len(cfg.Categories) > 0 {
+		name = cfg.Categories[len(cfg.Categories)-1].Name
+	}
+	return Decision{Category: name, Source: SourceRule, Rule: reason}
+}
+
+func mmsSenderDecision(cfg Config, sender string) Decision {
+	number := phonebook.Key(sender)
+	switch {
+	case strings.HasPrefix(number, "106"):
+		return ruleDecision(cfg, Marketing, "彩信来自 106 开头的号码")
+	case number != "" && len(number) < 11 && strings.Trim(number, "0123456789") == "":
+		return ruleDecision(cfg, Marketing, "彩信来自短号码")
+	case len(number) == 11 && number[0] == '1' && mobileSender.MatchString(number):
+		return ruleDecision(cfg, Personal, "彩信来自普通手机号")
+	default:
+		return ruleDecision(cfg, Marketing, "彩信缺少其他分类依据，按营销处理")
+	}
+}
 
 // Classify asks the model for the category of one message; only redacted
 // text ever reaches it. Binary messages carry no text to judge and get a
@@ -241,31 +307,41 @@ var ErrNoModel = errors.New("大模型未启用或配置不完整，新短信会
 // the failed Call for the log.
 func (w *Worker) Classify(ctx context.Context, cfg Config, m store.Message) (Decision, error) {
 	if m.Binary {
-		name := Other
-		if !cfg.Has(name) {
-			name = cfg.Categories[len(cfg.Categories)-1].Name
-		}
-		return Decision{Category: name, Source: SourceRule, Rule: "二进制数据短信没有文字内容，固定归类"}, nil
+		return ruleDecision(cfg, Other, "二进制数据短信没有文字内容，固定归类"), nil
 	}
-	if m.Kind == store.KindMMS {
-		// Only the subject arrives, often none, so the model has nothing
-		// to go on; MMS that reach a personal number are nearly all
-		// advertising.
-		name := Marketing
-		if !cfg.Has(name) {
-			name = Other
-		}
-		if !cfg.Has(name) {
-			name = cfg.Categories[len(cfg.Categories)-1].Name
-		}
-		return Decision{Category: name, Source: SourceRule, Rule: "彩信基本都是营销广告，固定归类"}, nil
-	}
-	if !cfg.Ready() {
+	if m.Kind != store.KindMMS && !cfg.Ready() {
 		return Decision{}, ErrNoModel
 	}
-	redacted, _ := Redact(m.Body)
-	ctx, cancel := context.WithTimeout(ctx, classifyTimeout)
+	redacted, _, title, err := RedactMessage(ctx, w.store, m)
+	if err != nil {
+		return Decision{}, err
+	}
+	var reason string
+	if title {
+		entry, _ := w.Phonebook.Lookup(m.Sender)
+		switch {
+		case entry.Source == phonebook.SourceContact:
+			return ruleDecision(cfg, Personal, "彩信发件人在通讯录中"), nil
+		case strings.EqualFold(m.MMSClass, "advertisement"):
+			return ruleDecision(cfg, Marketing, "运营商将彩信标为广告"), nil
+		case redacted != "" && cfg.Ready():
+			reason = "根据彩信标题分类"
+		default:
+			return mmsSenderDecision(cfg, m.Sender), nil
+		}
+	} else if !cfg.Ready() {
+		return Decision{}, ErrNoModel
+	} else if m.Kind == store.KindMMS {
+		reason = "根据下载后的彩信正文分类"
+	}
+	callCtx, cancel := context.WithTimeout(ctx, classifyTimeout)
 	defer cancel()
-	result, call, err := w.client.Classify(ctx, cfg, RedactSender(m.Sender), redacted)
-	return Decision{Category: result.Category, Source: SourceLLM, Call: &call}, err
+	result, call, err := w.client.Classify(callCtx, cfg, RedactSender(m.Sender), redacted)
+	if title && err != nil && ctx.Err() == nil {
+		d := mmsSenderDecision(cfg, m.Sender)
+		d.Rule = "彩信标题分类失败，" + d.Rule
+		d.Call = &call
+		return d, nil
+	}
+	return Decision{Category: result.Category, Source: SourceLLM, Rule: reason, Call: &call}, err
 }

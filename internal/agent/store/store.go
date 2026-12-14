@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	mms_url     TEXT    NOT NULL DEFAULT '',
 	mms_size    INTEGER NOT NULL DEFAULT 0,
 	mms_expiry  INTEGER NOT NULL DEFAULT 0,
+	mms_class   TEXT    NOT NULL DEFAULT '',
 	mms_state   TEXT    NOT NULL DEFAULT '',
 	mms_error   TEXT    NOT NULL DEFAULT '',
 	category        TEXT    NOT NULL DEFAULT '',
@@ -232,6 +233,7 @@ var addedColumns = []struct{ table, column, definition string }{
 	{"messages", "mms_url", "TEXT NOT NULL DEFAULT ''"},
 	{"messages", "mms_size", "INTEGER NOT NULL DEFAULT 0"},
 	{"messages", "mms_expiry", "INTEGER NOT NULL DEFAULT 0"},
+	{"messages", "mms_class", "TEXT NOT NULL DEFAULT ''"},
 	{"messages", "mms_state", "TEXT NOT NULL DEFAULT ''"},
 	{"messages", "mms_error", "TEXT NOT NULL DEFAULT ''"},
 	{"messages", "category", "TEXT NOT NULL DEFAULT ''"},
@@ -354,6 +356,7 @@ type Message struct {
 	MMSURL    string
 	MMSSize   int64
 	MMSExpiry time.Time
+	MMSClass  string
 	// MMSState says whether the content has been fetched from the MMSC:
 	// "", MMSDownloading, MMSDownloaded or MMSFailed (see MMSError).
 	MMSState string
@@ -548,11 +551,11 @@ func (s *Store) AssemblePending(ctx context.Context, now time.Time, staleAfter t
 			expiry = msg.MMSExpiry.Unix()
 		}
 		result, err := tx.ExecContext(ctx, `
-			INSERT INTO messages (sender, body, sent_at, received_at, parts, complete, binary, kind, mms_url, mms_size, mms_expiry, read,
-				device_id, peer, direction)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'in')`,
+			INSERT INTO messages (sender, body, sent_at, received_at, parts, complete, binary, kind, mms_url, mms_size, mms_expiry,
+				mms_class, read, device_id, peer, direction)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'in')`,
 			msg.Sender, msg.Body, msg.SentAt.Unix(), msg.ReceivedAt.Unix(), msg.Parts, msg.Complete, msg.Binary,
-			msg.Kind, msg.MMSURL, msg.MMSSize, expiry, msg.DeviceID, msg.Peer)
+			msg.Kind, msg.MMSURL, msg.MMSSize, expiry, msg.MMSClass, msg.DeviceID, msg.Peer)
 		if err != nil {
 			return nil, fmt.Errorf("insert message: %w", err)
 		}
@@ -592,7 +595,7 @@ type Filter struct {
 const Uncategorized = "-"
 
 const messageColumns = `id, sender, body, sent_at, received_at, parts, complete, binary, kind, mms_url, mms_size, mms_expiry,
-	mms_state, mms_error, category, category_source, classified_at, read, device_id, peer, direction, status, error`
+	mms_class, mms_state, mms_error, category, category_source, classified_at, read, device_id, peer, direction, status, error`
 
 func (f Filter) where() (string, []any) {
 	var clauses []string
@@ -643,8 +646,8 @@ func scanMessage(row scanner) (Message, error) {
 	var m Message
 	var sentAt, receivedAt, expiry, classifiedAt int64
 	if err := row.Scan(&m.ID, &m.Sender, &m.Body, &sentAt, &receivedAt, &m.Parts, &m.Complete, &m.Binary,
-		&m.Kind, &m.MMSURL, &m.MMSSize, &expiry, &m.MMSState, &m.MMSError, &m.Category, &m.CategorySource, &classifiedAt, &m.Read,
-		&m.DeviceID, &m.Peer, &m.Direction, &m.Status, &m.Error); err != nil {
+		&m.Kind, &m.MMSURL, &m.MMSSize, &expiry, &m.MMSClass, &m.MMSState, &m.MMSError,
+		&m.Category, &m.CategorySource, &classifiedAt, &m.Read, &m.DeviceID, &m.Peer, &m.Direction, &m.Status, &m.Error); err != nil {
 		return m, err
 	}
 	m.SentAt, m.ReceivedAt = time.Unix(sentAt, 0), time.Unix(receivedAt, 0)
@@ -741,6 +744,19 @@ func (s *Store) SetCategory(ctx context.Context, id int64, category, source stri
 	return nil
 }
 
+// SetPendingCategory commits a worker result only if it still applies. A title
+// classification can finish after the MMS content or a manual choice arrives.
+func (s *Store) SetPendingCategory(ctx context.Context, m Message, category, source string, at time.Time) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `UPDATE messages SET category = ?, category_source = ?, classified_at = ?
+		WHERE id = ? AND category = '' AND (mms_state = ?) = ?`,
+		category, source, at.Unix(), m.ID, MMSDownloaded, m.MMSState == MMSDownloaded)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
 // ResetCategories queues messages for classification again: the given ids,
 // or with none every message whose category was not set by hand.
 func (s *Store) ResetCategories(ctx context.Context, ids []int64) (int, error) {
@@ -758,10 +774,11 @@ func (s *Store) ResetCategories(ctx context.Context, ids []int64) (int, error) {
 	return int(n), err
 }
 
-// Unclassified returns the oldest messages that still need a category.
+// Prioritize MMS notifications so that a backlog of SMS waiting for a model
+// cannot keep the user from seeing a category before downloading.
 func (s *Store) Unclassified(ctx context.Context, limit int) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+messageColumns+` FROM messages WHERE category = '' AND direction = 'in'
-		ORDER BY id LIMIT ?`, limit)
+		ORDER BY (kind = ? AND mms_state <> ?) DESC, id LIMIT ?`, KindMMS, MMSDownloaded, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -38,7 +38,7 @@ struct ThreadView: View {
                                     .padding(.vertical, 6)
                             }
                         }
-                        MessageBubble(message: message,
+                        MessageBubble(message: message, library: library,
                                       resending: library.resending.contains(message.id)) {
                             retry = message
                         }
@@ -237,17 +237,44 @@ struct ComposerFeedback: View {
 private struct MessageBubble: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
+    @State private var confirmingDownload = false
     let message: Message
+    let library: Library
     let resending: Bool
     let askToResend: () -> Void
 
     private var own: Bool { message.direction == "out" }
+    private var showsMMSDownload: Bool {
+        message.kind == "mms" && message.direction == "in" && !message.isDownloadedMMS
+    }
 
     var body: some View {
         VStack(alignment: own ? .trailing : .leading, spacing: 3) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: message.displayBody)
-                    .foregroundStyle(textColor)
+                let attachments = message.mmsAttachments
+                let text = attachments.contains(where: \.isImage) ? message.mmsText : message.displayBody
+                if attachments.isEmpty || !text.isEmpty {
+                    Text(verbatim: text)
+                        .foregroundStyle(textColor)
+                }
+                if showsMMSDownload {
+                    TimelineView(.everyMinute) { clock in
+                        let info = message.mmsInfo(now: max(clock.date, .now))
+                        if !info.isEmpty {
+                            Text(verbatim: info)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                ForEach(attachments) { part in
+                    if part.isImage {
+                        MMSImage(library: library, message: message, part: part)
+                            .foregroundStyle(textColor)
+                    } else if text.isEmpty {
+                        Text("[附件]").foregroundStyle(textColor)
+                    }
+                }
                 if !message.complete {
                     Text("还有一段没收到")
                         .font(.footnote)
@@ -271,7 +298,14 @@ private struct MessageBubble: View {
                     }
                 }
             }
-            if own && message.status == "sending" {
+            if message.direction == "in", !message.category.isEmpty {
+                Text("\(message.sentAt, style: .time) · \(message.category)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if showsMMSDownload {
+                downloadButton
+            } else if own && message.status == "sending" {
                 Text("发送中…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -293,8 +327,65 @@ private struct MessageBubble: View {
         .frame(maxWidth: .infinity, alignment: own ? .trailing : .leading)
     }
 
+    private var downloadButton: some View {
+        let busy = message.mmsState == "downloading" || library.downloadingMMS.contains(message.id)
+        return Button {
+            confirmingDownload = true
+        } label: {
+            HStack(spacing: 6) {
+                if busy {
+                    ProgressView().controlSize(.small)
+                    Text("下载中…")
+                } else {
+                    Text(message.mmsState == "failed" ? "重新下载" : "下载彩信")
+                }
+            }
+        }
+        .buttonStyle(.bordered)
+        .disabled(model.isOffline || busy)
+        .alert("下载彩信会让卡开一下彩信数据连接（cmwap，几秒钟），确定下载吗？", isPresented: $confirmingDownload) {
+            Button("下载") {
+                guard !model.isOffline, !busy, message.canDownloadMMS else { return }
+                Task { await model.run { try await library.downloadMMS(message) } }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .onChange(of: message.mmsState) { _, state in
+            confirmingDownload = false
+            if state == "failed" { model.showToast(message.displayBody) }
+        }
+    }
+
     private var textColor: Color {
-        if message.kind == "mms" || message.binary { return own ? .white.opacity(0.85) : .secondary }
+        if !message.isDownloadedMMS && (message.kind == "mms" || message.binary) {
+            return own ? .white.opacity(0.85) : .secondary
+        }
         return own ? .white : .primary
+    }
+}
+
+private struct MMSImage: View {
+    @Environment(AppModel.self) private var model
+    let library: Library
+    let message: Message
+    let part: MMSPart
+    @State private var image: CGImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(image, scale: 1, label: Text("彩信图片"))
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxHeight: 320)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                Text("[图片]")
+            }
+        }
+        .task(id: model.live?.link == .online) {
+            guard image == nil, let loaded = await library.mmsImage(part, in: message), !Task.isCancelled else { return }
+            image = loaded
+        }
     }
 }

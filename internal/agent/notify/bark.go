@@ -150,6 +150,7 @@ func barkPayload(cfg BarkConfig, n Note) (map[string]string, error) {
 	private := map[string]string{"title": n.heading(), "body": barkBody(n)}
 	if n.Code != "" {
 		private["copy"] = n.Code
+		private["autoCopy"] = "1"
 	}
 	fields := map[string]string{"device_key": cfg.Key, "group": "号小助"}
 	path := ""

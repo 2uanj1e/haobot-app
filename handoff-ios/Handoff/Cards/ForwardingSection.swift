@@ -15,7 +15,9 @@ struct ForwardingSection: View {
             if store.canAskForwarding {
                 controls
             } else {
-                Text("还没在你的卡上试过，试过没问题再打开").foregroundStyle(.secondary)
+                Text("这张卡插在家里的模组上，在这里查或设来电转移会用到卡上的流量，所以关掉了。要设转移，请打运营商客服（中国移动 10086）或用运营商的 App 办。")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } header: {
             Text("来电转移")
@@ -57,6 +59,9 @@ struct ForwardingSection: View {
             .accessibilityElement(children: .combine)
         case .failed(let reason):
             Text(verbatim: reason)
+            Text("有的运营商在 4G 通话（VoLTE）下不接受这样设置，可以打运营商客服或用运营商的 App 来设。")
+                .font(.subheadline).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             Button("再试一次") { Task { await store.askForwarding() } }
         case .loaded(let items):
             ForEach(names.indices, id: \.self) { reason in

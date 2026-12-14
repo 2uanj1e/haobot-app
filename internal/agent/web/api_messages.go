@@ -32,6 +32,7 @@ type messageJSON struct {
 	MMSURL         string     `json:"mmsUrl,omitempty"`
 	MMSSize        int64      `json:"mmsSize,omitempty"`
 	MMSExpiry      *time.Time `json:"mmsExpiry,omitempty"`
+	MMSClass       string     `json:"mmsClass,omitempty"`
 	MMSState       string     `json:"mmsState,omitempty"`
 	MMSError       string     `json:"mmsError,omitempty"`
 	MMSParts       []mmsPart  `json:"mmsParts,omitempty"`
@@ -52,7 +53,8 @@ func (s *Server) toMessageJSON(ctx context.Context, m store.Message) messageJSON
 	out := messageJSON{
 		ID: m.ID, Sender: m.Sender, Body: m.Body, SentAt: m.SentAt, ReceivedAt: m.ReceivedAt,
 		Parts: m.Parts, Complete: m.Complete, Binary: m.Binary, Kind: m.Kind,
-		MMSURL: m.MMSURL, MMSSize: m.MMSSize, MMSExpiry: timePtr(m.MMSExpiry), MMSState: m.MMSState, MMSError: m.MMSError,
+		MMSURL: m.MMSURL, MMSSize: m.MMSSize, MMSExpiry: timePtr(m.MMSExpiry), MMSClass: m.MMSClass,
+		MMSState: m.MMSState, MMSError: m.MMSError,
 		Category: m.Category, CategorySource: m.CategorySource, Read: m.Read,
 		DeviceID: m.DeviceID, Peer: m.Peer, Direction: m.Direction, Status: m.Status, Error: m.Error,
 		caller: s.messageCaller(m),
@@ -60,8 +62,8 @@ func (s *Server) toMessageJSON(ctx context.Context, m store.Message) messageJSON
 	if m.Kind == store.KindMMS && m.MMSState == store.MMSDownloaded {
 		out.MMSParts = s.mmsParts(ctx, m.ID)
 	}
-	if m.Direction == store.DirectionIn && !m.Binary && m.Kind == store.KindSMS && (m.Category == classify.Verification || classify.RuleVerification(m.Body)) {
-		out.Code = classify.ExtractCode(m.Body)
+	if m.Direction == store.DirectionIn && !m.Binary && m.Kind == store.KindSMS {
+		out.Code = classify.MessageCode(m.Body, m.Category)
 	}
 	return out
 }
@@ -136,7 +138,11 @@ func (s *Server) redactedMessage(w http.ResponseWriter, r *http.Request) {
 	if !found {
 		return
 	}
-	text, findings := classify.Redact(m.Body)
+	text, findings, _, err := classify.RedactMessage(r.Context(), s.Store, m)
+	if err != nil {
+		s.serverError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sender": classify.RedactSender(m.Sender), "text": text, "findings": findings,
 	})

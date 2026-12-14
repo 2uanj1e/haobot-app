@@ -74,14 +74,66 @@ func TestRedactKeepsUsefulContext(t *testing.T) {
 
 func TestExtractCode(t *testing.T) {
 	for in, want := range map[string]string{
-		"【支付宝】验证码：904721，用于登录":  "904721",
-		"328811 is your code":   "328811",
-		"您的快递已到驿站，取件请出示手机尾号":    "",
-		"登录验证码 A7K9Q2，10 分钟内有效": "A7K9Q2",
+		"(验证密码)123456，尊敬的用户，您正在登录中国移动 APP，该验证码5分钟内有效。请勿泄露或转发他人，谨防被骗。【中国移动】": "123456",
+		"Your verification code is 123456":        "123456",
+		"123456 is your Google verification code": "123456",
+		"G-123456 是你的 Google 验证码":                 "123456",
+		"Your ZIP code is 90210":                  "",
+		"Barcode: 123456":                         "",
+		"【支付宝】验证码：904721，用于登录":                    "904721",
+		"328811 is your code":                     "328811",
+		"您的快递已到驿站，取件请出示手机尾号":                      "",
+		"登录验证码 A7K9Q2，10 分钟内有效":                   "A7K9Q2",
 	} {
 		if got := ExtractCode(in); got != want {
 			t.Errorf("ExtractCode(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestCodeKeywords(t *testing.T) {
+	for _, keyword := range []string{
+		"验证密码", "短信密码", "动态验证码", "短信验证码", "登录验证码", "安全验证码", "交易验证码",
+		"一次性密码", "验证码号", "授权码", "登录码", "认证码", "口令码",
+		"verification code", "VERIFY CODE", "confirmation code", "Security Code", "auth code", "Authentication Code",
+		"login code", "access code", "one-time password", "one time password", "one-time code",
+		"Passcode", "otp", "PIN code", "2FA code", "Your code is", "CODE IS",
+	} {
+		text := keyword + ": 048216"
+		if code := ExtractCode(text); code != "048216" || !RuleVerification(text) {
+			t.Errorf("code for %q = %q", keyword, code)
+		}
+		if redacted, _ := Redact(text); strings.Contains(redacted, "048216") || !strings.Contains(redacted, "[验证码]") {
+			t.Errorf("Redact(%q) = %q", text, redacted)
+		}
+	}
+}
+
+func TestExtractCodeLoose(t *testing.T) {
+	for _, code := range []string{"0421", "048216", "87654321"} {
+		body := "请填写" + code + "，5分钟内有效。"
+		if got := MessageCode(body, Verification); got != code {
+			t.Errorf("MessageCode(%q) = %q", body, got)
+		}
+		for _, category := range []string{"", Finance, Notice} {
+			if got := MessageCode(body, category); got != "" {
+				t.Errorf("used fallback for category %q: %q", category, got)
+			}
+		}
+	}
+	for _, body := range []string{
+		"请填写 1234 或 5678", "123456 123456", "编号 A123456", "ref 123456A", "123", "123456789",
+		"账单金额 ¥123456", "付款 ￥ 123456", "到账 123456 元", "金额 1234.50", "请支付 1234.56元",
+		"2026年12月14日", "2026-12-14", "日期 20261214", "截至 202612", "年份 2026",
+		"13812345678", "138****5678", "138-****-5678", "138 - ＊＊＊ - 5678", "手机尾号 5678", "138 12345678", "010-87654321",
+		"Your zip code is 12345", "barcode: 123456",
+	} {
+		if got := MessageCode(body, Verification); got != "" {
+			t.Errorf("MessageCode(%q) = %q, want no code", body, got)
+		}
+	}
+	if got := MessageCode("尾号 7788 的用户，短信密码为 002345", Verification); got != "002345" {
+		t.Fatalf("keyword should take priority, got %q", got)
 	}
 }
 

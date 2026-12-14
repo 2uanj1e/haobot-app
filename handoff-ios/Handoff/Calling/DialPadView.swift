@@ -1,6 +1,13 @@
 import HandoffKit
 import SwiftUI
+import AudioToolbox
 import UIKit
+
+// System DTMF tones used by the Phone app keypad (1200 is 0, 1210 *, 1211 #).
+private let keyTone: [String: SystemSoundID] = [
+    "0": 1200, "1": 1201, "2": 1202, "3": 1203, "4": 1204, "5": 1205,
+    "6": 1206, "7": 1207, "8": 1208, "9": 1209, "*": 1210, "#": 1211,
+]
 
 struct DialPadView: View {
     @Environment(AppModel.self) private var model
@@ -37,7 +44,7 @@ struct DialPadView: View {
                             display
                                 .padding(.vertical, 8)
                                 .frame(minHeight: spare - bottom)
-                            PhoneKeys(pad: pad, longPressZero: {
+                            PhoneKeys(pad: pad, tones: true, longPressZero: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 number.append(number.isEmpty ? "+" : "0")
                             }) { number.append($0) }
@@ -244,8 +251,16 @@ struct PhoneKeys: View {
     @ScaledMetric(relativeTo: .largeTitle) private var digitSize: CGFloat = 36
     let pad: PhoneKeyLayout
     private let keys = ["1","2","3","4","5","6","7","8","9","*","0","#"]
+    // The dial pad plays the Phone app's key tones; the in-call keypad stays
+    // silent so system sounds never compete with the voice engine.
+    var tones = false
     var longPressZero: (() -> Void)?
     let press: (String) -> Void
+
+    private func tap(_ key: String) {
+        if tones, let id = keyTone[key] { AudioServicesPlaySystemSound(id) }
+        press(key)
+    }
 
     var body: some View {
         Grid(horizontalSpacing: pad.columnGap, verticalSpacing: pad.rowGap) {
@@ -279,16 +294,16 @@ struct PhoneKeys: View {
                 .gesture(LongPressGesture().exclusively(before: TapGesture()).onEnded { gesture in
                     switch gesture {
                     case .first: longPressZero()
-                    case .second: press(key)
+                    case .second: tap(key)
                     }
                 })
                 .accessibilityRepresentation {
-                    Button("0") { press(key) }
+                    Button("0") { tap(key) }
                         .accessibilityHint("长按输入加号")
                         .accessibilityAction(named: "长按 0", longPressZero)
                 }
         } else {
-            Button { press(key) } label: { digit }
+            Button { tap(key) } label: { digit }
                 .buttonStyle(.plain)
         }
     }

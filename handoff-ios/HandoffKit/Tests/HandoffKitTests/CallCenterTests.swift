@@ -480,10 +480,29 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         #expect(center.phase == .ringing(cardID: "sim", call: ring.calls[0], aiAt: nil, silent: true))
     }
 
-    @Test func recentsLandline() {
-        #expect(dialNumber(from: "+86 20 1234 5678") == "+862012345678")
-        #expect(dialNumber(from: "+86 138-0000-1001") == "13800001001")
-        #expect(dialNumber(from: "10086") == "10086")
+    @Test(arguments: [
+        ("+1 (212) 555-0100", "+12125550100"),
+        ("+86 138-0000-1001", "+8613800001001"),
+        ("+86 20 1234 5678", "+862012345678")
+    ])
+    func internationalDial(input: String, expected: String) async throws {
+        defer { server.close() }
+        let center = center
+        #expect(dialNumber(from: input) == expected)
+        server.reply()
+        await center.dial(input, cardID: "sim")
+        #expect(center.phase == .connecting(cardID: "sim", number: expected))
+        expectPosts(["dial"])
+        #expect(try callRequestBody(#require(server.requests.first)) == ["to": expected])
+    }
+
+    @Test(arguments: ["+", "+86", "++123", "1+23", "+123456789012345678901"])
+    func invalidInternationalDial(input: String) {
+        defer { server.close() }
+        let center = center
+        #expect(center.beginDial(input, cardID: "sim") == nil)
+        #expect(center.phase == .idle)
+        expectPosts([])
     }
 
     @Test func homeFiltersBlockedHistory() throws {

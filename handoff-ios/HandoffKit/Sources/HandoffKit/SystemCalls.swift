@@ -147,11 +147,10 @@ public enum SystemCallCommand: Equatable, Sendable {
     }
 }
 
-public func dialNumber(from intentHandle: String) -> String? {
-    guard let number = smsRecipient(intentHandle.filter { !"()".contains($0) }) else { return nil }
-    guard number != "+86" else { return nil }
-    if number.hasPrefix("+86"), number.dropFirst(3).wholeMatch(of: /1[3-9][0-9]{9}/) != nil {
-        return String(number.dropFirst(3))
-    }
-    return number
+// Match modem.CleanNumber. Display formatting may shorten +86, dialing must not.
+public func dialNumber(from text: String) -> String? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let number = smsRecipient(trimmed.filter { !"()".contains($0) }) else { return nil }
+    let digits = number.dropFirst(number.hasPrefix("+") ? 1 : 0)
+    return (3...20).contains(digits.count) ? number : nil
 }

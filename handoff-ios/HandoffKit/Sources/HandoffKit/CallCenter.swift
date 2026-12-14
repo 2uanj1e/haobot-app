@@ -241,8 +241,8 @@ func callPath(_ cardID: String) -> String {
         case .idle, .ended: break
         default: return nil
         }
-        guard let to = smsRecipient(number.filter { !"()".contains($0) }) else {
-            notice = "号码格式不正确，只能包含数字，国际号码以 + 开头"
+        guard let to = dialNumber(from: number) else {
+            notice = "请输入 3 到 20 位数字，国际号码以 + 开头"
             return nil
         }
         return begin(LocalCall(action: .dial, card: cardID, number: to), prepare: prepare)

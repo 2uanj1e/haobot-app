@@ -116,7 +116,7 @@ import Testing
     }
 
     @Test func intentNumbers() {
-        #expect(dialNumber(from: "+86 138-0000-1001") == "13800001001")
+        #expect(dialNumber(from: "+86 138-0000-1001") == "+8613800001001")
         #expect(dialNumber(from: "10086") == "10086")
         #expect(dialNumber(from: "邮箱@x") == nil)
         #expect(dialNumber(from: "+1 (212) 555-0100") == "+12125550100")

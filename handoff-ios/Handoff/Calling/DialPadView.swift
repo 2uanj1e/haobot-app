@@ -8,6 +8,7 @@ struct DialPadView: View {
     @AppStorage("lastCallCardID") private var lastID = ""
     @State private var selection: String?
     @State private var number = ""
+    @State private var invalidPaste = false
     let library: Library
 
     init(library: Library, number: String, cardID: String?) {
@@ -34,7 +35,10 @@ struct DialPadView: View {
                             display
                                 .padding(.vertical, 8)
                                 .frame(minHeight: spare - bottom)
-                            PhoneKeys(pad: pad) { number.append($0) }
+                            PhoneKeys(pad: pad, longPressZero: {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                number.append(number.isEmpty ? "+" : "0")
+                            }) { number.append($0) }
                         }
                     }
                     dialControls(pad)
@@ -43,6 +47,7 @@ struct DialPadView: View {
                 }
             }
         }
+        .onChange(of: number) { invalidPaste = false }
     }
 
     private var display: some View {
@@ -64,15 +69,28 @@ struct DialPadView: View {
                 .accessibilityIdentifier("dial.number")
             if let issue = callIssue(card) {
                 Text(issue).font(.callout).foregroundStyle(.secondary)
-            } else if !number.isEmpty && smsRecipient(number) == nil {
-                Text("拨号只能用数字").font(.callout).foregroundStyle(.secondary)
+            } else if invalidPaste {
+                Text("粘贴的号码格式不正确").font(.callout).foregroundStyle(.secondary)
+            } else if number.contains("*") || number.contains("#") || number.count(where: \.isNumber) > 20 {
+                Text("请输入 3 到 20 位数字，国际号码以 + 开头").font(.callout).foregroundStyle(.secondary)
             }
         }
     }
 
     private func dialControls(_ pad: PhoneKeyLayout) -> some View {
         HStack(spacing: pad.columnGap) {
-            Color.clear.frame(width: pad.diameter, height: 1)
+            PasteButton(payloadType: String.self) { values in
+                guard let text = values.first, let pasted = dialNumber(from: text) else {
+                    invalidPaste = true
+                    return
+                }
+                invalidPaste = false
+                number = pasted
+            }
+            .labelStyle(.iconOnly)
+            .controlSize(.large)
+            .accessibilityLabel("粘贴号码")
+            .frame(width: pad.diameter, height: pad.diameter)
             DialButton(title: "拨号", diameter: pad.diameter, enabled: canDial) {
                 if let card { model.dial(number, cardID: card.id) }
             }
@@ -91,7 +109,7 @@ struct DialPadView: View {
         }
     }
 
-    private var canDial: Bool { model.canDial && callIssue(card) == nil && smsRecipient(number) != nil }
+    private var canDial: Bool { model.canDial && callIssue(card) == nil && dialNumber(from: number) != nil }
 }
 
 // The available height already excludes the sheet handle and, in a call,
@@ -116,6 +134,7 @@ struct PhoneKeys: View {
     @ScaledMetric(relativeTo: .largeTitle) private var digitSize: CGFloat = 36
     let pad: PhoneKeyLayout
     private let keys = ["1","2","3","4","5","6","7","8","9","*","0","#"]
+    var longPressZero: (() -> Void)?
     let press: (String) -> Void
 
     var body: some View {
@@ -124,20 +143,43 @@ struct PhoneKeys: View {
                 GridRow {
                     ForEach(0..<3) { column in
                         let key = keys[row * 3 + column]
-                        Button { press(key) } label: {
-                            Text(verbatim: key)
-                                .font(.system(size: min(digitSize, pad.diameter * 0.65)).monospacedDigit())
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.7)
-                                .frame(width: pad.diameter, height: pad.diameter)
-                                .background(Color(uiColor: .tertiarySystemFill), in: Circle())
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("key." + key)
+                        phoneKey(key)
+                            .accessibilityIdentifier("key." + key)
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func phoneKey(_ key: String) -> some View {
+        let digit = Text(verbatim: key)
+            .font(.system(size: min(digitSize, pad.diameter * 0.65)).monospacedDigit())
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .frame(width: pad.diameter, height: pad.diameter)
+            .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+            .contentShape(Rectangle())
+        if key == "0", let longPressZero {
+            digit
+                .overlay(alignment: .bottom) {
+                    Text("+")
+                        .font(.system(size: pad.diameter * 0.22, weight: .medium))
+                        .padding(.bottom, pad.diameter * 0.04)
+                }
+                .gesture(LongPressGesture().exclusively(before: TapGesture()).onEnded { gesture in
+                    switch gesture {
+                    case .first: longPressZero()
+                    case .second: press(key)
+                    }
+                })
+                .accessibilityRepresentation {
+                    Button("0") { press(key) }
+                        .accessibilityHint("长按输入加号")
+                        .accessibilityAction(named: "长按 0", longPressZero)
+                }
+        } else {
+            Button { press(key) } label: { digit }
+                .buttonStyle(.plain)
         }
     }
 }
@@ -153,11 +195,11 @@ struct CallbackButton: View {
     let library: Library
 
     var body: some View {
-        if smsRecipient(call.number.filter { !"()".contains($0) }) != nil {
+        if let number = dialNumber(from: call.number) {
             let issue = callIssue(library.cards.first { $0.id == call.deviceId })
             VStack(spacing: 4) {
                 DialButton(title: "回拨", diameter: 44, enabled: model.canDial && issue == nil) {
-                    model.dial(call.number, cardID: call.deviceId)
+                    model.dial(number, cardID: call.deviceId)
                 }
                 .font(.body)
                 if let issue {

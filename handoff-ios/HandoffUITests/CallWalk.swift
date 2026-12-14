@@ -324,4 +324,27 @@ nonisolated final class CallWalk: WalkCase {
         try modem("hangup", card: modemName)
         try see(app.staticTexts["通话结束"].firstMatch, "end after answering from the banner")
     }
+
+    func test10InternationalPrefix() throws {
+        try prepare()
+        try tab("通话")
+        try tap("拨号盘")
+        let zero = button("key.0")
+        let number = app.staticTexts["dial.number"].firstMatch
+        try openRow(zero, "short press zero")
+        try wait("Short press should enter 0.") { number.current?.label == "0" }
+        try tap("删除")
+        try reveal(zero, "zero key")
+        zero.press(forDuration: 0.8)
+        try wait("Long press should enter only +.") { number.current?.label == "+" }
+        XCTAssertFalse(button("拨号").isEnabled)
+        try openRow(button("key.1"), "country code")
+        try reveal(zero, "zero key")
+        zero.press(forDuration: 0.8)
+        try wait("A second long press should enter 0.") { number.current?.label == "+10" }
+        try tap(zero, "short press zero")
+        try wait("The international number should be dialable.") {
+            number.current?.label == "+100" && button("拨号").isEnabled
+        }
+    }
 }

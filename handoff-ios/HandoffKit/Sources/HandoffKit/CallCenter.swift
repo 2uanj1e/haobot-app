@@ -75,6 +75,7 @@ func callPath(_ cardID: String) -> String {
     }
 
     public let systemCalls = SystemCalls()
+    @ObservationIgnored public var onDialConfirmed: (@MainActor (String) -> Void)?
     public private(set) var phase: Phase = .idle
     public private(set) var ringerSilenced = false
     public private(set) var muted = false
@@ -162,13 +163,18 @@ func callPath(_ cardID: String) -> String {
         return (phase, id, other)
     }
 
+    private func confirmLocalCall() {
+        local?.uncertain = false
+        local?.confirmed = true
+        if let local, local.action == .dial { onDialConfirmed?(local.number) }
+    }
+
     public func update(_ cards: [Card]) {
         self.cards = cards
         if let control = local, control.uncertain, ending == nil,
            cards.contains(where: { card in card.calls.contains { control.matches(CallID(card.id, $0), $0) } }) {
             notice = nil
-            local?.uncertain = false
-            local?.confirmed = true
+            confirmLocalCall()
             Task { [weak self] in
                 guard let self, local?.request == control.request, ending == nil else { return }
                 await startAudio(control.card, mic: true)
@@ -333,7 +339,7 @@ func callPath(_ cardID: String) -> String {
             return
         }
         guard local?.request == control.request, ending == nil, !Task.isCancelled else { return }
-        local?.confirmed = true
+        confirmLocalCall()
         if control.action == .dial { reconcileDial(control) }
         if focus != nil { update(cards) }
         if listening {
@@ -369,8 +375,7 @@ func callPath(_ cardID: String) -> String {
                 }
                 if result.state == "placed", local?.uncertain == true {
                     notice = nil
-                    local?.confirmed = true
-                    local?.uncertain = false
+                    confirmLocalCall()
                     await startAudio(control.card, mic: true)
                 }
             }

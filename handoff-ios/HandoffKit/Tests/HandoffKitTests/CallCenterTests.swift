@@ -237,6 +237,8 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
     @Test(arguments: [true, false]) func dialFlow(success: Bool) async throws {
         defer { server.close() }
         let center = center
+        var confirmed: [String] = []
+        center.onDialConfirmed = { confirmed.append($0) }
         let reply = server.exchange()
         let dial = try #require(center.beginDial("13900000002", cardID: "sim"))
         #expect(center.phase == .connecting(cardID: "sim", number: "13900000002"))
@@ -245,8 +247,10 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         center.update([])
         #expect(center.phase == .connecting(cardID: "sim", number: "13900000002"))
         #expect(audio.events.isEmpty)
+        #expect(confirmed.isEmpty)
         if success { finishReply(reply, "{}") } else { reject(reply, "已经有一通电话在进行中") }
         await dial.value
+        #expect(confirmed == (success ? ["13900000002"] : []))
         expectPosts(["dial"])
         #expect(server.requests.first?.timeoutInterval == 30)
         #expect(try callRequestBody(#require(server.requests.first)) == ["to": "13900000002"])
@@ -407,6 +411,8 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
     @Test(arguments: [true, false], [true, false]) func dialAcknowledgement(lost: Bool, fallback: Bool) async throws {
         defer { server.close() }
         let center = center
+        var confirmed: [String] = []
+        center.onDialConfirmed = { confirmed.append($0) }
         if lost { server.fail(.networkConnectionLost) } else { server.reply() }
         let dial = try #require(center.beginDial("13900000002", cardID: "sim") {
             if fallback {
@@ -425,8 +431,10 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         }
         let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
         let active = try ownedOutgoing(operation)
+        #expect(confirmed == (lost ? [] : ["13900000002"]))
         center.update([active])
         try await waitUntil { center.phase == .active(cardID: "sim", call: active.calls[0]) }
+        #expect(confirmed == ["13900000002"])
         #expect(server.requests.count { $0.url?.lastPathComponent == "dial" } == 1)
         center.update([])
     }

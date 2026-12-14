@@ -111,6 +111,9 @@ struct MessageRoute: Hashable {
                 let rules = CallRulesStore(api: api)
                 let audio = VoiceEngine(api: api)
                 let center = CallCenter(api: api, audio: audio, rules: { rules.rules })
+                center.onDialConfirmed = { number in
+                    UserDefaults.standard.set(number, forKey: "lastDialedNumber")
+                }
                 voice = audio
                 callRules = rules
                 callCenter = center

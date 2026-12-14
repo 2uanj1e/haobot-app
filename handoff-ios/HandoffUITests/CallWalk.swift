@@ -174,6 +174,13 @@ nonisolated final class CallWalk: WalkCase {
         try activeCall()
         try openRow(button("挂断"), "end outgoing call")
         try see(app.staticTexts["通话结束"].firstMatch, "local hangup")
+        try tap("拨号盘")
+        let number = app.staticTexts["dial.number"].firstMatch
+        try wait("The dial pad should start empty.") { number.current?.label == "输入号码" }
+        try tap("拨号")
+        try wait("The first tap should only recall the last outgoing number.") {
+            number.current?.label == "139 0000 0000" && button("拨号").isEnabled
+        }
     }
 
     private func automaticAssistant(_ number: String, hidden: Bool = false) throws {
@@ -337,7 +344,8 @@ nonisolated final class CallWalk: WalkCase {
         try reveal(zero, "zero key")
         zero.press(forDuration: 0.8)
         try wait("Long press should enter only +.") { number.current?.label == "+" }
-        XCTAssertFalse(button("拨号").isEnabled)
+        try tap("拨号")
+        XCTAssertEqual(number.current?.label, "+")
         try openRow(button("key.1"), "country code")
         try reveal(zero, "zero key")
         zero.press(forDuration: 0.8)

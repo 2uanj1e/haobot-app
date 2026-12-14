@@ -2,6 +2,14 @@ import Foundation
 
 public enum CallKind: CaseIterable, Sendable { case all, missed, assistant }
 
+// Library.calls is newest first across all SIMs, including unanswered attempts.
+public func lastDialedNumber(in calls: [CallRecord], fallback: String) -> String? {
+    for call in calls where call.direction == "out" {
+        if let number = dialNumber(from: call.number) { return number }
+    }
+    return dialNumber(from: fallback)
+}
+
 public func filtered(_ calls: [CallRecord], _ kind: CallKind) -> [CallRecord] {
     switch kind {
     case .all: calls

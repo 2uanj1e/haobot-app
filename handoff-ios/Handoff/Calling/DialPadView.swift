@@ -6,6 +6,7 @@ struct DialPadView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .largeTitle) private var displaySize: CGFloat = 44
     @AppStorage("lastCallCardID") private var lastID = ""
+    @AppStorage("lastDialedNumber") private var lastNumber = ""
     @State private var selection: String?
     @State private var number = ""
     @State private var invalidPaste = false
@@ -30,7 +31,7 @@ struct DialPadView: View {
                 let spare = max(0, area.size.height - 5 * pad.diameter - 4 * pad.rowGap)
                 let bottom = min(60, spare / 4)
                 VStack(spacing: 0) {
-                    CallScroll(alignment: .bottom) {
+                    CallScroll(alignment: .bottom, bounces: false) {
                         VStack(spacing: 0) {
                             display
                                 .padding(.vertical, 8)
@@ -91,10 +92,8 @@ struct DialPadView: View {
             .controlSize(.large)
             .accessibilityLabel("粘贴号码")
             .frame(width: pad.diameter, height: pad.diameter)
-            DialButton(title: "拨号", diameter: pad.diameter, enabled: canDial) {
-                if let card { model.dial(number, cardID: card.id) }
-            }
-            .font(.system(size: pad.diameter * 0.4))
+            DialButton(title: "拨号", diameter: pad.diameter, enabled: true, action: dial)
+                .font(.system(size: pad.diameter * 0.4))
             Button {
                 if !number.isEmpty { number.removeLast() }
             } label: {
@@ -109,7 +108,15 @@ struct DialPadView: View {
         }
     }
 
-    private var canDial: Bool { model.canDial && callIssue(card) == nil && dialNumber(from: number) != nil }
+    private func dial() {
+        if number.isEmpty {
+            number = lastDialedNumber(in: library.calls, fallback: lastNumber) ?? ""
+            return
+        }
+        guard model.canDial, let card, callIssue(card) == nil,
+              let destination = dialNumber(from: number) else { return }
+        model.dial(destination, cardID: card.id)
+    }
 }
 
 // The available height already excludes the sheet handle and, in a call,

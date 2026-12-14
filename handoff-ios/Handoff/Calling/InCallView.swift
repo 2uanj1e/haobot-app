@@ -155,6 +155,7 @@ struct CallScroll<Content: View>: View {
     @Environment(AppModel.self) private var model
     @State private var beganAtTop = false
     var alignment: Alignment = .center
+    var bounces = true
     @ViewBuilder let content: (CGSize) -> Content
 
     var body: some View {
@@ -164,8 +165,9 @@ struct CallScroll<Content: View>: View {
                     .padding(.horizontal, 16)
                     .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: alignment)
             }
-            .scrollBounceBehavior(.always)
+            .scrollBounceBehavior(bounces ? .always : .basedOnSize)
             .onScrollPhaseChange { previous, phase, context in
+                guard bounces else { return }
                 let offset = context.geometry.contentOffset.y + context.geometry.contentInsets.top
                 if phase == .tracking { beganAtTop = offset <= 1 }
                 if previous == .interacting && beganAtTop && offset < -60 { model.callPage = nil }
@@ -176,7 +178,7 @@ struct CallScroll<Content: View>: View {
 }
 
 extension CallScroll {
-    init(alignment: Alignment, @ViewBuilder content: @escaping () -> Content) {
-        self.init(alignment: alignment) { _ in content() }
+    init(alignment: Alignment, bounces: Bool = true, @ViewBuilder content: @escaping () -> Content) {
+        self.init(alignment: alignment, bounces: bounces) { _ in content() }
     }
 }

@@ -13,6 +13,17 @@ private func call(_ fields: [String: Any]) throws -> CallRecord {
     try API.decode(JSONSerialization.data(withJSONObject: fields))
 }
 
+@Test func redialAcrossCards() throws {
+    let incoming = try call(callFields(4, "completed"))
+    let recent = try call(callFields(3, "canceled", direction: "out",
+                                     extra: ["deviceId": "sim2", "number": "+1 (212) 555-0100"]))
+    let older = try call(callFields(2, "completed", direction: "out"))
+    #expect(lastDialedNumber(in: [incoming, recent, older], fallback: "10010") == "+12125550100")
+    #expect(lastDialedNumber(in: [incoming], fallback: "10010") == "10010")
+    #expect(lastDialedNumber(in: [], fallback: "") == nil)
+    #expect(lastDialedNumber(in: [], fallback: "+") == nil)
+}
+
 @Test func lines() throws {
     let assistant: [String: Any] = ["handledBy": "assistant", "durationSec": 15]
     for summary in [["brief": "明早送货"], ["brief": "对方说：明早送货", "error": "小结生成失败"]] {

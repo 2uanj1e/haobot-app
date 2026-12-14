@@ -437,7 +437,9 @@ func callPath(_ cardID: String) -> String {
     private func applyMute(_ on: Bool) {
         guard muted != on else { return }
         muted = on
-        audio.setMic(!on)
+        // CallKit can change mute while takeover is pending. claim() applies
+        // the final state once the gateway has actually granted the mic.
+        if !listening { audio.setMic(!on) }
     }
 
     public func confirmSystemMute(_ on: Bool, external: Bool = false) {

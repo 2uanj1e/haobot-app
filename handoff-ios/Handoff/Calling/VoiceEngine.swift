@@ -1,8 +1,28 @@
 import AVFAudio
 import HandoffKit
 import Observation
+import os
 import Synchronization
 import UIKit
+
+private extension AVAudioSessionRouteDescription {
+    // Log port types only. Port names and UIDs can identify the owner or device.
+    var outputTypes: String { outputs.map(\.portType.rawValue).joined(separator: ",") }
+
+    var callOutput: SpeakerRoute.Output {
+        guard outputs.count == 1 else { return .accessory }
+        switch outputs[0].portType {
+        case .builtInSpeaker: return .speaker
+        case .builtInReceiver: return .receiver
+        default: return .accessory
+        }
+    }
+}
+
+private extension AVAudioFormat {
+    var available: Bool { channelCount > 0 && sampleRate.isFinite && sampleRate > 0 }
+    var channelRate: String { "\(channelCount)ch@\(sampleRate)Hz" }
+}
 
 // Resample each 20 ms packet before queuing it. The render callback only copies
 // samples and carries the remainder across hardware buffers of arbitrary size.
@@ -77,6 +97,8 @@ private nonisolated final class Capture: Sendable {
 }
 
 @MainActor @Observable final class VoiceEngine: CallAudio {
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "app.phonehandoff.ios", category: "audio")
+
     // The UI walk uses the simulated gateway and real AudioLink without opening
     // the Mac's audio devices. Normal simulator launches still exercise audio.
     static var simulatedIO: Bool {
@@ -109,30 +131,60 @@ private nonisolated final class Capture: Sendable {
             route.observe(speaker ? .receiver : .speaker)
             return
         }
-        guard engine != nil else { return }
+        let current = AVAudioSession.sharedInstance().currentRoute
+        let ready = engine?.isRunning == true && !interrupted
+        Self.log.notice("toggleSpeaker selected=\(self.speaker) before=\(current.outputTypes, privacy: .public) ready=\(ready)")
+        guard ready else { return }
+        guard current.callOutput != .accessory else {
+            updateRoute(current, change: .external)
+            return
+        }
+        // A second tap on a lit button releases the override even if iOS has
+        // already fallen back to the receiver since our last observation.
+        let enable = route.beginToggle()
+        route.observe(current.callOutput)
+        applySpeaker(enable, retry: false)
+    }
+
+    private func applySpeaker(_ enabled: Bool, retry: Bool) {
+        let session = AVAudioSession.sharedInstance()
         do {
-            try AVAudioSession.sharedInstance().overrideOutputAudioPort(speaker ? .none : .speaker)
+            try session.overrideOutputAudioPort(enabled ? .speaker : .none)
             failure = nil
-        } catch { failure = "切换免提失败，请再试一次" }
-        updateRoute()
+            let current = session.currentRoute
+            Self.log.notice("override speaker=\(enabled) retry=\(retry) success output=\(current.outputTypes, privacy: .public)")
+            updateRoute(current)
+        } catch {
+            route.cancelRequest()
+            failure = "切换免提失败，请再试一次"
+            Self.log.error("override speaker=\(enabled) retry=\(retry) failed code=\((error as NSError).code)")
+            updateRoute()
+        }
     }
 
     func bind(_ scope: CallScope) { self.scope = scope }
 
     func restoreListening() {
         guard link != nil, !invalidated, !Self.simulatedIO else { return }
-        microphone = false
+        microphone = .listening
         do { try prepareAppCall() }
         catch { failure = "声音没能打开，请检查麦克风和耳机" }
     }
 
+    // One engine per AudioLink. A stopped graph still owns its I/O unit.
+    // A rapid new call must wait if AVFAudio still holds the previous engine.
+    private static weak var lastEngine: AVAudioEngine?
     @ObservationIgnored private var engine: AVAudioEngine?
+    private var engineID: Int { engine.map { ObjectIdentifier($0).hashValue } ?? 0 }
+    @ObservationIgnored private var source: AVAudioSourceNode?
     @ObservationIgnored private var tones: AVAudioPlayerNode?
     @ObservationIgnored private var playout: Playout?
     @ObservationIgnored private var sender: Task<Void, Never>?
+    @ObservationIgnored private var routeCheck: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
-    @ObservationIgnored private var microphone = false
-    @ObservationIgnored private var interrupted = false
+    private enum Microphone { case listening, muted, enabled }
+    @ObservationIgnored private var microphone = Microphone.listening
+    private var interrupted: Bool { io.interrupted }
     @ObservationIgnored private var appSessionActive = false
     @ObservationIgnored private var invalidated = false
 
@@ -147,7 +199,7 @@ private nonisolated final class Capture: Sendable {
         guard !invalidated else { throw CancellationError() }
         if link != nil { stop() }
         try Task.checkCancellation()
-        microphone = mic
+        microphone = mic ? .enabled : .listening
         guard let scope else { throw APIError.badData }
         let link = AudioLink(connect: AudioLink.live(api: api, cardID: cardID, call: scope), watchNetwork: true)
         self.link = link
@@ -161,11 +213,13 @@ private nonisolated final class Capture: Sendable {
             MainActor.assumeIsolated { self?.playout?.receive(packet) }
         }) { [weak self] processing in
             guard let self else { return }
+            let wantsVP = self.microphone != .listening && processing
             do {
                 if self.appSessionActive { try AVAudioSession.sharedInstance().setActive(true) }
-                try self.startEngine(processing: processing)
+                try self.startEngine(processing: wantsVP)
             } catch {
-                self.stopEngine()
+                Self.log.error("engine open failed code=\((error as NSError).code) id=\(self.engineID) requestedVP=\(wantsVP)")
+                self.stopGraph(rebuilding: true)
                 throw error
             }
         }
@@ -178,7 +232,7 @@ private nonisolated final class Capture: Sendable {
     private func endAppSession() {
         guard appSessionActive else { return }
         io.deactivate()
-        stopEngine()
+        stopGraph()
         appSessionActive = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -211,65 +265,135 @@ private nonisolated final class Capture: Sendable {
 
     func didActivate() {
         guard !invalidated, !Self.simulatedIO, !appSessionActive else { return }
-        interrupted = false
+        Self.log.notice("CallKit didActivate")
         io.activate()
     }
 
     func didDeactivate() {
         guard !appSessionActive else { return }
         io.deactivate()
-        stopEngine()
+        stopGraph()
+    }
+
+    private func callEngine() throws -> AVAudioEngine {
+        if let engine { return engine }
+        guard Self.lastEngine == nil else {
+            Self.log.error("engine waiting for previous call to release I/O")
+            throw APIError.badData
+        }
+        let audio = AVAudioEngine()
+        engine = audio
+        Self.lastEngine = audio
+        return audio
     }
 
     private func startEngine(processing: Bool) throws {
-        guard !interrupted, link != nil, engine == nil else { return }
-        let audio = AVAudioEngine()
-        // Listening never touches inputNode. Voice processing enables input
-        // on both I/O nodes, so only enable it once the owner takes the call.
-        if microphone && processing { try audio.inputNode.setVoiceProcessingEnabled(true) }
+        let audio = try callEngine()
+        let id = ObjectIdentifier(audio).hashValue
+        Self.log.notice("engine open appSession=\(self.appSessionActive) processing=\(processing) id=\(id)")
+        // Only change I/O modes on a stopped engine. A route restart usually
+        // needs no change at all. Listening never touches the input node.
+        if microphone != .listening && audio.inputNode.isVoiceProcessingEnabled != processing {
+            try audio.inputNode.setVoiceProcessingEnabled(processing)
+        }
+        let hardware = audio.outputNode.outputFormat(forBus: 0)
         let output = audio.outputNode.inputFormat(forBus: 0)
-        guard output.channelCount > 0, output.sampleRate >= PCM.rate,
+        guard audio.outputNode.isVoiceProcessingEnabled == processing,
+              hardware.available, output.available, output.sampleRate >= PCM.rate,
               let format = AVAudioFormat(standardFormatWithSampleRate: output.sampleRate, channels: 1)
-        else { throw APIError.badData }
+        else {
+            let formats = "hardware=\(hardware.channelRate) outputIn=\(output.channelRate)"
+            Self.log.error("engine invalid output id=\(id) processing=\(audio.outputNode.isVoiceProcessingEnabled) \(formats, privacy: .public)")
+            throw APIError.badData
+        }
         let playout = Playout(rate: format.sampleRate)
         let source = AVAudioSourceNode(format: format, renderBlock: playout.render)
         let tones = AVAudioPlayerNode()
+        // Leave mainMixer -> output implicit so AVFAudio tracks the new route
+        // on start. Only the upstream mono nodes and converters are rate-bound.
         for node in [source, tones] as [AVAudioNode] {
             audio.attach(node)
             audio.connect(node, to: audio.mainMixerNode, format: format)
         }
+        self.source = source
         self.playout = playout
         self.tones = tones
-        engine = audio
-        if microphone { try installTap() }
+        if microphone == .enabled { try installTap() }
         audio.prepare()
         try audio.start()
-        updateRoute()
+        let current = AVAudioSession.sharedInstance().currentRoute
+        let actualVP = audio.outputNode.isVoiceProcessingEnabled
+        let mixer = audio.mainMixerNode.outputFormat(forBus: 0)
+        let sink = audio.outputNode.inputFormat(forBus: 0)
+        let device = audio.outputNode.outputFormat(forBus: 0)
+        let formats = "hardware=\(device.channelRate) mixerOut=\(mixer.channelRate) outputIn=\(sink.channelRate)"
+        Self.log.notice("engine started output=\(current.outputTypes, privacy: .public) rate=\(sink.sampleRate) id=\(id) processing=\(actualVP) running=\(audio.isRunning) \(formats, privacy: .public)")
+        guard actualVP == processing, device.available, mixer.available, sink.available else { throw APIError.badData }
+        if microphone != .listening && !actualVP {
+            Self.log.error("voice processing fallback id=\(id) processing=false output=\(current.outputTypes, privacy: .public)")
+        }
+        updateRoute(current, change: .configuration)
         failure = nil
     }
 
-    private func updateRoute() {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        if engine == nil || interrupted { route.observe(.interrupted) }
-        else if outputs.contains(where: { $0.portType == .builtInSpeaker }) { route.observe(.speaker) }
-        else if outputs.contains(where: { $0.portType == .builtInReceiver }) { route.observe(.receiver) }
-        else { route.observe(.accessory) }
+    private func observeRoute(_ current: AVAudioSessionRouteDescription, change: SpeakerRoute.Change) {
+        // During VoiceIO's retry delay, still process device and CallKit changes.
+        route.observe(interrupted ? .interrupted : current.callOutput, change: change)
+        if source == nil { route.graphStopped() }
         UIDevice.current.isProximityMonitoringEnabled = route.monitorProximity
     }
 
+    private func updateRoute(_ current: AVAudioSessionRouteDescription = AVAudioSession.sharedInstance().currentRoute,
+                             change: SpeakerRoute.Change = .snapshot) {
+        observeRoute(current, change: change)
+        routeCheck?.cancel()
+        guard source != nil, !interrupted else { return }
+        // A successful override and even audio.start() can precede the final
+        // route. Coalesce notifications, then sample both early and late.
+        routeCheck = Task { [weak self] in
+            for delay in [Duration.milliseconds(150), .milliseconds(500)] {
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard !Task.isCancelled, let self, source != nil, !interrupted else { return }
+                let current = AVAudioSession.sharedInstance().currentRoute
+                observeRoute(current, change: .snapshot)
+                let running = engine?.isRunning == true
+                let processing = engine?.outputNode.isVoiceProcessingEnabled == true
+                Self.log.notice("route check output=\(current.outputTypes, privacy: .public) running=\(running) id=\(self.engineID) processing=\(processing)")
+                // Never reassert an app override after a CallKit route decision.
+                if appSessionActive && running && route.takeSpeakerRetry() {
+                    applySpeaker(true, retry: true)
+                    return
+                }
+            }
+        }
+    }
+
     private func installTap() throws {
-        guard let input = engine?.inputNode, let link, sender == nil else { return }
+        guard let engine, let link, sender == nil else { return }
+        let input = engine.inputNode
+        let hardware = input.inputFormat(forBus: 0)
         let format = input.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0,
-              format.commonFormat == .pcmFormatFloat32 else { throw APIError.badData }
+        let processing = input.isVoiceProcessingEnabled
+        let id = ObjectIdentifier(engine).hashValue
+        guard processing == engine.outputNode.isVoiceProcessingEnabled,
+              hardware.available, format.available, format.commonFormat == .pcmFormatFloat32 else {
+            let formats = "hardware=\(hardware.channelRate) tap=\(format.channelRate)"
+            Self.log.error("engine invalid input id=\(id) processing=\(processing) \(formats, privacy: .public)")
+            throw APIError.badData
+        }
         let capture = Capture(rate: format.sampleRate)
         capture.install(on: input, format: format)
-        io.expectInput(processing: input.isVoiceProcessingEnabled) { [weak self] in self?.stopEngine() }
+        io.expectInput(processing: processing) { [weak self] in
+            if processing { Self.log.error("engine no microphone PCM id=\(id) processing=true") }
+            else { Self.log.notice("voice processing recovery id=\(id)") }
+            self?.stopGraph(rebuilding: true)
+        }
         sender = Task { [io] in
             var first = true
             for await frame in capture.packets.stream {
                 guard !Task.isCancelled else { return }
                 if first {
+                    Self.log.notice("engine first microphone PCM id=\(id) processing=\(processing)")
                     io.inputArrived()
                     first = false
                 }
@@ -287,17 +411,20 @@ private nonisolated final class Capture: Sendable {
     }
 
     func setMic(_ on: Bool) {
-        guard on != microphone, link != nil else { return }
-        // Takeover keeps the existing AudioLink and session. Rebuild the
-        // listening graph with voice processing once the gateway confirms.
-        microphone = on
-        guard let engine else { return }
-        if !on {
+        let next: Microphone = on ? .enabled : .muted
+        guard next != microphone, link != nil else { return }
+        // Keep VP through mute and route changes. Only a confirmed takeover
+        // promotes a listening engine to duplex I/O.
+        let takeover = microphone == .listening
+        microphone = next
+        if takeover {
+            restartEngine()
+        } else if !on {
             removeTap()
-        } else if engine.outputNode.isVoiceProcessingEnabled {
+        } else if engine?.isRunning == true && engine?.outputNode.isVoiceProcessingEnabled == true {
             do { try installTap() }
             catch { restartEngine() }
-        } else {
+        } else if !interrupted {
             restartEngine()
         }
     }
@@ -320,6 +447,25 @@ private nonisolated final class Capture: Sendable {
         if !tones.isPlaying { tones.play() }
     }
 
+    private func routeChanged(reason: UInt, previous: AVAudioSessionRouteDescription?) {
+        guard link != nil else { return }
+        let session = AVAudioSession.sharedInstance()
+        let current = session.currentRoute
+        let before = previous?.outputTypes ?? "unknown"
+        Self.log.notice("routeChange reason=\(reason) before=\(before, privacy: .public) after=\(current.outputTypes, privacy: .public)")
+        let change: SpeakerRoute.Change
+        switch AVAudioSession.RouteChangeReason(rawValue: reason) {
+        case .override: change = .override(previous: previous?.callOutput)
+        case .routeConfigurationChange: change = .configuration
+        case .categoryChange where session.category == .playAndRecord && session.mode == .voiceChat:
+            // The same category may be reported during I/O setup. This alone
+            // doesn't authorize a retry. A graph/configuration event must agree.
+            change = .snapshot
+        default: change = .external
+        }
+        updateRoute(current, change: previous?.callOutput == .accessory ? .external : change)
+    }
+
     private func observeAudio() {
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) {
@@ -327,43 +473,61 @@ private nonisolated final class Capture: Sendable {
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
             MainActor.assumeIsolated {
                 guard let self, self.link != nil else { return }
-                if raw == AVAudioSession.InterruptionType.began.rawValue {
-                    self.interrupted = true
-                    self.stopEngine()
-                } else if self.interrupted {
-                    self.interrupted = false
-                    self.restartEngine()
-                }
+                let began = raw == AVAudioSession.InterruptionType.began.rawValue
+                self.io.setInterrupted(began)
+                if began { self.stopGraph() }
             }
         })
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
-            [weak self] _ in MainActor.assumeIsolated { self?.updateRoute() }
+            [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+            let previous = note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
+            MainActor.assumeIsolated { self?.routeChanged(reason: raw, previous: previous) }
         })
         observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) {
             [weak self] note in
             let changed = (note.object as? AVAudioEngine).map(ObjectIdentifier.init)
             // Do not tear the graph down synchronously on the engine's notification thread.
-            Task { @MainActor in
-                guard let self, let engine = self.engine, ObjectIdentifier(engine) == changed,
-                      !self.interrupted, !engine.isRunning else { return }
-                self.restartEngine()
-            }
+            Task { @MainActor [weak self] in self?.configurationChanged(changed) }
         })
     }
 
+    private func configurationChanged(_ changed: ObjectIdentifier?) {
+        // A pending retry, interruption or deactivation already removed the
+        // source. Ignore stale notifications even though the engine survives.
+        guard let changed, engine.map(ObjectIdentifier.init) == changed,
+              source != nil, !interrupted else { return }
+        let running = engine?.isRunning == true
+        let processing = engine?.outputNode.isVoiceProcessingEnabled == true
+        Self.log.notice("engine configuration change running=\(running) id=\(changed.hashValue) processing=\(processing)")
+        if running { updateRoute(change: .configuration) }
+        else {
+            stopGraph(rebuilding: true)
+            io.configurationChanged()
+        }
+    }
+
     func restartEngine() {
-        stopEngine()
+        stopGraph(rebuilding: true)
         io.restart()
     }
 
-    private func stopEngine() {
+    private func stopGraph(rebuilding: Bool = false) {
+        routeCheck?.cancel()
+        routeCheck = nil
+        if engine != nil {
+            Self.log.notice("engine stop rebuilding=\(rebuilding) interrupted=\(self.interrupted) id=\(self.engineID)")
+        }
         removeTap()
         tones?.stop()
-        tones = nil
         engine?.stop()
-        engine = nil
+        if let source { engine?.detach(source) }
+        if let tones { engine?.detach(tones) }
+        source = nil
+        tones = nil
         playout = nil
-        route.observe(.interrupted)
+        if rebuilding { route.graphStopped() }
+        else { route.observe(.interrupted) }
         if !Self.simulatedIO { UIDevice.current.isProximityMonitoringEnabled = false }
     }
 
@@ -373,10 +537,10 @@ private nonisolated final class Capture: Sendable {
         io.stop()
         link?.stop()
         link = nil
-        endAppSession()
-        didDeactivate()
-        microphone = false
-        interrupted = false
+        if appSessionActive { endAppSession() }
+        else { stopGraph() }
+        engine = nil
+        microphone = .listening
         route = SpeakerRoute()
         failure = nil
     }

@@ -111,6 +111,7 @@ nonisolated final class CallWalk: WalkCase {
         try tap("免提")
         try wait("Speaker could not be selected.") { button("免提").isSelected }
         try tap("免提")
+        try wait("Speaker did not disengage.") { !button("免提").isSelected }
         try tap("收起")
         try tap(row("通话中 "), "return to the call")
         try openRow(button("拨号键盘"), "in-call keypad")

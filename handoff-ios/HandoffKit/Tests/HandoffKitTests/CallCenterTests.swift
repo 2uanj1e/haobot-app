@@ -200,6 +200,24 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         }
     }
 
+    @Test(arguments: [true, false]) func systemMuteDuringListeningTakeover(muted: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try card("active", ai: true)])
+        await center.listen(true)
+        let reply = server.exchange()
+        let takeover = Task { await center.takeOver() }
+        defer { takeover.cancel(); reply.finish() }
+        try await waitUntil { server.requests.count == 1 }
+        center.confirmSystemMute(true, external: true)
+        if !muted { center.confirmSystemMute(false, external: true) }
+        #expect(center.muted == muted)
+        #expect(audio.events == [.start("sim", mic: false)])
+        finishReply(reply, "{}")
+        await takeover.value
+        #expect(audio.events == [.start("sim", mic: false), .mic(!muted)])
+    }
+
     @Test func secondCardRings() async throws {
         defer { server.close() }
         let center = center, active = try card("active")
@@ -557,6 +575,105 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         #expect(!route.speaker)
         route.observe(.accessory)
         #expect(!route.speaker)
+    }
+
+    @Test func speakerSurvivesOneLocalRebuild() {
+        let now = ContinuousClock.now
+        var route = SpeakerRoute()
+        route.observe(.receiver)
+        let enable = route.beginToggle(at: now)
+        #expect(enable)
+        #expect(!route.speaker && route.monitorProximity)
+        route.observe(.speaker, change: .override(previous: .receiver))
+        route.graphStopped()
+        #expect(!route.speaker && !route.monitorProximity)
+        route.observe(.speaker, change: .configuration)
+        let early = route.takeSpeakerRetry(at: now + .milliseconds(150))
+        #expect(!early)
+        // The new graph initially reported speaker, then settled on receiver.
+        route.observe(.receiver)
+        #expect(!route.speaker && route.monitorProximity)
+        let retry = route.takeSpeakerRetry(at: now + .milliseconds(600))
+        #expect(retry)
+        route.observe(.receiver, change: .configuration)
+        let repeated = route.takeSpeakerRetry(at: now + .milliseconds(800))
+        #expect(!repeated)
+        route.observe(.speaker)
+        #expect(route.speaker && !route.monitorProximity)
+    }
+
+    @Test func speakerRequiresRecentToggleAndConfiguration() {
+        let now = ContinuousClock.now
+        var route = SpeakerRoute()
+        route.observe(.receiver, change: .configuration)
+        let unrequested = route.takeSpeakerRetry(at: now)
+        #expect(!unrequested)
+        _ = route.beginToggle(at: now)
+        route.observe(.receiver)
+        let unconfirmed = route.takeSpeakerRetry(at: now + .milliseconds(150))
+        #expect(!unconfirmed)
+        route.observe(.receiver, change: .configuration)
+        let expired = route.takeSpeakerRetry(at: now + .seconds(2))
+        #expect(!expired)
+    }
+
+    @Test func speakerYieldsToSystemAndDeviceChanges() {
+        let now = ContinuousClock.now
+        let changes: [(SpeakerRoute.Output, SpeakerRoute.Change)] = [
+            (.receiver, .override(previous: .speaker)),
+            (.speaker, .override(previous: .speaker)), // Still seeing stale output.
+            (.speaker, .override(previous: nil)),
+            (.speaker, .external), (.receiver, .external),
+            (.accessory, .configuration), (.interrupted, .snapshot)
+        ]
+        for (output, change) in changes {
+            var route = SpeakerRoute()
+            route.observe(.receiver)
+            _ = route.beginToggle(at: now)
+            route.observe(.speaker, change: .configuration)
+            route.graphStopped()
+            route.observe(output, change: change)
+            route.observe(.receiver, change: .configuration)
+            let retry = route.takeSpeakerRetry(at: now + .milliseconds(200))
+            #expect(!retry)
+        }
+    }
+
+    @Test func speakerAcknowledgementDuringRebuild() {
+        let now = ContinuousClock.now
+        var route = SpeakerRoute()
+        route.observe(.receiver)
+        _ = route.beginToggle(at: now)
+        route.graphStopped()
+        route.observe(.speaker, change: .override(previous: .receiver))
+        route.graphStopped()
+        route.observe(.receiver, change: .configuration)
+        let retry = route.takeSpeakerRetry(at: now + .milliseconds(350))
+        #expect(retry)
+    }
+
+    @Test func failedOverrideCannotRetryAfterRebuild() {
+        let now = ContinuousClock.now
+        var route = SpeakerRoute()
+        route.observe(.receiver)
+        _ = route.beginToggle(at: now)
+        route.cancelRequest()
+        route.observe(.receiver, change: .configuration)
+        let retry = route.takeSpeakerRetry(at: now + .milliseconds(150))
+        #expect(!retry && route.monitorProximity)
+    }
+
+    @Test func turningSpeakerOffCancelsRebuildRetry() {
+        let now = ContinuousClock.now
+        var route = SpeakerRoute()
+        route.observe(.receiver)
+        _ = route.beginToggle(at: now)
+        route.observe(.speaker, change: .override(previous: .receiver))
+        let enable = route.beginToggle(at: now)
+        #expect(!enable)
+        route.observe(.receiver, change: .configuration)
+        let retry = route.takeSpeakerRetry(at: now + .milliseconds(150))
+        #expect(!retry)
     }
 
     @Test func failedAppAudioLeavesAssistant() async throws {

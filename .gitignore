@@ -25,3 +25,6 @@ haobot-backup-*.tar.gz
 
 # Local build caches, simulator data and walkthrough screenshots
 /.cache/
+
+# SwiftPM build output
+.build/

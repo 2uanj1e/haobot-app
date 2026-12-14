@@ -238,7 +238,7 @@ extension TestSocket {
 // Use the actual CallCenter, system start, WSS request builder and link. Only
 // the hardware graph and the remote socket are replaced.
 @MainActor private final class DeviceAudio: CallAudio {
-    let io = VoiceIO()
+    let io = VoiceIO(delays: [.zero])
     let server: StubServer
     let dialer = Dialer()
     var audioNotice: String? { link?.notice ?? io.failure }
@@ -319,7 +319,8 @@ extension TestSocket {
             #expect(audio.attempts.isEmpty)
             audio.io.activate()
         }
-        #expect(audio.attempts == [true, false])
+        try await waitUntil { audio.attempts.count >= 3 }
+        #expect(audio.attempts == [true, true, false])
         let packet = Data(repeating: 8, count: PCM.frameBytes)
         link.send(packet)
         try await waitUntil { socket.sent.withLock { $0 } == [packet] }
@@ -340,29 +341,139 @@ extension TestSocket {
         let socket = TestSocket()
         let link = AudioLink(connect: { socket })
         defer { io.stop(); link.stop() }
-        var attempts = 0
+        var attempts: [Bool] = []
         var ready = false
         io.activate()
-        io.start(link: link, onFrame: { _ in }) { _ in
-            attempts += 1
+        io.start(link: link, onFrame: { _ in }) { processing in
+            attempts.append(processing)
             if !ready { throw APIError.badData }
         }
         try await waitUntil { io.failure != nil && link.state == .open }
-        #expect(attempts == 4)
+        #expect(attempts == [true, true, false])
         ready = true
         io.restart()
-        #expect(attempts == 5)
+        #expect(attempts == [true, true, false, true])
         #expect(io.failure == nil)
         #expect(!socket.closed.withLock { $0 })
         io.deactivate()
         io.restart()
         io.stop()
         io.activate()
-        #expect(attempts == 5)
+        #expect(attempts == [true, true, false, true])
     }
 }
 
 @MainActor extension AudioLinkTests {
+    @Test func interruptionAndCallKitActivationResumeOnlyOnce() {
+        let io = VoiceIO()
+        let socket = TestSocket()
+        let link = AudioLink(connect: { socket })
+        defer { io.stop(); link.stop() }
+        var attempts: [Bool] = []
+        io.activate()
+        io.start(link: link, onFrame: { _ in }) { attempts.append($0) }
+        io.setInterrupted(true)
+        io.restart()
+        #expect(attempts == [true])
+        io.activate() // CallKit resumed before the interruption-ended notification.
+        #expect(attempts == [true, true])
+        io.setInterrupted(false)
+        #expect(attempts == [true, true])
+        io.setInterrupted(true)
+        io.deactivate()
+        io.setInterrupted(false)
+        #expect(attempts == [true, true])
+        io.activate()
+        #expect(attempts == [true, true, true])
+    }
+
+    @Test func transientFormatFailureKeepsVoiceProcessing() async throws {
+        let io = VoiceIO(delays: [.zero])
+        let socket = TestSocket()
+        let link = AudioLink(connect: { socket })
+        defer { io.stop(); link.stop() }
+        var attempts: [Bool] = []
+        io.activate()
+        io.start(link: link, onFrame: { _ in }) { processing in
+            attempts.append(processing)
+            if attempts.count == 2 { throw APIError.badData } // Route briefly reports 0 Hz.
+        }
+        io.configurationChanged()
+        #expect(attempts == [true, true])
+        try await waitUntil { attempts.count >= 3 }
+        #expect(attempts == [true, true, true])
+        #expect(io.failure == nil)
+        #expect(!socket.closed.withLock { $0 })
+    }
+
+    @Test(arguments: [true, false])
+    func fallbackRetriesProcessingOnce(recovers: Bool) async throws {
+        let io = VoiceIO(delays: [], recoveryDelay: .zero)
+        let socket = TestSocket()
+        let link = AudioLink(connect: { socket })
+        defer { io.stop(); link.stop() }
+        var attempts: [Bool] = []
+        io.activate()
+        io.start(link: link, onFrame: { _ in }) { [weak io] processing in
+            attempts.append(processing)
+            if processing && (attempts.count == 1 || !recovers) { throw APIError.badData }
+            io?.expectInput(processing: processing) {}
+            io?.inputArrived()
+        }
+        // Reconfigure while the recovery timer is pending. Ordinary PCM must
+        // keep playing until the one scheduled voice processing attempt.
+        io.configurationChanged()
+        #expect(attempts == [true, false, false])
+        let expected = recovers ? [true, false, false, true] : [true, false, false, true, false]
+        try await waitUntil { attempts.count >= expected.count }
+        io.configurationChanged()
+        try await Task.sleep(for: .milliseconds(10))
+        #expect(attempts == expected + [recovers])
+        #expect(io.failure == nil)
+        #expect(!socket.closed.withLock { $0 })
+        io.restart()
+        #expect(attempts == expected + [recovers] + (recovers ? [true] : [true, false]))
+    }
+
+    @Test func removingFallbackTapCancelsRecovery() async throws {
+        let io = VoiceIO(delays: [], recoveryDelay: .zero)
+        for remove in [io.cancelInput, io.deactivate, io.stop, { io.setInterrupted(true) }] {
+            let socket = TestSocket()
+            let link = AudioLink(connect: { socket })
+            defer { io.stop(); link.stop() }
+            var attempts: [Bool] = []
+            io.activate()
+            io.start(link: link, onFrame: { _ in }) { [weak io] processing in
+                attempts.append(processing)
+                if processing { throw APIError.badData }
+                io?.expectInput(processing: false) { Issue.record("Reopened a removed tap") }
+            }
+            remove()
+            try await Task.sleep(for: .milliseconds(10))
+            #expect(attempts == [true, false])
+        }
+    }
+
+    @Test func recoveredVoiceProcessingWithoutPCMDoesNotLoop() async throws {
+        let io = VoiceIO(delays: [], recoveryDelay: .zero)
+        let socket = TestSocket()
+        let link = AudioLink(connect: { socket })
+        defer { io.stop(); link.stop() }
+        var attempts: [Bool] = []
+        io.activate()
+        io.start(link: link, onFrame: { _ in }) { [weak io] processing in
+            attempts.append(processing)
+            // VP starts but never produces a packet, even on the timed retry.
+            io?.expectInput(processing: processing, timeout: .zero) { io?.cancelInput() }
+            if !processing { io?.inputArrived() }
+        }
+        try await waitUntil { attempts.count >= 4 }
+        try await Task.sleep(for: .milliseconds(10))
+        #expect(attempts == [true, false, true, false])
+        #expect(io.failure == nil)
+        #expect(!socket.closed.withLock { $0 })
+    }
+
     @Test func silentInputFallsBackOnceAndHonorsMute() async throws {
         let io = VoiceIO(delays: [])
         let socket = TestSocket()

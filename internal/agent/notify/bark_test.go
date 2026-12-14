@@ -58,6 +58,8 @@ func TestBarkValidate(t *testing.T) {
 		wantError string
 	}{
 		{BarkConfig{}, ""},
+		{BarkConfig{CallSound: "Bell"}, "来电铃声"},
+		{BarkConfig{SMSSound: "bell "}, "短信铃声"},
 		{BarkConfig{Enabled: true}, "请填写 Bark 设备码"},
 		{BarkConfig{Key: "k", Secret: strings.Repeat("a", 15)}, "加密密钥要 16、24 或 32 位字母数字，并和 Bark App「推送加密」里填的一致"},
 		{BarkConfig{Key: "k", Secret: strings.Repeat("汉", 8)}, "16"},
@@ -351,6 +353,122 @@ func decryptBark(t *testing.T, fields map[string]string, secret string) (map[str
 		t.Fatal(err)
 	}
 	return inner, string(plain)
+}
+
+func TestBarkSoundsByEvent(t *testing.T) {
+	for _, tc := range []struct {
+		event           Event
+		call, sms, want string
+	}{
+		{EventRinging, "", "chime", "multiwayinvitation"},
+		{EventRinging, "bell", "chime", "bell"},
+		{EventSMS, "bell", "", ""},
+		{EventSMS, "bell", "chime", "chime"},
+		{EventMissed, "bell", "chime", ""},
+		{EventSummary, "bell", "chime", ""},
+		{EventAssistant, "bell", "chime", ""},
+		{EventTest, "bell", "chime", ""},
+	} {
+		for _, secret := range []string{"", barkTestSecret} {
+			cfg := BarkConfig{CallSound: tc.call, SMSSound: tc.sms, Secret: secret}
+			fields, err := barkPayload(cfg, Note{Event: tc.event, Urgent: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if secret != "" {
+				fields, _ = decryptBark(t, fields, secret)
+			}
+			if sound, ok := fields["sound"]; sound != tc.want || ok != (tc.want != "") {
+				t.Errorf("%s, encrypted %t: sound = %q (present %t), want %q", tc.event, secret != "", sound, ok, tc.want)
+			}
+		}
+	}
+}
+
+func TestBarkQuietRinging(t *testing.T) {
+	cfg := Config{
+		Rules: DefaultRules(), Telegram: testConfig(""),
+		Bark: BarkConfig{Enabled: true, Key: barkTestKey, CallSound: "bell", OpenApp: true},
+	}
+	n := Notifier{Config: func(context.Context) (Config, error) { return cfg, nil }}
+	n.init()
+	event := service.CallEvent{Kind: service.CallEventRinging, Quiet: true, Record: store.CallRecord{ID: 7}}
+	n.Call(event)
+	if len(n.queues[KindBark]) != 0 {
+		t.Fatal("quiet ringing bypassed the disabled ringing rule")
+	}
+	cfg.Rules.Ringing = true
+	n.Call(event)
+	if len(n.queues[KindBark]) != 1 || len(n.queues[KindTelegram]) != 0 {
+		t.Fatal("quiet ringing should reach only Bark")
+	}
+	quiet := <-n.queues[KindBark]
+	event.Quiet = false
+	n.Call(event)
+	if len(n.queues[KindBark]) != 1 || len(n.queues[KindTelegram]) != 1 {
+		t.Fatal("normal ringing should reach both enabled channels")
+	}
+	normal := <-n.queues[KindBark]
+
+	for _, secret := range []string{"", barkTestSecret} {
+		cfg.Bark.Secret = secret
+		for _, tc := range []struct {
+			note  Note
+			level string
+		}{{quiet, "passive"}, {normal, "timeSensitive"}} {
+			fields, err := barkPayload(cfg.Bark, tc.note)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(f map[string]string) {
+				t.Helper()
+				if f["level"] != tc.level || f["group"] != "来电" || f["id"] != "call-7" {
+					t.Fatalf("level = %q, want %q with call group and identifier", f["level"], tc.level)
+				}
+				if tc.level == "passive" {
+					absentBarkFields(t, f, "call", "sound")
+				} else if f["call"] != "1" || f["sound"] != "bell" {
+					t.Error("normal ringing lost its sound or call flag")
+				}
+			}
+			check(fields)
+			if secret != "" {
+				fields, _ = decryptBark(t, fields, secret)
+				check(fields)
+			}
+			if fields["url"] != "phonehandoff://calls" || fields["title"] != "📞 来电" {
+				t.Error("lost call link or title")
+			}
+		}
+	}
+}
+
+func TestBarkEncryptedRinging(t *testing.T) {
+	cfg := BarkConfig{Key: barkTestKey, Secret: barkTestSecret, OpenApp: true}
+	n := CallNote(service.CallEvent{Kind: service.CallEventRinging, Record: store.CallRecord{ID: 7}}, "")
+	outer, err := barkPayload(cfg, n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absentBarkFields(t, outer, "title", "body", "url")
+	inner, _ := decryptBark(t, outer, cfg.Secret)
+	absentBarkFields(t, inner, "device_key", "iv", "ciphertext")
+	for key, want := range map[string]string{
+		"call": "1", "level": "timeSensitive", "group": "来电", "sound": "multiwayinvitation", "id": "call-7",
+	} {
+		if inner[key] != want || outer[key] != want {
+			t.Errorf("%s: encrypted = %q, outer = %q, want %q", key, inner[key], outer[key], want)
+		}
+	}
+	cfg.Secret = ""
+	plain, err := barkPayload(cfg, n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(plain, "device_key")
+	if !maps.Equal(inner, plain) {
+		t.Error("decrypted notification does not match the plaintext app fields")
+	}
 }
 
 // TestBarkEncrypts verifies the encrypted fields, fresh IVs and OpenSSL vector.

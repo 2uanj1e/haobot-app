@@ -42,6 +42,7 @@ type CallEvent struct {
 	Kind       string
 	Record     store.CallRecord
 	DeviceName string
+	Quiet      bool // quiet mode when the ringing notification was screened
 }
 
 // callEvent passes the current record of a call to Options.OnCall.

@@ -3,7 +3,7 @@ import SwiftUI
 
 enum SettingsPage: Hashable {
     case assistant, callRules, notifications, about, ringDelay, recordings
-    case text(AssistantTextField), limit(AssistantLimit)
+    case text(AssistantTextField), limit(AssistantLimit), barkSound(BarkSoundKind)
 }
 
 struct SettingsView: View {
@@ -128,6 +128,7 @@ struct SettingsView: View {
                 CallRulesView(store: rules, assistantEnabled: store.assistant?.enabled)
             }
         case .notifications: NotifySettingsView(store: store)
+        case .barkSound(let kind): BarkSoundPicker(store: store, kind: kind)
         case .about: AboutView(store: store)
         case .ringDelay:
             if let settings = store.assistant {

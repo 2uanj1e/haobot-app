@@ -42,6 +42,8 @@ type Note struct {
 	Event Event
 	// Ref identifies the call shared by related notifications, when known.
 	Ref string
+	// Quiet keeps a ringing notification passive, including on retries.
+	Quiet bool
 	// Urgent reports whether the assistant rated the call's urgency high.
 	Urgent   bool
 	Icon     string
@@ -130,7 +132,7 @@ func CallNote(e service.CallEvent, name string) Note {
 	at := " · " + r.StartedAt.Format("01-02 15:04")
 	switch e.Kind {
 	case service.CallEventRinging:
-		return Note{Event: EventRinging, Ref: ref, Icon: "📞", Title: "来电", Tags: tags, Color: "orange",
+		return Note{Event: EventRinging, Ref: ref, Quiet: e.Quiet, Icon: "📞", Title: "来电", Tags: tags, Color: "orange",
 			Meta: append(who(r.Number, name), Span{Text: " 正在呼入" + at})}
 	case service.CallEventMissed:
 		return Note{Event: EventMissed, Ref: ref, Icon: "📵", Title: "未接来电", Tags: tags, Color: "red",

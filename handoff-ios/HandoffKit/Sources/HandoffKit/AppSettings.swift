@@ -16,6 +16,7 @@ import Observation
     public private(set) var recordingUsage: RecordingUsage?
     @ObservationIgnored private var usageVersion = 0
     public private(set) var rules: [String: Bool]?
+    public private(set) var bark: BarkSettings?
     public private(set) var events: [LogEvent] = []
     public private(set) var notice: String?
     public private(set) var hasLoaded = false
@@ -106,7 +107,10 @@ import Observation
     }
 
     private func installRules(_ data: Data) throws {
+        struct NotifyResponse: Decodable { let bark: BarkSettings? }
         guard let object = try jsonObject(data)["rules"] as? [String: Any] else { throw APIError.badData }
+        let response: NotifyResponse = try API.decode(data)
+        bark = response.bark
         rawRules = object
         rules = object.compactMapValues { value in
             guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
@@ -152,6 +156,33 @@ import Observation
             rules = previous
             notice = operationErrorText(error)
         }
+    }
+
+    public func setBarkSound(_ sound: String, call: Bool) async {
+        // Rule writes also return Bark settings. Serialize both against the same snapshot.
+        await beginWrite(.rules)
+        defer { endWrite(.rules) }
+        guard !Task.isCancelled, let previous = bark else { return }
+        var next = previous
+        if call { next.callSound = sound } else { next.smsSound = sound }
+        guard next != previous else { return }
+        bark = next
+        do {
+            let body = ["callSound": next.callSound, "smsSound": next.smsSound]
+            let _: OK = try await api.send("PUT", Resource.rules.rawValue + "/bark", body)
+        } catch {
+            bark = previous
+            notice = operationErrorText(error)
+        }
+    }
+
+    public func previewBarkSound(_ sound: String, call: Bool) async throws {
+        struct Preview: Encodable {
+            let sound: String
+            let call: Bool
+        }
+        let _: OK = try await api.send("POST", Resource.rules.rawValue + "/bark/test",
+                                       Preview(sound: sound, call: call), timeout: 30)
     }
 
     private func beginWrite(_ resource: Resource) async {

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -28,6 +29,20 @@ const KindBark Kind = "bark"
 
 // DefaultBarkServer is the public Bark server used when no server is set.
 const DefaultBarkServer = "https://api.day.app"
+
+// DefaultBarkCallSound is used for incoming calls when no sound was chosen.
+const DefaultBarkCallSound = "multiwayinvitation"
+
+// BarkSounds lists Bark's built-in sounds in picker order.
+var BarkSounds = []string{
+	"alarm", "anticipate", "bell", "birdsong", "bloom", "calypso", "chime", "choo",
+	"descent", "electronic", "fanfare", "glass", "gotosleep", "healthnotification", "horn", "ladder",
+	"mailsent", "minuet", "multiwayinvitation", "newmail", "newsflash", "noir", "paymentsuccess", "shake",
+	"sherwoodforest", "silence", "spell", "suspense", "telegraph", "tiptoes", "typewriters", "update",
+}
+
+// ValidBarkSound also accepts the empty string to restore the event default.
+func ValidBarkSound(sound string) bool { return sound == "" || slices.Contains(BarkSounds, sound) }
 
 // WebhookKinds lists the channels that use group-bot webhook settings.
 var WebhookKinds = []Kind{KindFeishu, KindDingTalk, KindWeCom}
@@ -42,6 +57,10 @@ type BarkConfig struct {
 	Link string `json:"link"`
 	// OpenApp directs notification taps to the native app.
 	OpenApp bool `json:"openApp"`
+	// CallSound overrides DefaultBarkCallSound for ringing calls.
+	CallSound string `json:"callSound"`
+	// SMSSound leaves the sound up to Bark when empty.
+	SMSSound string `json:"smsSound"`
 	// Key identifies the receiving device.
 	Key string `json:"-"`
 	// Secret is the optional AES key configured in the Bark app.
@@ -50,6 +69,9 @@ type BarkConfig struct {
 
 // Ready reports whether Bark notifications can be sent.
 func (c BarkConfig) Ready() bool { return c.Enabled && c.Key != "" }
+
+// EffectiveCallSound returns the sound used for ringing calls, including older settings.
+func (c BarkConfig) EffectiveCallSound() string { return cmp.Or(c.CallSound, DefaultBarkCallSound) }
 
 // Host returns the lower-case hostname of the effective push server, without its port.
 func (c BarkConfig) Host() string {
@@ -75,6 +97,12 @@ func (c BarkConfig) Validate() error {
 	}
 	if c.Link != "" && !validBarkURL(c.Link, false) {
 		return errors.New("管理页地址须以 https:// 开头，包含主机名，且不能带账号密码、查询串或 # 片段")
+	}
+	if !ValidBarkSound(c.CallSound) {
+		return errors.New("来电铃声无效，请选择 Bark 自带铃声")
+	}
+	if !ValidBarkSound(c.SMSSound) {
+		return errors.New("短信铃声无效，请选择 Bark 自带铃声或 Bark 默认")
 	}
 	if c.Secret != "" {
 		size := len(c.Secret)
@@ -147,21 +175,24 @@ func limitBarkText(text string, limit int) string {
 }
 
 func barkPayload(cfg BarkConfig, n Note) (map[string]string, error) {
-	private := map[string]string{"title": n.heading(), "body": barkBody(n)}
+	app := map[string]string{"title": n.heading(), "body": barkBody(n)}
 	if n.Code != "" {
-		private["copy"] = n.Code
-		private["autoCopy"] = "1"
+		app["copy"] = n.Code
+		app["autoCopy"] = "1"
 	}
-	fields := map[string]string{"device_key": cfg.Key, "group": "号小助"}
+	fields := map[string]string{"group": "号小助"}
 	path := ""
 	switch n.Event {
 	case EventSMS:
 		fields["group"], path = "短信", "messages"
+		if cfg.SMSSound != "" {
+			fields["sound"] = cfg.SMSSound
+		}
 	case EventRinging, EventMissed, EventSummary, EventAssistant:
 		fields["group"], path = "来电", "calls"
 	}
 	if cfg.OpenApp {
-		private["url"] = "phonehandoff://" + cmp.Or(path, "home")
+		app["url"] = "phonehandoff://" + cmp.Or(path, "home")
 	} else if cfg.Link != "" {
 		link := cfg.Link
 		if path != "" {
@@ -171,32 +202,40 @@ func barkPayload(cfg BarkConfig, n Note) (map[string]string, error) {
 				return nil, errors.New("管理页地址格式不正确")
 			}
 		}
-		private["url"] = link
+		app["url"] = link
 	}
-	if n.Event == EventRinging {
+	switch {
+	case n.Event == EventRinging && n.Quiet:
+		fields["level"] = "passive"
+	case n.Event == EventRinging:
 		fields["call"] = "1"
-	}
-	if n.Event == EventRinging || n.Event == EventAssistant || (n.Event == EventSummary && n.Urgent) {
+		fields["sound"] = cfg.EffectiveCallSound()
+		fields["level"] = "timeSensitive"
+	case n.Event == EventAssistant || (n.Event == EventSummary && n.Urgent):
 		fields["level"] = "timeSensitive"
 	}
 	if n.Ref != "" {
 		fields["id"] = n.Ref
 	}
 
+	// Bark replaces userInfo with the decrypted JSON. Include all app fields
+	// there while retaining the delivery options for the push server.
+	maps.Copy(app, fields)
 	if cfg.Secret == "" {
-		maps.Copy(fields, private)
-		return fields, nil
+		app["device_key"] = cfg.Key
+		return app, nil
 	}
 	var plain bytes.Buffer
 	enc := json.NewEncoder(&plain)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(private); err != nil {
+	if err := enc.Encode(app); err != nil {
 		return nil, err
 	}
 	iv, err := barkIV()
 	if err != nil {
 		return nil, err
 	}
+	fields["device_key"] = cfg.Key
 	fields["iv"] = iv
 	fields["ciphertext"], err = encryptBark(bytes.TrimSuffix(plain.Bytes(), []byte{'\n'}), cfg.Secret, iv)
 	return fields, err

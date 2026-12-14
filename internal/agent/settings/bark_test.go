@@ -75,7 +75,7 @@ func TestBarkKeyStaysWithItsServer(t *testing.T) {
 func TestBarkSealed(t *testing.T) {
 	s, st := open(t)
 	ctx := t.Context()
-	cfg := notify.BarkConfig{Enabled: true, OpenApp: true}
+	cfg := notify.BarkConfig{Enabled: true, OpenApp: true, CallSound: "alarm", SMSSound: "bell"}
 	key, secret := "example-device-key", "exampleSecret123"
 	empty := ""
 
@@ -115,7 +115,9 @@ func TestBarkSealed(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw("notify.bark")), &public); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(public, map[string]any{"enabled": true, "server": "", "link": "", "openApp": true}) {
+	if !reflect.DeepEqual(public, map[string]any{
+		"enabled": true, "server": "", "link": "", "openApp": true, "callSound": "alarm", "smsSound": "bell",
+	}) {
 		t.Fatal("unexpected public Bark settings")
 	}
 

@@ -1,9 +1,15 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Save, Send } from "lucide-react";
-import { api, putBark, testBark, type BarkSettings, type NotifySettings } from "../lib/api";
+import { Play, Save, Send } from "lucide-react";
+import { api, putBark, testBark, type BarkConfig, type BarkSettings, type NotifySettings } from "../lib/api";
 import { EnableRow, Result, SecretInput } from "./NotifySettings";
-import { Button, CopyButton, Field, Input, Switch } from "./ui";
+import { Button, CopyButton, Field, Input, Select, Switch } from "./ui";
+
+const soundFields = [
+  { field: "callSound", label: "来电铃声" },
+  { field: "smsSound", label: "短信铃声" },
+] as const;
+type Action = "save" | "test" | (typeof soundFields)[number]["field"];
 
 function generateSecret() {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -21,16 +27,20 @@ function generateSecret() {
 // BarkForm edits the Bark destination and sends a test using the saved settings.
 export function BarkForm({ data }: { data: BarkSettings }) {
   const qc = useQueryClient();
-  const [draft, setDraft] = useState<Partial<Pick<BarkSettings, "enabled" | "server" | "link" | "openApp">>>({});
-  const { enabled, server, link, openApp } = { ...data, ...draft };
+  const [draft, setDraft] = useState<Partial<BarkConfig>>({});
+  const form = { ...data, ...draft };
+  const { enabled, server, link, openApp, callSound, smsSound } = form;
   const [key, setKey] = useState<string | null>(null);
   const [secret, setSecret] = useState<string | null>(null);
   const [generated, setGenerated] = useState(false);
-  const [busy, setBusy] = useState<"save" | "test" | null>(null);
+  const [busy, setBusy] = useState<Action | null>(null);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
   const hasSecret = secret === null ? data.hasSecret : secret !== "";
   const hasKey = key === null ? data.hasKey : key !== "";
-  const dirty = enabled !== data.enabled || server !== data.server || link !== data.link || openApp !== data.openApp || key !== null || secret !== null;
+  const destinationDirty = server !== data.server || key !== null || secret !== null;
+  const dirty = destinationDirty || enabled !== data.enabled || link !== data.link || openApp !== data.openApp ||
+    callSound !== data.callSound || smsSound !== data.smsSound;
+  const canPreview = data.hasKey && !destinationDirty;
 
   const edit = (change: typeof draft) => {
     setDraft({ ...draft, ...change });
@@ -42,12 +52,12 @@ export function BarkForm({ data }: { data: BarkSettings }) {
     setResult(null);
   };
 
-  const run = async (what: "save" | "test") => {
+  const run = async (what: Action) => {
     setBusy(what);
     setResult(null);
     try {
       if (what === "save") {
-        await putBark({ enabled, server, link, openApp, key, secret });
+        await putBark({ enabled, server, link, openApp, callSound, smsSound, key, secret });
         const next = await api.get<NotifySettings>("/api/settings/notify");
         qc.setQueryData(["notify"], next);
         setDraft({});
@@ -56,8 +66,10 @@ export function BarkForm({ data }: { data: BarkSettings }) {
         setGenerated(false);
         setResult({ ok: true, text: "Bark 设置已保存" });
       } else {
-        const { latencyMs } = await testBark();
-        setResult({ ok: true, text: `测试消息已发送，耗时 ${latencyMs} ms，请在 Bark App 里查看` });
+        const preview = what === "test" ? undefined : { sound: form[what], call: what === "callSound" };
+        const { latencyMs } = await testBark(preview);
+        const message = preview ? `铃声试听（${preview.sound || "Bark 默认"}）` : "测试消息";
+        setResult({ ok: true, text: `${message}已发送，耗时 ${latencyMs} ms，请在 Bark App 里查看` });
       }
     } catch (e) {
       setResult({ ok: false, text: (e as Error).message });
@@ -108,6 +120,26 @@ export function BarkForm({ data }: { data: BarkSettings }) {
         <Field label="服务器" hint="自己搭了 Bark 服务器才需要改" htmlFor="bark-server">
           <Input id="bark-server" value={server} onChange={(e) => edit({ server: e.target.value })} placeholder="https://api.day.app" className="font-mono" />
         </Field>
+      </div>
+      <div className="space-y-2">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {soundFields.map(({ field, label }) => (
+            <Field key={field} label={label} htmlFor={`bark-${field}`}>
+              <div className="flex gap-2">
+                <Select id={`bark-${field}`} value={form[field]} onChange={(e) => edit({ [field]: e.target.value })} className="min-w-0 flex-1 truncate">
+                  {field === "smsSound" && <option value="">Bark 默认</option>}
+                  {data.sounds.map((sound) => <option key={sound} value={sound}>{sound}</option>)}
+                </Select>
+                <Button icon={Play} aria-label={`试听${label}`} loading={busy === field} disabled={!canPreview} onClick={() => run(field)}>
+                  试听
+                </Button>
+              </div>
+            </Field>
+          ))}
+        </div>
+        <p className="text-xs text-muted">
+          {canPreview ? "试听会向已保存的设备发送推送，来电试听会连续响铃。" : "请先保存设备码和推送设置，再试听铃声。"}
+        </p>
       </div>
       <Result result={result} />
       <div className="flex flex-wrap justify-end gap-2">

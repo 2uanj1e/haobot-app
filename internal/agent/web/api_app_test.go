@@ -284,6 +284,7 @@ func TestPhoneRoutesExist(t *testing.T) {
 		"POST /api/calls/seen", "POST /api/calls/delete", "GET /api/calls/callbacks",
 		"POST /api/calls/{id}/callback-done", "GET /api/calls/{id}/recording",
 		"GET /api/settings/assistant", "GET /api/settings/notify", "PUT /api/settings/notify/rules",
+		"PUT /api/settings/notify/bark", "POST /api/settings/notify/bark/test",
 		"GET /api/contacts/{id}/avatar", "GET /api/yellowpages/logos/{file}", "GET /api/yellowpages/orgs/{id}/logo",
 	}
 	if len(appRoutes) != len(want) {

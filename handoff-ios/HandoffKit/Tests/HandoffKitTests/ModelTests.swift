@@ -52,6 +52,18 @@ private func object(_ data: Data) throws -> [String: Any] {
     let assistantData = try fixture("assistant")
     let assistant: AssistantSettings = try API.decode(assistantData)
     #expect(assistant.greeting == (try object(assistantData)["greeting"] as? String))
+
+    let rawBark = try #require(try object(fixture("notify"))["bark"] as? [String: Any])
+    let bark: BarkSettings = try API.decode(JSONSerialization.data(withJSONObject: rawBark))
+    #expect(bark.callSound == "multiwayinvitation")
+    #expect(bark.smsSound == "")
+    #expect(bark.sounds.count == 32)
+    #expect(bark.sounds == rawBark["sounds"] as? [String])
+
+    let legacy: BarkSettings = try API.decode(Data(#"{"hasKey":true}"#.utf8))
+    #expect(legacy.callSound == bark.callSound)
+    #expect(legacy.smsSound == "")
+    #expect(legacy.sounds.isEmpty)
 }
 
 @Test func statusOmitsConnectingPorts() throws {

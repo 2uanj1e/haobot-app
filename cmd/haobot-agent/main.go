@@ -374,8 +374,8 @@ func runServe(args []string) error {
 		OnMMSDownloaded: func() { worker.Wake() },
 		Screen:          calls.Reject,
 		OnCall: func(e service.CallEvent) {
-			if !calls.Hush(e) {
-				notifier.Call(e)
+			if event, send := calls.notification(e); send {
+				notifier.Call(event)
 			}
 		},
 		AudioDebugDir: audioDebugDir(*debugAudio, *dataDir),

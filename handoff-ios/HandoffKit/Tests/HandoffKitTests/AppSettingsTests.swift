@@ -11,6 +11,8 @@ struct AppSettingsTests {
     private let original = #"{"greeting":"原来的话","ownerName":"张先生","discloseAI":false}"#
     private let notification = #"""
         {
+          "bark": {"hasKey":true,"enabled":true,"server":"https://example.com",
+                   "callSound":"alarm","smsSound":"bell","sounds":["alarm","bell","chime"]},
           "rules": {
             "sms": true, "skipCategories": ["广告"], "zero": 0, "maskCodes": true,
             "future": {"n": 9007199254740993, "values": [null, false, "007", 1e250]},
@@ -114,6 +116,51 @@ struct AppSettingsTests {
         await store.setRule("sms", true)
         #expect(store.rules == ["sms": false, "ringing": true])
         #expect(store.notice == "保存失败")
+    }
+
+    @Test func barkWritesOnlySoundsAndKeepsTheOtherSelection() async throws {
+        defer { server.close() }
+        let store = SettingsStore(api: server.api)
+        try await load(store)
+        #expect(store.bark?.sounds == ["alarm", "bell", "chime"])
+        #expect(store.bark?.hasKey == true)
+
+        server.reply(200, #"{"ok":true}"#)
+        await store.setBarkSound("chime", call: true)
+        let request = try #require(server.requests.last)
+        #expect(request.httpMethod == "PUT")
+        #expect(request.url?.path == notifyPath + "/bark")
+        #expect(try body(of: request) == ["callSound": "chime", "smsSound": "bell"])
+        #expect(store.bark?.callSound == "chime")
+
+        server.reply(200, #"{"ok":true}"#)
+        await store.setBarkSound("", call: false)
+        let reset = try #require(server.requests.last)
+        #expect(try body(of: reset) == ["callSound": "chime", "smsSound": ""])
+        #expect(store.bark?.smsSound == "")
+
+        server.reply(400, #"{"error":"保存失败"}"#)
+        await store.setBarkSound("alarm", call: true)
+        #expect(store.notice == "保存失败")
+        #expect(store.bark?.callSound == "chime")
+        #expect(store.rules?["sms"] == true)
+    }
+
+    @Test func barkPreviewDoesNotChangeSelections() async throws {
+        defer { server.close() }
+        let store = SettingsStore(api: server.api)
+        try await load(store)
+        let previous = store.bark
+        for (sound, call) in [("chime", true), ("", false)] {
+            server.reply(200, #"{"latencyMs":24}"#)
+            try await store.previewBarkSound(sound, call: call)
+            let request = try #require(server.requests.last)
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == notifyPath + "/bark/test")
+            #expect(try body(of: request) == ["sound": sound, "call": call])
+        }
+        #expect(store.bark == previous)
+        #expect(server.requests.count == 5)
     }
 
     @Test func rejectedSaveGoesBack() async throws {

@@ -98,6 +98,8 @@ var appRoutes = map[string]bool{
 	"GET /api/settings/assistant":         true,
 	"GET /api/settings/notify":            true,
 	"PUT /api/settings/notify/rules":      true,
+	"PUT /api/settings/notify/bark":       true,
+	"POST /api/settings/notify/bark/test": true,
 	"GET /api/contacts/{id}/avatar":       true,
 	"GET /api/yellowpages/logos/{file}":   true,
 	"GET /api/yellowpages/orgs/{id}/logo": true,

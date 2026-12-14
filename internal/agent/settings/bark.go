@@ -35,11 +35,40 @@ func (s *Settings) bark(ctx context.Context) (notify.BarkConfig, error) {
 	return cfg, nil
 }
 
-// SetBark saves the validated Bark settings. A nil key or secret keeps the
-// stored value, and an empty one removes it.
-func (s *Settings) SetBark(ctx context.Context, cfg notify.BarkConfig, key, secret *string) (err error) {
+// BarkUpdate replaces the channel settings together and changes each sound
+// and credential independently. Nil fields keep their stored values.
+type BarkUpdate struct {
+	Channel             *notify.BarkConfig // enabled, server, link and openApp only
+	Key, Secret         *string
+	CallSound, SMSSound *string
+}
+
+// SetBark saves a complete configuration, retaining omitted credentials.
+func (s *Settings) SetBark(ctx context.Context, cfg notify.BarkConfig, key, secret *string) error {
+	return s.UpdateBark(ctx, BarkUpdate{
+		Channel: &cfg, Key: key, Secret: secret, CallSound: &cfg.CallSound, SMSSound: &cfg.SMSSound,
+	})
+}
+
+// UpdateBark merges omitted values under the same lock as validation and storage.
+func (s *Settings) UpdateBark(ctx context.Context, change BarkUpdate) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	var stored notify.BarkConfig
+	if _, err := s.getJSON(ctx, keyBark, &stored); err != nil {
+		return err
+	}
+	cfg := stored
+	if c := change.Channel; c != nil {
+		cfg.Enabled, cfg.Server, cfg.Link, cfg.OpenApp = c.Enabled, c.Server, c.Link, c.OpenApp
+	}
+	if change.CallSound != nil {
+		cfg.CallSound = *change.CallSound
+	}
+	if change.SMSSound != nil {
+		cfg.SMSSound = *change.SMSSound
+	}
 
 	credentials := []struct {
 		name     string
@@ -47,8 +76,8 @@ func (s *Settings) SetBark(ctx context.Context, cfg notify.BarkConfig, key, secr
 		value    *string
 		previous string
 	}{
-		{name: keyBarkDevice, input: key, value: &cfg.Key},
-		{name: keyBarkSecret, input: secret, value: &cfg.Secret},
+		{name: keyBarkDevice, input: change.Key, value: &cfg.Key},
+		{name: keyBarkSecret, input: change.Secret, value: &cfg.Secret},
 	}
 	for i := range credentials {
 		c := &credentials[i]
@@ -65,14 +94,8 @@ func (s *Settings) SetBark(ctx context.Context, cfg notify.BarkConfig, key, secr
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("%w：%s", ErrInvalidBark, err)
 	}
-	if key == nil && cfg.Key != "" {
-		var stored notify.BarkConfig
-		if _, err := s.getJSON(ctx, keyBark, &stored); err != nil {
-			return err
-		}
-		if cfg.Host() != stored.Host() {
-			return ErrRetypeBarkKey
-		}
+	if change.Key == nil && cfg.Key != "" && cfg.Host() != stored.Host() {
+		return ErrRetypeBarkKey
 	}
 
 	s.push = nil

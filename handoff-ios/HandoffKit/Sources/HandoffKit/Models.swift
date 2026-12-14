@@ -499,6 +499,23 @@ public struct AssistantSettings: Decodable, Sendable, Equatable {
     }
 }
 
+public struct BarkSettings: Decodable, Sendable, Equatable {
+    public let hasKey: Bool
+    public internal(set) var callSound: String
+    public internal(set) var smsSound: String
+    public let sounds: [String]
+
+    private enum CodingKeys: CodingKey { case hasKey, callSound, smsSound, sounds }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        hasKey = try fields.value(.hasKey, default: false)
+        callSound = try fields.value(.callSound, default: "multiwayinvitation")
+        smsSound = try fields.value(.smsSound, default: "")
+        sounds = try fields.value(.sounds, default: [])
+    }
+}
+
 public struct LogEvent: Decodable, Sendable, Equatable, Identifiable {
     public let id: Int
     public let at: Date

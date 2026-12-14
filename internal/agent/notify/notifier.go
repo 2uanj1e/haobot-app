@@ -257,6 +257,10 @@ func (n *Notifier) Call(e service.CallEvent) {
 		if !cfg.Rules.Ringing {
 			return
 		}
+		if e.Quiet {
+			// Only Bark gets a passive alert. Other channels stay silent.
+			cfg = Config{Bark: cfg.Bark}
+		}
 	case service.CallEventMissed:
 		if !cfg.Rules.Missed {
 			return

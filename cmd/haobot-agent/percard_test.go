@@ -115,27 +115,55 @@ func TestScreenAnswerAfter(t *testing.T) {
 	}
 }
 
-func TestScreenHush(t *testing.T) {
+func TestScreenNotification(t *testing.T) {
 	cfg := callrules.DefaultConfig()
 	s := screen{rules: func(context.Context) (callrules.Config, error) { return cfg, nil }, now: func() time.Time { return time.Date(2026, 12, 14, 3, 0, 0, 0, callrules.Zone) }}
 	for _, tc := range []struct {
 		kind        string
 		action      callrules.Action
-		quiet, want bool
+		quiet, send bool
 	}{
-		{service.CallEventRinging, callrules.Ring, true, true}, {service.CallEventAssistant, "", true, true},
-		{service.CallEventRinging, callrules.Assistant, false, true}, {service.CallEventRinging, callrules.Hangup, false, true},
-		{service.CallEventAssistant, callrules.Assistant, false, true}, {service.CallEventRinging, callrules.Ring, false, false},
-		{service.CallEventAssistant, "", false, false}, {service.CallEventMissed, "", true, false}, {service.CallEventNote, "", true, false},
+		{service.CallEventRinging, "", true, true},
+		{service.CallEventRinging, callrules.Ring, true, true},
+		{service.CallEventRinging, callrules.Hangup, true, false},
+		{service.CallEventAssistant, "", true, false},
+		{service.CallEventRinging, callrules.Assistant, false, false},
+		{service.CallEventRinging, callrules.Hangup, false, false},
+		{service.CallEventAssistant, callrules.Assistant, false, false},
+		{service.CallEventRinging, callrules.Ring, false, true},
+		{service.CallEventAssistant, "", false, true},
+		{service.CallEventMissed, "", true, true},
+		{service.CallEventNote, "", true, true},
 	} {
 		cfg.Rules = nil
 		if tc.action != "" {
 			cfg.Rules = []callrules.Rule{{Number: "100", Action: tc.action}}
 		}
 		cfg.Quiet.Enabled = tc.quiet
-		if got := s.Hush(service.CallEvent{Kind: tc.kind, Record: store.CallRecord{Number: "100"}}); got != tc.want {
-			t.Errorf("%+v: hush %v", tc, got)
+		e, send := s.notification(service.CallEvent{Kind: tc.kind, Record: store.CallRecord{Number: "100"}})
+		if send != tc.send || send && e.Quiet != (tc.quiet && tc.kind == service.CallEventRinging) {
+			t.Errorf("%+v: send %v, quiet %v", tc, send, e.Quiet)
 		}
+	}
+}
+
+func TestScreenFocusRinging(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, callrules.Zone)
+	cfg := callrules.DefaultConfig()
+	cfg.Quiet.Override, cfg.Quiet.Source, cfg.Quiet.Until = "on", "focus", now.Add(time.Hour).Format(time.RFC3339)
+	s := screen{
+		rules: func(context.Context) (callrules.Config, error) { return cfg, nil },
+		now:   func() time.Time { return now },
+	}
+	ring := service.CallEvent{Kind: service.CallEventRinging}
+	during, send := s.notification(ring)
+	if !send || !during.Quiet {
+		t.Fatal("active Focus must deliver a quiet ringing notification even with the schedule disabled")
+	}
+	now = now.Add(time.Hour)
+	after, send := s.notification(ring)
+	if !send || after.Quiet {
+		t.Fatal("ringing should return to normal when Focus expires")
 	}
 }
 

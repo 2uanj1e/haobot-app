@@ -46,12 +46,22 @@ func (s screen) Reject(ctx context.Context, deviceID, number string) bool {
 	return s.decision(ctx, number).Action == callrules.Hangup
 }
 
-func (s screen) Hush(e service.CallEvent) bool {
+// notification applies the current rules once, before the event is queued.
+func (s screen) notification(e service.CallEvent) (service.CallEvent, bool) {
 	if e.Kind != service.CallEventRinging && e.Kind != service.CallEventAssistant {
-		return false
+		return e, true
 	}
 	d := s.decision(context.Background(), e.Record.Number)
-	return d.Quiet || d.Action == callrules.Assistant || d.Action == callrules.Hangup
+	if d.Action == callrules.Hangup {
+		return e, false
+	}
+	// Quiet mode defaults to Assistant. Still deliver the passive ringing
+	// notification, but keep the subsequent assistant alert suppressed.
+	if d.Quiet {
+		e.Quiet = true
+		return e, e.Kind == service.CallEventRinging
+	}
+	return e, d.Action != callrules.Assistant
 }
 
 func (s screen) assistantUsable(ctx context.Context, deviceID string) bool {

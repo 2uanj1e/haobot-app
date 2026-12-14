@@ -417,25 +417,32 @@ export interface WebhookSettings {
   hasSecret: boolean;
 }
 
-// BarkSettings contains the Bark fields returned to the admin page.
-export interface BarkSettings {
+// BarkConfig contains the editable, non-secret Bark settings.
+export interface BarkConfig {
   enabled: boolean;
   openApp: boolean;
   server: string;
   link: string;
+  callSound: string;
+  smsSound: string;
+}
+
+// BarkSettings contains the Bark fields returned to the admin page.
+export interface BarkSettings extends BarkConfig {
+  sounds: string[];
   hasKey: boolean;
   keyHint: string;
   hasSecret: boolean;
 }
 
 // putBark saves Bark settings, keeping credentials that are omitted or null.
-export function putBark(body: Pick<BarkSettings, "enabled" | "server" | "link" | "openApp"> & { key?: string | null; secret?: string | null }) {
+export function putBark(body: BarkConfig & { key?: string | null; secret?: string | null }) {
   return api.put("/api/settings/notify/bark", body);
 }
 
-// testBark sends a test notification with the stored Bark settings.
-export function testBark() {
-  return request<{ latencyMs: number }>("POST", "/api/settings/notify/bark/test");
+// testBark sends a test notification or sound preview to the saved device.
+export function testBark(preview?: { sound: string; call: boolean }) {
+  return request<{ latencyMs: number }>("POST", "/api/settings/notify/bark/test", preview);
 }
 
 export interface NotifySettings {

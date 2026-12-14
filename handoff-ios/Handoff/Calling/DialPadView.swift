@@ -193,25 +193,25 @@ private struct DeleteKey: View {
             .disabled(number.isEmpty)
     }
 
-    private func deleteOne() {
+    private func deleteOne(haptic: Bool = true) {
         guard !number.isEmpty else { return }
         number.removeLast()
         if number.isEmpty { stopDeleting() }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if haptic { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
     }
 
     private func startDeleting() {
         guard repeatTask == nil, !number.isEmpty else { return }
         deleteOne()
         guard !number.isEmpty else { return }
-        let accelerateAt = ContinuousClock.now + .milliseconds(1500)
+        let accelerateAt = ContinuousClock.now + .milliseconds(1000)
         repeatTask = Task { @MainActor in
-            var delay: Duration = .milliseconds(500)
+            var delay: Duration = .milliseconds(350)
             while !number.isEmpty {
                 do { try await Task.sleep(for: delay) } catch { return }
                 guard !Task.isCancelled else { return }
-                deleteOne()
-                delay = ContinuousClock.now >= accelerateAt ? .milliseconds(50) : .milliseconds(100)
+                deleteOne(haptic: false)
+                delay = ContinuousClock.now >= accelerateAt ? .milliseconds(35) : .milliseconds(70)
             }
         }
     }

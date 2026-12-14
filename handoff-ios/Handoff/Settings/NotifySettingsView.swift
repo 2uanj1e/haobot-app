@@ -44,7 +44,6 @@ struct NotifySettingsView: View {
                         }
                     }
                 }
-                .disabled(model.isOffline)
             }
         }
         .listStyle(.insetGrouped)
@@ -56,23 +55,22 @@ struct NotifySettingsView: View {
 
 struct BarkSoundPicker: View {
     @Environment(AppModel.self) private var model
-    @State private var previewing: String?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var preview = BarkSoundPreview()
     let store: SettingsStore
     let kind: BarkSoundKind
+
+    private var canPreview: Bool { scenePhase == .active && preview.canPlay(model) }
 
     var body: some View {
         List {
             if let bark = store.bark {
                 Section {
                     ForEach(kind == .call ? bark.sounds : [""] + bark.sounds, id: \.self) { sound in
-                        row(sound, selected: sound == kind.selection(bark), hasKey: bark.hasKey)
+                        row(sound, selected: sound == kind.selection(bark))
                     }
                 } header: {
-                    if !bark.hasKey {
-                        Text("请先在网页上保存 Bark 设备码，再试听")
-                    } else {
-                        Text(kind == .call ? "点播放按钮会发送一条连续响铃的 Bark 通知" : "点播放按钮会发送一条 Bark 通知")
-                    }
+                    Text("铃声在本机播放，首次试听需联网下载。")
                 } footer: {
                     OfflineEditFooter()
                 }
@@ -81,10 +79,12 @@ struct BarkSoundPicker: View {
         .listStyle(.insetGrouped)
         .navigationTitle(kind.rawValue)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: canPreview) { if !canPreview { preview.stop() } }
+        .onDisappear { preview.stop() }
         .modifier(PageFeedback())
     }
 
-    private func row(_ sound: String, selected: Bool, hasKey: Bool) -> some View {
+    private func row(_ sound: String, selected: Bool) -> some View {
         HStack {
             Button {
                 Task { await store.setBarkSound(sound, call: kind == .call) }
@@ -98,32 +98,22 @@ struct BarkSoundPicker: View {
                 .contentShape(Rectangle())
             }
             .accessibilityAddTraits(selected ? .isSelected : [])
-            Button {
-                preview(sound)
-            } label: {
-                Group {
-                    if previewing == sound { ProgressView() }
-                    else { Image(systemName: "play.circle").font(.title2) }
+            .disabled(model.isOffline)
+            if !sound.isEmpty {
+                Button {
+                    preview.play(sound, store: store, model: model)
+                } label: {
+                    Group {
+                        if preview.loading == sound { ProgressView() }
+                        else { Image(systemName: "play.circle").font(.title2) }
+                    }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                 }
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+                .accessibilityLabel("试听 \(sound)")
+                .disabled(!canPreview)
             }
-            .accessibilityLabel("试听 \(kind.label(sound))")
-            .disabled(!hasKey || previewing != nil)
         }
         .buttonStyle(.borderless)
-        .disabled(model.isOffline)
-    }
-
-    private func preview(_ sound: String) {
-        guard previewing == nil, !model.isOffline else { return }
-        previewing = sound
-        Task {
-            defer { previewing = nil }
-            await model.run {
-                try await store.previewBarkSound(sound, call: kind == .call)
-                model.showToast("已发送试听通知")
-            }
-        }
     }
 }

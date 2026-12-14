@@ -100,6 +100,7 @@ struct SettingsView: View {
     @ViewBuilder private func remoteRow(_ title: String, icon: String, color: Color, page: SettingsPage,
                                         loaded: Bool, value: String? = nil) -> some View {
         if loaded || model.isOffline {
+            let canPreviewSounds = page == .notifications && store.bark?.sounds.isEmpty == false
             NavigationLink(value: page) {
                 Label {
                     if let value { FieldRow(label: title, value: value) }
@@ -108,7 +109,7 @@ struct SettingsView: View {
                     SettingsIcon(symbol: icon, color: color)
                 }
             }
-            .disabled(model.isOffline)
+            .disabled(model.isOffline && !canPreviewSounds)
         } else {
             Label {
                 FieldRow(label: title) { MissingSetting(store: store) }

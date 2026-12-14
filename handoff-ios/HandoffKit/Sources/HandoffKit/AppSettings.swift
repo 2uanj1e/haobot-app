@@ -176,15 +176,6 @@ import Observation
         }
     }
 
-    public func previewBarkSound(_ sound: String, call: Bool) async throws {
-        struct Preview: Encodable {
-            let sound: String
-            let call: Bool
-        }
-        let _: OK = try await api.send("POST", Resource.rules.rawValue + "/bark/test",
-                                       Preview(sound: sound, call: call), timeout: 30)
-    }
-
     private func beginWrite(_ resource: Resource) async {
         if writing == nil {
             writing = resource

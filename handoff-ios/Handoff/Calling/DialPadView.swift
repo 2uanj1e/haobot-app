@@ -1,5 +1,6 @@
 import HandoffKit
 import SwiftUI
+import UIKit
 
 struct DialPadView: View {
     @Environment(AppModel.self) private var model
@@ -67,7 +68,17 @@ struct DialPadView: View {
                 .foregroundStyle(number.isEmpty ? Color.secondary : Color.primary)
                 .minimumScaleFactor(0.65)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
+                .overlay {
+                    NumberEditMenu(copyNumber: number.isEmpty ? nil : { model.copy(number) },
+                                   pasteNumber: pasteNumber)
+                        .accessibilityHidden(true)
+                }
                 .accessibilityIdentifier("dial.number")
+                .accessibilityActions {
+                    if !number.isEmpty { Button("拷贝") { model.copy(number) } }
+                    if UIPasteboard.general.hasStrings { Button("粘贴", action: pasteNumber) }
+                }
             if let issue = callIssue(card) {
                 Text(issue).font(.callout).foregroundStyle(.secondary)
             } else if invalidPaste {
@@ -80,32 +91,20 @@ struct DialPadView: View {
 
     private func dialControls(_ pad: PhoneKeyLayout) -> some View {
         HStack(spacing: pad.columnGap) {
-            PasteButton(payloadType: String.self) { values in
-                guard let text = values.first, let pasted = dialNumber(from: text) else {
-                    invalidPaste = true
-                    return
-                }
-                invalidPaste = false
-                number = pasted
-            }
-            .labelStyle(.iconOnly)
-            .controlSize(.large)
-            .accessibilityLabel("粘贴号码")
-            .frame(width: pad.diameter, height: pad.diameter)
+            Color.clear.frame(width: pad.diameter, height: pad.diameter)
             DialButton(title: "拨号", diameter: pad.diameter, enabled: true, action: dial)
                 .font(.system(size: pad.diameter * 0.4))
-            Button {
-                if !number.isEmpty { number.removeLast() }
-            } label: {
-                Image(systemName: "delete.left.fill")
-                    .font(.system(size: pad.diameter * 0.34))
-                    .frame(width: pad.diameter, height: pad.diameter)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("删除")
-            .disabled(number.isEmpty)
+            DeleteKey(number: $number, diameter: pad.diameter)
         }
+    }
+
+    private func pasteNumber() {
+        guard let text = UIPasteboard.general.string, let pasted = dialNumber(from: text) else {
+            invalidPaste = true
+            return
+        }
+        invalidPaste = false
+        number = pasted
     }
 
     private func dial() {
@@ -116,6 +115,110 @@ struct DialPadView: View {
         guard model.canDial, let card, callIssue(card) == nil,
               let destination = dialNumber(from: number) else { return }
         model.dial(destination, cardID: card.id)
+    }
+}
+
+private struct NumberEditMenu: UIViewRepresentable {
+    let copyNumber: (() -> Void)?
+    let pasteNumber: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        let coordinator = context.coordinator
+        view.addInteraction(coordinator.interaction)
+        view.addGestureRecognizer(UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.showMenu)))
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.menu = self
+    }
+
+    final class Coordinator: NSObject, UIEditMenuInteractionDelegate {
+        var menu: NumberEditMenu
+        lazy var interaction = UIEditMenuInteraction(delegate: self)
+
+        init(_ menu: NumberEditMenu) { self.menu = menu }
+
+        @objc func showMenu(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let view = gesture.view,
+                  menu.copyNumber != nil || UIPasteboard.general.hasStrings else { return }
+            let point = CGPoint(x: view.bounds.midX, y: view.bounds.minY)
+            interaction.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point))
+        }
+
+        func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+                                 suggestedActions: [UIMenuElement]) -> UIMenu? {
+            var actions: [UIAction] = []
+            if let copy = menu.copyNumber {
+                actions.append(UIAction(title: "拷贝") { _ in copy() })
+            }
+            if UIPasteboard.general.hasStrings {
+                actions.append(UIAction(title: "粘贴") { [menu] _ in menu.pasteNumber() })
+            }
+            return UIMenu(children: actions)
+        }
+    }
+}
+
+private struct DeleteKey: View {
+    @Binding var number: String
+    let diameter: CGFloat
+    @GestureState private var isPressed = false
+    @State private var repeatTask: Task<Void, Never>?
+
+    var body: some View {
+        Image(systemName: "delete.left.fill")
+            .font(.system(size: diameter * 0.34))
+            .frame(width: diameter, height: diameter)
+            .contentShape(Rectangle())
+            .opacity(number.isEmpty || isPressed ? 0.4 : 1)
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($isPressed) { _, pressed, _ in pressed = true }
+                .onChanged { _ in startDeleting() }
+                .onEnded { _ in stopDeleting() })
+            // GestureState also resets when the system cancels the touch.
+            .onChange(of: isPressed) { if !isPressed { stopDeleting() } }
+            .onDisappear { stopDeleting() }
+            .accessibilityLabel("删除")
+            .accessibilityRemoveTraits(.isImage)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { deleteOne() }
+            .accessibilityAction(named: "全部删除") {
+                stopDeleting()
+                number.removeAll()
+            }
+            .disabled(number.isEmpty)
+    }
+
+    private func deleteOne() {
+        guard !number.isEmpty else { return }
+        number.removeLast()
+        if number.isEmpty { stopDeleting() }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func startDeleting() {
+        guard repeatTask == nil, !number.isEmpty else { return }
+        deleteOne()
+        guard !number.isEmpty else { return }
+        let accelerateAt = ContinuousClock.now + .milliseconds(1500)
+        repeatTask = Task { @MainActor in
+            var delay: Duration = .milliseconds(500)
+            while !number.isEmpty {
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard !Task.isCancelled else { return }
+                deleteOne()
+                delay = ContinuousClock.now >= accelerateAt ? .milliseconds(50) : .milliseconds(100)
+            }
+        }
+    }
+
+    private func stopDeleting() {
+        repeatTask?.cancel()
+        repeatTask = nil
     }
 }
 

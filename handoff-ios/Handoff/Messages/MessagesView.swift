@@ -171,6 +171,7 @@ struct MessagesView: View {
 }
 
 private struct CategoryBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var typeSize
     let category: String
 
@@ -196,7 +197,7 @@ private struct CategoryBadge: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .foregroundStyle(.primary)
-            .background(tint.opacity(0.16), in: Capsule())
+            .background(tint.opacity(colorScheme == .dark ? 0.36 : 0.16), in: Capsule())
     }
 }
 

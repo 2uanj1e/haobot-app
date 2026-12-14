@@ -15,6 +15,7 @@ extension Color {
 }
 
 struct CardBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var typeSize
     let label: String
 
@@ -25,7 +26,7 @@ struct CardBadge: View {
             .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .foregroundStyle(Color.warningOrange)
-            .background(.orange.opacity(0.15), in: Capsule())
+            .foregroundStyle(colorScheme == .dark ? Color.white : Color.warningOrange)
+            .background(.orange.opacity(colorScheme == .dark ? 0.36 : 0.15), in: Capsule())
     }
 }

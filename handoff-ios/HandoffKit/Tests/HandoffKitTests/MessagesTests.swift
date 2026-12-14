@@ -320,6 +320,92 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
     #expect(server.requests.compactMap(\.httpMethod) == ["GET", "GET"])
 }
 
+@MainActor @Test func markAllReadOnlyPostsVisibleUnreadThreadsThenSyncsOnce() async throws {
+    let server = StubServer()
+    let folder = try TestFolder()
+    defer { server.close(); folder.remove() }
+    let library = Library(api: server.api, folder: folder.url)
+    let messages = try [
+        message(1, peer: "10086"), message(2, peer: "10086"),
+        message(3, card: "second", peer: "10086"),
+        message(4, peer: "10087", fields: ["read": true]),
+        message(5, peer: "10000")
+    ]
+    var filter = MessageFilter()
+    filter.search = "1008"
+    let rows = conversations(messages, filter: filter)
+    let skipped = try await library.markAllRead(rows.filter { $0.unread == 0 })
+    #expect(skipped == 0)
+    #expect(server.requests.isEmpty)
+
+    server.reply()
+    server.reply()
+    server.reply(200, manifest([]))
+
+    let failures = try await library.markAllRead(rows)
+    #expect(failures == 0)
+    let requests = server.requests
+    #expect(requests.compactMap(\.httpMethod) == ["POST", "POST", "GET"])
+    #expect(requests.compactMap { $0.url?.path } == ["/api/conversations/read", "/api/conversations/read", syncPath])
+    let bodies = try requests.prefix(2).map(body)
+    #expect(bodies.contains(["deviceId": "first", "peer": "10086"]))
+    #expect(bodies.contains(["deviceId": "second", "peer": "10086"]))
+}
+
+@MainActor @Test func markAllReadCountsFailuresAndSyncsSuccessfulThreads() async throws {
+    let server = StubServer()
+    let folder = try TestFolder()
+    defer { server.close(); folder.remove() }
+    let library = Library(api: server.api, folder: folder.url)
+    let rows = conversations(try (1...5).map { try message($0, peer: String($0)) })
+    let initial = (0..<4).map { _ in server.exchange() }
+    server.reply()
+    server.reply(200, manifest([(0, 1)]))
+    let page = server.exchange()
+    let work = Task { try await library.markAllRead(rows) }
+    try await waitUntil { server.requests.count >= 4 }
+    #expect(server.requests.count == 4)
+    initial[0].yield(.failure(.notConnectedToInternet))
+    initial[0].finish()
+    initial[1].yield(.headers(503))
+    initial[1].yield(.end)
+    initial[1].finish()
+    finishReply(initial[2], "{}")
+    finishReply(initial[3], "{}")
+    try await waitUntil { server.requests.count >= 7 }
+    let requests = server.requests
+    #expect(requests.compactMap(\.httpMethod) == Array(repeating: "POST", count: 5) + ["GET", "GET"])
+    #expect(requests.suffix(2).compactMap { $0.url?.path } == [syncPath, syncPath + "/0"])
+    // The first two requests failed, regardless of the order the tasks started.
+    let failedPeers = try Set(requests.prefix(2).compactMap { try body($0)["peer"] })
+    let items = (1...5).map { id in
+        #"{"id":\#(id),"deviceId":"first","peer":"\#(id)","direction":"in","read":\#(!failedPeers.contains(String(id))),"sentAt":"2026-01-02T00:00:00Z"}"#
+    }
+    finishReply(page, #"{"items":[\#(items.joined(separator: ","))]}"#)
+    let failures = try await work.value
+    #expect(failures == 2)
+    #expect(failedPeers.count == 2)
+    #expect(library.messages.count == 5)
+    #expect(Set(library.messages.filter { !$0.read }.map(\.peer)) == failedPeers)
+}
+
+@MainActor @Test func markAllReadDistinguishesSyncFailureFromReadFailures() async throws {
+    let server = StubServer()
+    let folder = try TestFolder()
+    defer { server.close(); folder.remove() }
+    let library = Library(api: server.api, folder: folder.url)
+    let rows = conversations([try message(1)])
+    server.reply()
+    server.fail(.notConnectedToInternet)
+    await #expect(throws: APIError.unreachable) { try await library.markAllRead(rows) }
+
+    server.reply(503)
+    server.fail(.notConnectedToInternet)
+    let failures = try await library.markAllRead(rows)
+    #expect(failures == 1)
+    #expect(server.requests.compactMap(\.httpMethod) == ["POST", "GET", "POST", "GET"])
+}
+
 @MainActor @Test func certificateStopsSend() async throws {
     try await withComposer { server, composer in
         server.fail(.serverCertificateUntrusted)

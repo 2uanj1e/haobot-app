@@ -330,8 +330,41 @@ extension Library {
         guard !erased, messages.contains(where: {
             $0.deviceId == cardID && $0.peer == peer && $0.direction == "in" && !$0.read
         }) else { return }
-        let _: OK = try await api.send("POST", "/api/conversations/read", ["deviceId": cardID, "peer": peer])
+        try await postRead(.init(cardID: cardID, peer: peer))
         try await sync(.messages)
+    }
+
+    private func postRead(_ id: Conversation.ID) async throws {
+        guard !erased else { throw APIError.unpaired }
+        let _: OK = try await api.send("POST", "/api/conversations/read", ["deviceId": id.cardID, "peer": id.peer])
+    }
+
+    /// Returns the number of conversations whose read request failed.
+    public func markAllRead(_ conversations: [Conversation]) async throws -> Int {
+        let targets = Set(conversations.lazy.filter { $0.unread > 0 }.map(\.id))
+        guard !erased, !targets.isEmpty else { return 0 }
+
+        let failures = await withTaskGroup(of: Int.self) { group in
+            var count = 0
+            for (index, id) in targets.enumerated() {
+                if index >= 4 { count += await group.next() ?? 0 }
+                group.addTask {
+                    do {
+                        try await self.postRead(id)
+                        return 0
+                    } catch {
+                        return 1
+                    }
+                }
+            }
+            for await failed in group { count += failed }
+            return count
+        }
+        guard !erased else { throw APIError.unpaired }
+        // Preserve the known failure count even if the refresh also fails.
+        do { try await sync(.messages) }
+        catch where failures > 0 { return failures }
+        return failures
     }
 
     public func callbackDone(_ id: Int) async throws {

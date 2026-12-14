@@ -4,6 +4,8 @@ import SwiftUI
 struct MessagesView: View {
     @Environment(AppModel.self) private var model
     @State private var deletion: (row: Conversation, upTo: Int)?
+    @State private var pendingRead: [Conversation]?
+    @State private var markingAllRead = false
     let library: Library
 
     private var hasFilter: Bool {
@@ -14,12 +16,21 @@ struct MessagesView: View {
         @Bindable var model = model
         let categories = Set(library.messages.lazy.map(\.category).filter { !$0.isEmpty }).sorted()
         let rows = conversations(library.messages, filter: model.messageFilter) { model.names.name($0.peer, server: $0.name) }
+        let unread = rows.filter { $0.unread > 0 }
         messageList(rows)
         .navigationTitle("短信")
         .toolbarTitleDisplayMode(.inlineLarge)
         .searchable(text: $model.messageFilter.search, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("全部已读", systemImage: "envelope.open") {
+                    if unread.count > 1 {
+                        pendingRead = unread
+                    } else {
+                        markAllRead(unread)
+                    }
+                }
+                .disabled(unread.isEmpty || markingAllRead || model.isOffline)
                 if hasFilter {
                     filterMenu(categories).buttonStyle(.borderedProminent)
                 } else {
@@ -30,6 +41,12 @@ struct MessagesView: View {
         }
         .sheet(isPresented: $model.showsComposer) {
             if let drafts = model.drafts { NavigationStack { ComposeView(drafts: drafts, library: library) } }
+        }
+        .alert("把 \(pendingRead?.count ?? 0) 个会话标为已读？", isPresented: Binding(
+            get: { pendingRead != nil }, set: { if !$0 { pendingRead = nil } }
+        ), presenting: pendingRead) { targets in
+            Button("全部已读") { markAllRead(targets) }
+            Button("取消", role: .cancel) {}
         }
         .alert("删除和\(deletion.map { name($0.row) } ?? "")的短信？", isPresented: Binding(
             get: { deletion != nil }, set: { if !$0 { deletion = nil } }
@@ -56,6 +73,18 @@ struct MessagesView: View {
             }
         }
         .modifier(PageFeedback())
+    }
+
+    private func markAllRead(_ targets: [Conversation]) {
+        guard !markingAllRead, !model.isOffline else { return }
+        markingAllRead = true
+        Task {
+            defer { markingAllRead = false }
+            await model.run {
+                let failures = try await library.markAllRead(targets)
+                if failures > 0 { model.showToast("有 \(failures) 个会话没标上，稍后再试") }
+            }
+        }
     }
 
     private func messageList(_ rows: [Conversation]) -> some View {

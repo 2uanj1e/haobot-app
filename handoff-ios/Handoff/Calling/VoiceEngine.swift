@@ -1,4 +1,5 @@
 import AVFAudio
+import CallKit
 import HandoffKit
 import Observation
 import os
@@ -168,8 +169,13 @@ private nonisolated final class Capture: Sendable {
         guard link != nil, !invalidated, !Self.simulatedIO else { return }
         microphone = .listening
         do { try prepareAppCall() }
-        catch { failure = "声音没能打开，请检查麦克风和耳机" }
+        catch { failure = operationErrorText(error) ?? Self.audioFailed }
     }
+
+    private static let audioFailed = "声音没能打开，请检查麦克风和耳机"
+    // A carrier call that is still dialing can't be held, so it keeps the
+    // phone audio from CallKit and from our own session alike.
+    @ObservationIgnored private let phoneCalls = CXCallObserver()
 
     // One engine per AudioLink. A stopped graph still owns its I/O unit.
     // A rapid new call must wait if AVFAudio still holds the previous engine.
@@ -251,8 +257,12 @@ private nonisolated final class Capture: Sendable {
             }
             io.activate()
         } catch {
+            let code = (error as NSError).code
             endAppSession()
-            throw APIError.rejected("声音没能打开，请检查麦克风和耳机")
+            let busy = code == AVAudioSession.ErrorCode.insufficientPriority.rawValue
+                || phoneCalls.calls.contains { !$0.hasEnded }
+            Self.log.error("app session failed code=\(code) phoneBusy=\(busy)")
+            throw APIError.rejected(busy ? "手机正在打电话，挂断后才能用 App 通话" : Self.audioFailed)
         }
     }
 

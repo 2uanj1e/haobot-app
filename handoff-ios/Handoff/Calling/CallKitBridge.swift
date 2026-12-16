@@ -1,10 +1,12 @@
 import AVFAudio
 import CallKit
 import HandoffKit
+import os
 import UIKit
 
 // The provider's delegate queue is the main queue, shared with CallCenter.
 @MainActor final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "app.phonehandoff.ios", category: "callkit")
     private let provider: CXProvider
     private let controller = CXCallController(queue: .main)
     private let center: CallCenter
@@ -70,7 +72,12 @@ import UIKit
                 let handle = CXHandle(type: .phoneNumber, value: number.isEmpty ? "未知号码" : number)
                 let action = CXStartCallAction(call: id, handle: handle)
                 controller.request(CXTransaction(action: action)) { [weak self] error in
-                    if error != nil { Task { @MainActor in self?.failed(id) } }
+                    guard let error else { return }
+                    let code = (error as NSError).code
+                    Task { @MainActor in
+                        Self.log.error("start refused code=\(code)")
+                        self?.failed(id)
+                    }
                 }
             case let .connected(id):
                 guard call?.id == id else { continue }
@@ -96,6 +103,7 @@ import UIKit
         try await center.prepareAudio(using: call.start) {
             // Retire a fulfilled start that never activated audio. SystemCalls
             // retains the UUID until end, so .active cannot submit another start.
+            Self.log.notice("start fell back to app audio started=\(self.call?.started == true)")
             self.end(call.id, reason: .failed)
         }
         guard call.start.route == .app || owns(call.id) else { throw CancellationError() }

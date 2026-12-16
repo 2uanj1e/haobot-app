@@ -89,10 +89,16 @@ struct MessagesView: View {
 
     private func messageList(_ rows: [Conversation]) -> some View {
         List {
+            let tags = library.cardTags
+            if !tags.isEmpty {
+                CardLegend(tags: tags)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 20, bottom: 8, trailing: 16))
+                    .listRowSeparator(.hidden)
+            }
             ForEach(rows) { row in
                 TimelineView(.everyMinute) { clock in
                     ConversationRow(row: row, now: max(clock.date, .now), name: name(row),
-                                    card: library.secondaryCardLabel(for: row.cardID),
+                                    card: library.cardTag(for: row.cardID),
                                     route: MessageRoute(conversation: row.id, message: model.messageFilter.search.isEmpty ? nil : row.last.id))
                 }
                     .listRowInsets(EdgeInsets(top: 10, leading: 9, bottom: 11, trailing: 16))
@@ -207,7 +213,7 @@ private struct ConversationRow: View {
     let row: Conversation
     let now: Date
     let name: String
-    let card: String?
+    let card: CardTag?
     let route: MessageRoute
 
     var body: some View {
@@ -226,6 +232,7 @@ private struct ConversationRow: View {
                         .fill(row.unread > 0 ? Color.accentColor : .clear)
                         .frame(width: 10, height: 10)
                     AvatarView(name: name, path: message.avatar)
+                        .cardCorner(card)
                 }
                 .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 2) {
@@ -234,9 +241,6 @@ private struct ConversationRow: View {
                             Text(verbatim: name)
                                 .font(.body.weight(.semibold))
                                 .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
-                            if let card {
-                                CardBadge(label: card)
-                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         Text(time)
@@ -262,7 +266,7 @@ private struct ConversationRow: View {
             HStack {
                 Button { model.messagesPath.append(route) } label: {
                     let spokenCode = code?.filter { !$0.isWhitespace }.map(String.init).joined(separator: " ")
-                    Text(verbatim: [name, row.unread > 0 ? "未读" : nil, card, spokenCode, time, category, preview]
+                    Text(verbatim: [name, row.unread > 0 ? "未读" : nil, card?.spoken, spokenCode, time, category, preview]
                         .compactMap { $0 }.joined(separator: "，"))
                 }
                 if code != nil {

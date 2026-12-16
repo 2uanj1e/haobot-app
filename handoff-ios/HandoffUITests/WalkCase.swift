@@ -150,6 +150,12 @@ nonisolated class WalkCase: XCTestCase {
         return collection.exists ? collection : app.tables.firstMatch
     }
 
+    /// With two cards the list starts with a legend row, which is not a conversation.
+    var conversationRows: Int {
+        let legend = list.cells.containing(.any, identifier: "card.legend").count
+        return list.cells.count - legend
+    }
+
     func onScreen(_ e: XCUIElement) -> Bool {
         guard let frame = e.current?.frame else { return false }
         return !frame.isEmpty && frame.intersects(app.frame)

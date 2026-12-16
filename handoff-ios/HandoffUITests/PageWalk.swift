@@ -25,7 +25,7 @@ nonisolated final class PageWalk: WalkCase {}
             try shot("filter")
             try tap("未读")
             try see(row("384921", "未读"), "the unread bank row")
-            try wait("Read conversations remained in the unread filter.") { list.cells.count == 1 }
+            try wait("Read conversations remained in the unread filter.") { conversationRows == 1 }
             try shot("unread")
         }
     }
@@ -42,7 +42,7 @@ nonisolated final class PageWalk: WalkCase {}
         page("search-empty", from: "短信") {
             try findMessages("walk-no-such-sms")
             let empty = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "walk-no-such-sms")).firstMatch
-            try wait("The empty-search message did not appear.") { onScreen(empty) && list.cells.count == 0 }
+            try wait("The empty-search message did not appear.") { onScreen(empty) && conversationRows == 0 }
             try shot("search-empty")
         }
     }

@@ -117,14 +117,30 @@ struct ThreadView: View {
 
     private func heading(_ name: String) -> some View {
         let number = phoneText(id.peer)
-        let card = library.cards.count >= 2 ? library.cards.first { $0.id == id.cardID }?.smsLabel : nil
-        let subtitle = [phoneText(name) == number ? nil : number, card].compactMap { $0 }.joined(separator: " · ")
-        return VStack(spacing: 0) {
+        let card = library.cardTag(for: id.cardID)
+        let subtitle = phoneText(name) == number ? nil : number
+        return VStack(spacing: 1) {
             Text(verbatim: name).font(.headline)
-            if !subtitle.isEmpty {
-                Text(verbatim: subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if subtitle != nil || card != nil {
+                let line = typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(spacing: 3))
+                    : AnyLayout(HStackLayout(spacing: 5))
+                line {
+                    if let subtitle {
+                        Text(verbatim: subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let card {
+                        CardName(tag: card, dotSize: 14)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: typeSize.isAccessibilitySize ? nil : 140)
+                    }
+                }
+                // The navigation bar offers too little width, which cut a two-character card name.
+                // Take the full width, but keep a very long card name clear of the back button.
+                .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: false)
             }
         }
         .accessibilityElement(children: .combine)

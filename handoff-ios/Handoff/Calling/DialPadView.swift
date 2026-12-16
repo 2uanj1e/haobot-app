@@ -66,6 +66,7 @@ struct DialPadView: View {
                     ForEach(library.cards) { Text($0.smsLabel).tag($0.id) }
                 }
                 .pickerStyle(.menu)
+                .tint(card.flatMap { library.cardTag(for: $0.id) }.map { Color.card($0.slot) })
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("dial.card")
                 .accessibilityValue(card?.smsLabel ?? "")

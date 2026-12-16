@@ -56,6 +56,7 @@ struct ComposeView: View {
                     ForEach(library.cards) { card in Text(card.smsLabel).tag(card.id) }
                 }
                 .pickerStyle(.menu)
+                .tint(card.flatMap { library.cardTag(for: $0.id) }.map { Color.card($0.slot) })
             }
             VStack(alignment: .leading, spacing: 6) {
                 ComposerFeedback(composer: composer)

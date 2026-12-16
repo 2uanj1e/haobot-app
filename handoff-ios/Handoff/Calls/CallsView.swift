@@ -57,6 +57,12 @@ struct CallsView: View {
                 }
             }
             .listRowSeparator(.hidden)
+            let tags = library.cardTags
+            if !tags.isEmpty {
+                CardLegend(tags: tags)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 8, trailing: 16))
+                    .listRowSeparator(.hidden)
+            }
             if rows.isEmpty {
                 Group {
                     if model.waitingForFirstSync && kind == .all {
@@ -70,7 +76,7 @@ struct CallsView: View {
             }
             ForEach(rows) { call in
                 CallHistoryRow(call: call, now: now, name: model.names.name(call.number, server: call.name),
-                               card: library.secondaryCardLabel(for: call.deviceId))
+                               card: library.cardTag(for: call.deviceId))
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 11, trailing: 16))
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if !model.isOffline {
@@ -101,7 +107,7 @@ private struct CallHistoryRow: View {
     let call: CallRecord
     let now: Date
     let name: String
-    let card: String?
+    let card: CardTag?
 
     var body: some View {
         let time = timeText(call.startedAt, now: now)
@@ -112,6 +118,7 @@ private struct CallHistoryRow: View {
         NavigationLink(value: call.id) {
             HStack(alignment: .top, spacing: 12) {
                 AvatarView(name: name, path: call.avatar)
+                    .cardCorner(card)
                 VStack(alignment: .leading, spacing: 2) {
                     header {
                         header {
@@ -125,9 +132,6 @@ private struct CallHistoryRow: View {
                                     .font(.body.weight(.semibold))
                                     .foregroundStyle(call.status == "missed" ? Color.red : .primary)
                                     .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
-                            }
-                            if let card {
-                                CardBadge(label: card)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -147,6 +151,6 @@ private struct CallHistoryRow: View {
         }
         .navigationLinkIndicatorVisibility(.hidden)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(Text(verbatim: [name, line, time, card].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")))
+        .accessibilityLabel(Text(verbatim: [name, line, time, card?.spoken].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")))
     }
 }

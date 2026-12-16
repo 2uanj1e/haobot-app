@@ -65,8 +65,6 @@ private struct CardRow: View {
     let index: Int
     let link: Live.Link
 
-    private static let colors: [Color] = [.blue, .orange, .green, .purple]
-
     var body: some View {
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
@@ -77,7 +75,7 @@ private struct CardRow: View {
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .foregroundStyle(.white)
                 .frame(width: 38, height: 38)
-                .background(Self.colors[index % Self.colors.count], in: RoundedRectangle(cornerRadius: 11))
+                .background(Color.card(index), in: RoundedRectangle(cornerRadius: 11))
                 .accessibilityHidden(true)
             layout {
                 VStack(alignment: .leading, spacing: 2) {

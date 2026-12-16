@@ -54,8 +54,8 @@ struct CallDetailView: View {
 
                 Section {
                     FieldRow(label: "时间", value: call.startedAt.formatted(date: .abbreviated, time: .shortened))
-                    if library.cards.count >= 2, let card = library.cards.first(where: { $0.id == call.deviceId }) {
-                        FieldRow(label: "SIM 卡", value: card.smsLabel)
+                    if let card = library.cardTag(for: call.deviceId) {
+                        FieldRow(label: "SIM 卡") { CardName(tag: card, dotSize: 18) }
                     }
                     let outcome = call.handledBy == "rule" ? call.line : call.outcome
                     if !outcome.isEmpty { Text(verbatim: outcome) }

@@ -135,10 +135,17 @@ struct CallIdentity: View {
             if phoneText(name) != phone {
                 Text(verbatim: phone).font(large ? .caption : .title3).foregroundStyle(.secondary)
             }
-            if let label = model.callCardName(cardID) {
-                Text(verbatim: incoming ? "打到 " + label : label)
-                    .font(large ? .caption : .subheadline).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("call.card")
+            if let tag = model.cardTag(for: cardID) {
+                HStack(spacing: 5) {
+                    if incoming { Text("打到").foregroundStyle(.secondary) }
+                    CardName(tag: tag, dotSize: large ? 14 : 18)
+                }
+                .font(large ? .caption : .subheadline)
+                .foregroundStyle(.secondary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: incoming ? "打到 " + tag.label : tag.label))
+                .accessibilityAddTraits(.isStaticText)
+                .accessibilityIdentifier("call.card")
             }
         }
         .multilineTextAlignment(.center)

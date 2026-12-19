@@ -11,6 +11,11 @@
 
 和上游的每一处改动列在 [FORK.md](FORK.md)。
 
+**两个分支，按你的 Apple 账号选：**
+
+- `main`（这个分支）：来电和短信提醒走 Bark，免费 Apple 账号就能把 App 装到手机上，7 天要重装一次。
+- [`callkit`](https://github.com/2uanj1e/haobot-app/tree/callkit)：多了锁屏来电（手机锁着也像普通电话一样响铃、接听）和号码托管自己的通知（内容加密，验证码在锁屏上就能看到、长按复制），不再需要 Bark。要付费的 Apple 开发者账号和一个苹果推送密钥（.p8）。
+
 | 首页 | 短信 | AI 代接 | 来电 |
 |---|---|---|---|
 | ![首页](docs/handoff/home.png) | ![短信](docs/handoff/messages.png) | ![AI 代接](docs/handoff/call-detail.png) | ![来电](docs/handoff/incoming.png) |

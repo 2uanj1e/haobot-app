@@ -3,7 +3,7 @@ import SwiftUI
 
 enum SettingsPage: Hashable {
     case assistant, callRules, notifications, about, ringDelay, recordings
-    case text(AssistantTextField), limit(AssistantLimit), barkSound(BarkSoundKind)
+    case text(AssistantTextField), limit(AssistantLimit), sound(SoundKind)
 }
 
 struct SettingsView: View {
@@ -89,6 +89,11 @@ struct SettingsView: View {
             Text("手机上存的短信和通话记录会删掉，家里的还在")
         }
         .task(id: model.link) { if !model.isOffline { await store.load() } }
+        // For calls whose push can't be opened (before the first unlock), or
+        // that the live status reports first. Each readable push updates it too.
+        .onChange(of: store.bark?.callSound, initial: true) { _, sound in
+            if let sound { UserDefaults.standard.set(sound, forKey: CallKitBridge.ringtoneKey) }
+        }
         .onChange(of: store.notice) {
             if let notice = store.notice {
                 model.showToast(notice)
@@ -129,7 +134,7 @@ struct SettingsView: View {
                 CallRulesView(store: rules, assistantEnabled: store.assistant?.enabled)
             }
         case .notifications: NotifySettingsView(store: store)
-        case .barkSound(let kind): BarkSoundPicker(store: store, kind: kind)
+        case .sound(let kind): SoundPicker(store: store, kind: kind)
         case .about: AboutView(store: store)
         case .ringDelay:
             if let settings = store.assistant {

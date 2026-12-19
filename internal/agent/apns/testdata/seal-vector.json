@@ -1,0 +1,7 @@
+{
+  "comment": "Produced once with Apple CryptoKit (AES.GCM.seal(...).combined). The app's tests use the same values.",
+  "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "nonce": "000102030405060708090a0b",
+  "plain": "{\"v\":1,\"t\":\"test\",\"title\":\"号码托管\"}",
+  "sealed": "AAECAwQFBgcICQoLPCCgOf/U7jn5Y62pxYwLGaH6pUCZDzMZGl3HYJLe5xKA9idkSG+zugl7g3tx/ejY6KlSqMx8vnzO"
+}

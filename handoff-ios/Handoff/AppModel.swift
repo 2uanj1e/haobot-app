@@ -1,6 +1,9 @@
+import AVFAudio
+import CryptoKit
 import HandoffKit
 import Observation
 import SwiftUI
+import UserNotifications
 import UIKit
 
 struct MessageRoute: Hashable {
@@ -27,7 +30,11 @@ struct MessageRoute: Hashable {
     private(set) var callCenter: CallCenter?
     private(set) var callRules: CallRulesStore?
     private(set) var voice: VoiceEngine?
-    @ObservationIgnored private var callKit: CallKitBridge?
+    @ObservationIgnored let callKit: CallKitBridge
+    /// Tells home how to push to this phone.
+    @ObservationIgnored let pushes: PushRegistrar
+    /// The system rings the current call, so the app's ringer stays quiet.
+    private(set) var systemRinging = false
     let recording = RecordingPlayback()
     private let ringer = Ringer()
     enum CallPage: Equatable {
@@ -45,6 +52,7 @@ struct MessageRoute: Hashable {
     }
     @ObservationIgnored private var inBackground = false
     @ObservationIgnored private weak var notifiedLibrary: Library?
+    @ObservationIgnored private var askingPermissions = false
     private(set) var freshStatus = false
     @ObservationIgnored private var rulesLoaded = false
     private(set) var link: Live.Link = .connecting
@@ -64,22 +72,70 @@ struct MessageRoute: Hashable {
     @ObservationIgnored private var offlineDelay: Task<Void, Never>?
     @ObservationIgnored private var toastDelay: Task<Void, Never>?
     @ObservationIgnored private let avatars = NSCache<NSString, UIImage>()
+    #if DEBUG
+    @ObservationIgnored private var debugRingTask = UIBackgroundTaskIdentifier.invalid
+    #endif
 
     #if DEBUG
-    private let allowLoopback = true
+    private let allowLocalHTTP = true
     #else
-    private let allowLoopback = false
+    private let allowLocalHTTP = false
     #endif
 
     init() {
         contacts = ContactsLoader(names: names)
+        // A push can launch the app on the lock screen: the local copy waits for the unlock.
         session = Session(store: KeychainPairingStore(), urlSession: API.makeSession(),
-                          folder: URL.applicationSupportDirectory.appending(path: "Copy"))
+                          folder: URL.applicationSupportDirectory.appending(path: "Copy"),
+                          protectedDataAvailable: { UIApplication.shared.isProtectedDataAvailable })
+        callKit = CallKitBridge(names: names)
+        let keys = PushKeyStore.app
+        let profile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+        pushes = PushRegistrar(topic: Bundle.main.bundleIdentifier ?? "",
+                               environment: .from(provisioningProfile: profile.flatMap { try? Data(contentsOf: $0) }),
+                               key: { try keys.loadOrCreate() }, newKey: { try keys.reset() })
+        // An incoming-call push launches the app in the background, without a scene.
+        inBackground = UIApplication.shared.applicationState == .background
+        callKit.host = self
+        NotificationCenter.default.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.protectedDataBecameAvailable() }
+        }
+    }
+
+    /// Unlocked: the pairing and the local copy can be read now. The library
+    /// stays the same object, so calls under way go on.
+    private func protectedDataBecameAvailable() {
+        let library = session.library
+        let wasLocked = library?.persistent == false
+        session.protectedDataBecameAvailable()
+        if session.library !== library {
+            // The pairing couldn't be read at launch, before the first unlock.
+            rebuildIfNeeded()
+            if !inBackground { live?.start() }
+        } else if let library, wasLocked {
+            Task { try? await library.sync(nil) }
+        }
+        pushes.update()
     }
 
     func updateLive(scenePhase: ScenePhase) {
-        if scenePhase == .active { inBackground = false }
+        if scenePhase == .active {
+            inBackground = false
+            // A suspended app can miss the unlock notice. A scene on screen means unlocked.
+            protectedDataBecameAvailable()
+        }
+        defer { if scenePhase == .active { askForPermissions() } }
         if scenePhase == .background { inBackground = true }
+        rebuildIfNeeded()
+        if scenePhase == .active { live?.start() }
+        updateBackground()
+        updateRinger()
+    }
+
+    /// Builds what the pairing needs to take calls: from the scene, or from an
+    /// incoming-call push that launched the app with no scene at all.
+    private func rebuildIfNeeded() {
         if liveLibrary !== session.library {
             messageFilter = MessageFilter()
             messagesPath = []
@@ -91,8 +147,7 @@ struct MessageRoute: Hashable {
             live?.stop()
             ringer.stop()
             recording.close()
-            callKit?.invalidate()
-            callKit = nil
+            callKit.detach()
             voice?.invalidate()
             voice = nil
             callCenter = nil
@@ -105,6 +160,7 @@ struct MessageRoute: Hashable {
             avatars.removeAllObjects()
             drafts = session.library.map(MessageDrafts.init)
             liveLibrary = session.library
+            pushes.use(session.api)
             firstSyncFinished = false
             link = .connecting
             if let library = session.library, let api = session.api {
@@ -117,7 +173,7 @@ struct MessageRoute: Hashable {
                 voice = audio
                 callRules = rules
                 callCenter = center
-                callKit = CallKitBridge(center: center, voice: audio, names: names)
+                callKit.attach(center: center, voice: audio)
                 observeCards(library, rules: rules)
                 observeCall(center, previous: .idle)
                 let next = Live(api: api) { [weak self] topic in
@@ -133,7 +189,7 @@ struct MessageRoute: Hashable {
                         try Task.checkCancellation()
                         guard self.callRules === rules else { return }
                         self.rulesLoaded = rules.rules != nil && rules.notice == nil
-                        if self.freshStatus { center.update(library.cards) }
+                        if self.freshStatus { self.updateCenter(library.cards) }
                         self.updateRinger()
                         if !self.rulesLoaded { throw APIError.unreachable } // Live retries the full refresh.
                     }
@@ -147,13 +203,17 @@ struct MessageRoute: Hashable {
                 showsPairing = false
             }
         }
-        if scenePhase == .active { live?.start() }
-        updateBackground()
-        updateRinger()
+    }
+
+    /// An incoming-call push, inside PushKit's callback.
+    func receivePushedCall(_ payload: [AnyHashable: Any]) {
+        let pushed = pushedCall(from: payload, key: PushKeyStore.app.load())
+        rebuildIfNeeded()
+        callKit.receive(pushed)
     }
 
     private func updateBackground() {
-        guard inBackground else { return }
+        guard inBackground, !callKit.holdsCall else { return }
         switch callCenter?.phase {
         case .connecting, .active: return
         case .assistant where callCenter?.listening == true: return
@@ -174,14 +234,30 @@ struct MessageRoute: Hashable {
             Task { @MainActor in
                 guard let self, let library, let rules, self.liveLibrary === library else { return }
                 self.observeCards(library, rules: rules)
-                if self.freshStatus { self.callCenter?.update(library.cards) }
+                if self.freshStatus { self.updateCenter(library.cards) }
             }
         }
     }
 
+    /// Every fresh status reaches the system's calls, even one that leaves the
+    /// phase as it was: a pushed call already gone at home ends there too.
+    private func updateCenter(_ cards: [Card]) {
+        guard let center = callCenter else { return }
+        center.update(cards)
+        feedSystemCalls(center)
+    }
+
+    private func feedSystemCalls(_ center: CallCenter) {
+        // Before the first fresh status the phase knows nothing of a pushed call.
+        guard freshStatus, center === callCenter else { return }
+        callKit.apply(center.systemCalls.update(center.phase))
+    }
+
     private func receiveStatus(_ library: Library) {
         freshStatus = true
-        callCenter?.update(library.cards)
+        // Home is reachable again: a registration that failed can go now.
+        pushes.update()
+        updateCenter(library.cards)
         if notifiedLibrary === library {
             notifiedLibrary = nil
             if case .assistant = callCenter?.phase { callPage = .assistant }
@@ -190,7 +266,11 @@ struct MessageRoute: Hashable {
     }
 
     private func updateRinger() {
+        let system = callCenter?.systemCalls.ringingID != nil
+        if systemRinging != system { systemRinging = system }
+        // The system rings what it was told about; the app rings only what it refused.
         guard let center = callCenter, case let .ringing(_, call, _, false) = center.phase,
+              center.systemCalls.needsAppRinger, !callKit.refusedQuietly,
               !center.ringerSilenced, !inBackground, freshStatus,
               call.silent != nil || rulesLoaded else {
             ringer.stop()
@@ -220,7 +300,7 @@ struct MessageRoute: Hashable {
         case .active, .assistant: voice?.expectsMedia = true
         default: voice?.expectsMedia = false
         }
-        callKit?.apply(center.systemCalls.update(phase))
+        feedSystemCalls(center)
         endedAssistantID = nil
         endedWhileHidden = false
         switch phase {
@@ -292,8 +372,28 @@ struct MessageRoute: Hashable {
 
     func answer(_ center: CallCenter) {
         guard freshStatus, center === callCenter, !requestingCall, !isOffline, !inBackground else { return }
-        let request = center.beginAnswer { try await self.prepareCall(center) }
-        if request != nil { ringer.stop() }
+        guard let id = center.systemCalls.ringingID else {
+            let request = center.beginAnswer { try await self.prepareCall(center) }
+            if request != nil { ringer.stop() }
+            return
+        }
+        // The system answers the call it rings. Ask for the microphone here,
+        // where a prompt can show; the system's answer can't wait for one.
+        Task {
+            guard await VoiceEngine.requestMicrophone() else {
+                showToast("没有麦克风权限，请在设置里打开")
+                return
+            }
+            guard callCenter === center, center.systemCalls.ringingID == id else { return }
+            callKit.apply(center.systemCalls.requestAnswer())
+        }
+    }
+
+    func decline(_ center: CallCenter) async {
+        guard freshStatus, center === callCenter, !isOffline else { return }
+        // Declined through the system, which then sends it home like its own decline button.
+        if let id = center.systemCalls.ringingID, await callKit.requestDecline(id) { return }
+        await center.decline()
     }
 
     func takeOver(_ center: CallCenter) {
@@ -332,13 +432,9 @@ struct MessageRoute: Hashable {
 
     private func prepareSystemStart(_ center: CallCenter) async throws {
         guard callCenter === center, case .connecting = center.phase else { throw CancellationError() }
-        if let callKit {
-            // Permission can return before the observation task runs.
-            callKit.apply(center.systemCalls.update(center.phase))
-            try await callKit.waitForStart()
-        } else {
-            try await center.prepareAudio(using: nil)
-        }
+        // Permission can return before the observation task runs.
+        callKit.apply(center.systemCalls.update(center.phase))
+        try await callKit.waitForStart()
         guard callCenter === center, !inBackground else { throw CancellationError() }
         guard !isOffline else { throw APIError.unreachable }
     }
@@ -371,23 +467,124 @@ struct MessageRoute: Hashable {
         guard url.scheme?.lowercased() == "phonehandoff" else { return }
         switch url.host()?.lowercased() {
         case "pair": pair(url, confirmReplacement: true)
+        #if DEBUG
+        case "debug" where url.path() == "/ring": debugRing(url)
+        #endif
         case "home" where session.api != nil: tab = .home
-        case "messages" where session.api != nil: openMessages()
-        case "calls" where session.api != nil:
-            openCalls()
-            // All call notifications use the same URL. Resolve it against
-            // fresh status, including a cold launch before updateLive runs.
-            guard let library = session.library else { return }
-            notifiedLibrary = library
-            guard liveLibrary === library else { return }
-            Task {
-                do { try await library.sync(.status) } catch { return }
-                guard session.library === library, notifiedLibrary === library else { return }
-                receiveStatus(library)
+        case "messages" where session.api != nil:
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func value(_ name: String) -> String? { query.first { $0.name == name }?.value }
+            if let card = value("card"), let peer = value("peer") {
+                openMessages(Conversation.ID(cardID: card, peer: peer))
+            } else {
+                openMessages()
             }
+        case "calls" where session.api != nil:
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if let record = query.first(where: { $0.name == "record" })?.value.flatMap(Int.init) {
+                // A missed call or a summary: its own page.
+                openCalls(record)
+                if let library = session.library { Task { try? await library.sync(.calls) } }
+            } else {
+                openCallsOrAssistant()
+            }
+        case "assistant" where session.api != nil: openCallsOrAssistant()
         default: break
         }
     }
+
+    /// The calls tab, or listening in if the AI is still answering. Resolved
+    /// against fresh status, including a cold launch before updateLive runs.
+    private func openCallsOrAssistant() {
+        openCalls()
+        guard let library = session.library else { return }
+        notifiedLibrary = library
+        guard liveLibrary === library else { return }
+        Task {
+            do { try await library.sync(.status) } catch { return }
+            guard session.library === library, notifiedLibrary === library else { return }
+            receiveStatus(library)
+        }
+    }
+
+    /// Asked once paired, with the app on screen: notifications, then the
+    /// microphone, because a call answered on the lock screen can't wait for a prompt.
+    private func askForPermissions() {
+        guard session.api != nil, !askingPermissions else { return }
+        #if DEBUG
+        // Walks on the simulator answer no system prompts.
+        if UserDefaults.standard.bool(forKey: "HandoffWalk") { return }
+        #endif
+        askingPermissions = true
+        Task {
+            defer { askingPermissions = false }
+            await Notifications.requestPermission()
+            if AVAudioApplication.shared.recordPermission == .undetermined {
+                _ = await VoiceEngine.requestMicrophone()
+            }
+        }
+    }
+
+    /// A notification while the app is open. The conversation on screen doesn't pop up.
+    func presentation(for note: NoteInfo) -> UNNotificationPresentationOptions {
+        if let id = note.conversation, !inBackground, tab == .messages, messagesPath.last?.conversation == id {
+            return []
+        }
+        return [.banner, .sound, .list]
+    }
+
+    /// The Copy button on a code notification, which may launch the app in
+    /// the background. The phone is unlocked: the button asks for it.
+    /// The expanded notification has copied the code; here, woken in the
+    /// background, the app could not have: iOS drops what it puts on the clipboard.
+    func codeCopied(_ note: NoteInfo) async {
+        guard let id = note.conversation, let library = session.library else { return }
+        try? await library.markRead(id)
+    }
+
+    #if DEBUG
+    /// Seals an incoming-call push on the phone itself and handles it exactly
+    /// like one from PushKit, to try the system's call screen without a server push:
+    /// `phonehandoff://debug/ring?card=…&record=…[&number=…&name=…&wait=秒&sound=…&after=秒&key=wrong]`.
+    /// `after` delays it so the app can go to the background first.
+    private func debugRing(_ url: URL) {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func value(_ name: String) -> String? { query.first { $0.name == name }?.value }
+        guard let card = value("card"), let record = value("record").flatMap(Int.init) else { return }
+        let now = Date()
+        let plain: [String: Any] = [
+            "v": 1, "t": "ring", "card": card, "cardName": value("cardName") ?? "", "record": record,
+            "number": value("number") ?? "", "name": value("name") ?? "",
+            "startedAt": now.formatted(.iso8601),
+            "until": now.addingTimeInterval(value("wait").flatMap(Double.init) ?? 90).formatted(.iso8601),
+            "sound": value("sound") ?? ""
+        ]
+        let key = value("key") == "wrong" ? SymmetricKey(size: .bits256) : try? PushKeyStore.app.loadOrCreate()
+        guard let key, let json = try? JSONSerialization.data(withJSONObject: plain),
+              let sealed = try? AES.GCM.seal(json, using: key).combined?.base64EncodedString() else { return }
+        let delay = value("after").flatMap(Double.init) ?? 0
+        guard delay > 0 else {
+            receivePushedCall(["h": sealed])
+            return
+        }
+        if debugRingTask == .invalid {
+            debugRingTask = UIApplication.shared.beginBackgroundTask(withName: "debug-ring") { [weak self] in
+                self?.endDebugRingTask()
+            }
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(delay))
+            receivePushedCall(["h": sealed])
+            endDebugRingTask()
+        }
+    }
+
+    private func endDebugRingTask() {
+        guard debugRingTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(debugRingTask)
+        debugRingTask = .invalid
+    }
+    #endif
 
     func openMessages(_ conversation: Conversation.ID? = nil) {
         showsComposer = false
@@ -433,7 +630,7 @@ struct MessageRoute: Hashable {
         replacement = nil
         do {
             guard let url else { throw PairingLinkError.notOurs }
-            let link = try PairingLink(url, allowLoopback: allowLoopback)
+            let link = try PairingLink(url, allowLocalHTTP: allowLocalHTTP)
             if confirmReplacement && session.api != nil {
                 replacement = link
             } else {
@@ -454,8 +651,10 @@ struct MessageRoute: Hashable {
             defer { isPairing = false }
             do {
                 try await session.pair(link, name: UIDevice.current.name)
+                pushes.use(session.api, newPairing: true)
                 tab = .home
                 showsPairing = false
+                askForPermissions()
             } catch {
                 pairingError = pairingMessage(error, host: link.server.host())
             }
@@ -514,5 +713,31 @@ struct MessageRoute: Hashable {
               let image = UIImage(data: data) else { return nil }
         avatars.setObject(image, forKey: path as NSString)
         return image
+    }
+}
+
+extension AppModel: SystemCallHost {
+    func systemCallsChanged() {
+        // A call on the system's screen needs live status, even in the background.
+        if callKit.holdsCall { live?.start() }
+        updateBackground()
+        updateRinger()
+    }
+
+    func systemAnswering() {
+        ringer.stop()
+        recording.pause()
+    }
+
+    func answerRefused() {
+        if let callCenter { answer(callCenter) }
+    }
+
+    func microphoneMissing() {
+        Notifications.microphoneMissing()
+    }
+
+    var microphoneAllowed: Bool {
+        VoiceEngine.simulatedIO || AVAudioApplication.shared.recordPermission == .granted
     }
 }

@@ -445,9 +445,34 @@ export function testBark(preview?: { sound: string; call: boolean }) {
   return request<{ latencyMs: number }>("POST", "/api/settings/notify/bark/test", preview);
 }
 
+// APNsPhone is a paired phone as the Apple push card lists it.
+export interface APNsPhone {
+  id: number;
+  name: string;
+  registered: boolean;
+  environment: string;
+  lastError: string;
+  lastErrorAt: string | null;
+}
+
+// APNsSettings never carries the key itself.
+export interface APNsSettings {
+  configured: boolean;
+  teamId: string;
+  keyId: string;
+  phones: APNsPhone[];
+}
+
+export const getAPNs = () => api.get<APNsSettings>("/api/settings/apns");
+// putAPNs saves the IDs; key is the .p8 file's text, omitted to keep the stored one.
+export const putAPNs = (body: { teamId: string; keyId: string; key?: string }) => api.put<APNsSettings>("/api/settings/apns", body);
+export const deleteAPNs = () => api.del<APNsSettings>("/api/settings/apns");
+export const testAPNs = () => api.post<{ sent: number; failed: { name: string; error: string }[] }>("/api/settings/apns/test");
+
 export interface NotifySettings {
   rules: NotifyRules;
   callCategories: string[];
+  apple: { configured: boolean };
   bark: BarkSettings;
   telegram: TelegramSettings;
   feishu: WebhookSettings;

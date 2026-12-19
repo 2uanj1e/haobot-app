@@ -37,7 +37,7 @@ nonisolated class WalkCase: XCTestCase {
             if Thread.isMainThread { try MainActor.assumeIsolated(cleanup) }
             else { try DispatchQueue.main.sync { try cleanup() } }
         }
-        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-HandoffWalk", "YES"]
         if environment("WALK_PART") == "large" {
             useLargestText()
         }

@@ -333,3 +333,23 @@ func TestBarkTestDelivery(t *testing.T) {
 		}
 	}
 }
+
+// TestSystemRingtone: the app can choose the iPhone's own ringtone; the
+// settings keep it, and a Bark preview rings with Bark's default.
+func TestSystemRingtone(t *testing.T) {
+	tr := &barkRecordingTransport{}
+	s, call := barkTestRoutes(t, &http.Client{Transport: tr})
+	call("PUT", "", `{"enabled":true,"key":"stored","callSound":"system"}`, 200)
+	if raw := call("PUT", "", `{"enabled":true,"smsSound":"system"}`, 400); !strings.Contains(string(raw), "短信铃声") {
+		t.Fatalf("message sound refused for %s", raw)
+	}
+	cfg, err := s.Settings.Notify(t.Context())
+	if err != nil || cfg.Bark.CallSound != notify.CallSoundSystem || toBarkJSON(cfg.Bark).CallSound != notify.CallSoundSystem {
+		t.Fatalf("stored %q, shown %q", cfg.Bark.CallSound, toBarkJSON(cfg.Bark).CallSound)
+	}
+	call("POST", "/test", `{"sound":"system","call":true}`, 200)
+	if tr.last["sound"] != notify.DefaultBarkCallSound {
+		t.Fatalf("preview rang %q", tr.last["sound"])
+	}
+	call("POST", "/test", `{"sound":"system"}`, 400)
+}

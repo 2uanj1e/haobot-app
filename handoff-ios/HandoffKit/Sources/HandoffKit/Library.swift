@@ -29,8 +29,8 @@ private struct Manifest: Decodable {
 private struct CacheFolder {
     let url: URL
 
-    init(url: URL) {
-        self.url = url
+    /// Marks a folder from an earlier version as excluded from backups.
+    func prepare() {
         if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
             try? excludeFromBackup()
         }
@@ -65,10 +65,14 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
     // A nil hash keeps the rows visible and requests the block again after a failed write.
     private var blocks: [Int: (hash: String?, rows: [Row])] = [:]
 
-    init(_ name: String, folder: CacheFolder, date: KeyPath<Row, Date>, files: [URL]) {
+    init(_ name: String, folder: CacheFolder, date: KeyPath<Row, Date>) {
         self.name = name
         self.folder = folder
         self.date = date
+    }
+
+    /// Reads the saved blocks, newest file first.
+    func load(_ files: [URL]) {
         for file in files {
             guard let block = Block.parse(file.lastPathComponent, name: name), blocks[block.id] == nil,
                   let page: Items<Row> = folder.read(file.lastPathComponent) else { continue }
@@ -126,6 +130,10 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
 
     public private(set) var resending: Set<Int> = []
     public private(set) var downloadingMMS: Set<Int> = []
+    /// Whether the copy on disk is used. While the phone is locked its files
+    /// can't be opened: the library then reads, writes and deletes nothing,
+    /// and syncs only the status, which calls need.
+    public private(set) var persistent: Bool
 
     private let api: API
     private let folder: CacheFolder
@@ -138,31 +146,49 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
     @ObservationIgnored private var running: [Topic: Pass] = [:]
     @ObservationIgnored private var queued: [Topic: Pass] = [:]
 
-    public init(api: API, folder: URL) {
+    public init(api: API, folder: URL, persistent: Bool = true) {
         self.api = api
+        self.persistent = persistent
         self.folder = CacheFolder(url: folder)
         mmsFolder = CacheFolder(url: folder.appending(path: "MMS"))
+        messageBlocks = BlockCache("messages", folder: self.folder, date: \.sentAt)
+        callBlocks = BlockCache("calls", folder: self.folder, date: \.startedAt)
+        if persistent { loadCopy() }
+    }
+
+    /// The phone was unlocked: read the copy on disk and keep it from now on.
+    /// A status that arrived while locked is newer than the saved one.
+    public func becomePersistent() {
+        guard !persistent, !erased else { return }
+        persistent = true
+        loadCopy()
+    }
+
+    private func loadCopy() {
+        folder.prepare()
+        mmsFolder.prepare()
         // Try the most recently written file of each block first.
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
-        let contents = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
+        let contents = try? FileManager.default.contentsOfDirectory(at: folder.url, includingPropertiesForKeys: Array(keys))
         let files = (contents ?? []).compactMap { url -> (URL, Date)? in
             guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { return nil }
             return (url, values.contentModificationDate ?? .distantPast)
         }.sorted { ($0.1, $0.0.lastPathComponent) > ($1.1, $1.0.lastPathComponent) }.map(\.0)
-        messageBlocks = BlockCache("messages", folder: self.folder, date: \.sentAt, files: files)
-        callBlocks = BlockCache("calls", folder: self.folder, date: \.startedAt, files: files)
+        messageBlocks.load(files)
+        callBlocks.load(files)
         messages = messageBlocks.rows
         calls = callBlocks.rows
-        let status: Status? = self.folder.read("status.json")
-        let storedCallbacks: Items<Callback>? = self.folder.read("callbacks.json")
-        hasStatus = status != nil
-        cards = status?.devices ?? []
+        if !hasStatus, let status: Status = folder.read("status.json") {
+            cards = status.devices
+            hasStatus = true
+        }
+        let storedCallbacks: Items<Callback>? = folder.read("callbacks.json")
         callbacks = storedCallbacks?.items.filter { $0.handledBy != "rule" } ?? []
     }
 
     public func sync(_ topic: Topic?) async throws {
         guard !erased else { return }
-        let topics = topic.map { [$0] } ?? [.messages, .calls, .status]
+        let topics = (topic.map { [$0] } ?? [.messages, .calls, .status]).filter { persistent || $0 == .status }
         let passes = topics.flatMap(schedule)
         if passes.count == 1 { return try await passes[0].value }
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -217,7 +243,7 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
             let data = try await api.data("/api/status")
             guard !erased else { return }
             let status: Status = try API.decode(data)
-            _ = folder.write(data, named: "status.json")
+            if persistent { _ = folder.write(data, named: "status.json") }
             cards = status.devices
             if !hasStatus { hasStatus = true }
         }
@@ -281,12 +307,12 @@ extension Library {
         // Both SQLite row IDs can be reused after a deletion.
         let name = "\(message.id)-\(message.sentAt.timeIntervalSince1970)-\(part.id)-\(part.size)"
         let file = mmsFolder.url.appending(path: name)
-        if let cached = try? Data(contentsOf: file), let image = await Self.thumbnail(cached) {
+        if persistent, let cached = try? Data(contentsOf: file), let image = await Self.thumbnail(cached) {
             return erased || Task.isCancelled ? nil : image
         }
         guard !erased, !Task.isCancelled, let data = try? await api.data(part.url),
               let image = await Self.thumbnail(data), !erased, !Task.isCancelled else { return nil }
-        _ = mmsFolder.write(data, named: name)
+        if persistent { _ = mmsFolder.write(data, named: name) }
         return image
     }
 
@@ -332,6 +358,13 @@ extension Library {
         }) else { return }
         try await postRead(.init(cardID: cardID, peer: peer))
         try await sync(.messages)
+    }
+
+    /// From a notification's Copy button: the conversation's messages may not
+    /// be loaded, and the copy may still be the locked one, so it is marked read as is.
+    public func markRead(_ id: Conversation.ID) async throws {
+        try await postRead(id)
+        try? await sync(.messages)
     }
 
     private func postRead(_ id: Conversation.ID) async throws {

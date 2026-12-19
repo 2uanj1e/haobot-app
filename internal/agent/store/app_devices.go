@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS app_devices (
 	created_at   INTEGER NOT NULL,
 	last_seen_at INTEGER NOT NULL
 );
-`
+` + appPushSchema
 
 type AppDevice struct {
 	ID         int64     `json:"id"`
@@ -88,12 +88,24 @@ func (s *Store) DeleteAppDevice(ctx context.Context, id int64) error {
 	return err
 }
 
-// DeleteAppDeviceReturningName identifies the phone for the removal event in the same statement.
+// DeleteAppDeviceReturningName identifies the phone for the removal event in
+// the same statement, and drops its push registration with it.
 func (s *Store) DeleteAppDeviceReturningName(ctx context.Context, id int64) (string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
 	var name string
-	err := s.db.QueryRowContext(ctx, `DELETE FROM app_devices WHERE id = ? RETURNING name`, id).Scan(&name)
+	err = tx.QueryRowContext(ctx, `DELETE FROM app_devices WHERE id = ? RETURNING name`, id).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
-	return name, err
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM app_push WHERE device_id = ?`, id); err != nil {
+		return "", err
+	}
+	return name, tx.Commit()
 }

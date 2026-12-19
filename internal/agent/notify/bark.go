@@ -44,6 +44,13 @@ var BarkSounds = []string{
 // ValidBarkSound also accepts the empty string to restore the event default.
 func ValidBarkSound(sound string) bool { return sound == "" || slices.Contains(BarkSounds, sound) }
 
+// CallSoundSystem rings incoming calls with the iPhone's own ringtone. Only
+// the 号码托管 app can do that; Bark rings with DefaultBarkCallSound.
+const CallSoundSystem = "system"
+
+// ValidCallSound accepts the ringtones an incoming call can have.
+func ValidCallSound(sound string) bool { return sound == CallSoundSystem || ValidBarkSound(sound) }
+
 // WebhookKinds lists the channels that use group-bot webhook settings.
 var WebhookKinds = []Kind{KindFeishu, KindDingTalk, KindWeCom}
 
@@ -70,8 +77,16 @@ type BarkConfig struct {
 // Ready reports whether Bark notifications can be sent.
 func (c BarkConfig) Ready() bool { return c.Enabled && c.Key != "" }
 
-// EffectiveCallSound returns the sound used for ringing calls, including older settings.
-func (c BarkConfig) EffectiveCallSound() string { return cmp.Or(c.CallSound, DefaultBarkCallSound) }
+// EffectiveCallSound returns the sound Bark rings with, including older settings.
+func (c BarkConfig) EffectiveCallSound() string {
+	if c.CallSound == CallSoundSystem {
+		return DefaultBarkCallSound
+	}
+	return cmp.Or(c.CallSound, DefaultBarkCallSound)
+}
+
+// CallSoundChoice is the ringtone the owner chose, CallSoundSystem included.
+func (c BarkConfig) CallSoundChoice() string { return cmp.Or(c.CallSound, DefaultBarkCallSound) }
 
 // Host returns the lower-case hostname of the effective push server, without its port.
 func (c BarkConfig) Host() string {
@@ -98,7 +113,7 @@ func (c BarkConfig) Validate() error {
 	if c.Link != "" && !validBarkURL(c.Link, false) {
 		return errors.New("管理页地址须以 https:// 开头，包含主机名，且不能带账号密码、查询串或 # 片段")
 	}
-	if !ValidBarkSound(c.CallSound) {
+	if !ValidCallSound(c.CallSound) {
 		return errors.New("来电铃声无效，请选择 Bark 自带铃声")
 	}
 	if !ValidBarkSound(c.SMSSound) {

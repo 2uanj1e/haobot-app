@@ -2,37 +2,18 @@ import HandoffKit
 import SwiftUI
 
 struct RootView: View {
+    let model: AppModel
     @Binding var recentNumber: String?
-    @State private var model: AppModel?
-    @State private var pendingURL: URL?
 
     var body: some View {
-        Group {
-            if let model {
-                AppShell(model: model)
-                    .environment(model)
-                    .onChange(of: model.callCenter == nil ? nil : recentNumber, initial: true) { _, number in
-                        guard let number else { return }
-                        recentNumber = nil
-                        model.prefillDialPad(number)
-                    }
-            } else {
-                ProgressView()
+        AppShell(model: model)
+            .environment(model)
+            .onChange(of: model.callCenter == nil ? nil : recentNumber, initial: true) { _, number in
+                guard let number else { return }
+                recentNumber = nil
+                model.prefillDialPad(number)
             }
-        }
-        .onAppear {
-            // Prewarming can run App.init before first unlock, when the Keychain is unavailable.
-            guard model == nil else { return }
-            let model = AppModel()
-            self.model = model
-            if let url = pendingURL {
-                pendingURL = nil
-                model.open(url)
-            }
-        }
-        .onOpenURL { url in
-            if let model { model.open(url) } else { pendingURL = url }
-        }
+            .onOpenURL { model.open($0) }
     }
 }
 

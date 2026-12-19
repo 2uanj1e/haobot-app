@@ -46,7 +46,7 @@ private final class MemoryStore: PairingStore {
     try await waitUntil { server.requests.count == 7 }
     let url = pairingURL(server.url.absoluteString)
     server.reply(200, #"{"token":"replacement"}"#)
-    try await session.pair(url, name: "Phone", allowLoopback: false)
+    try await session.pair(url, name: "Phone", allowLocalHTTP: false)
     late.yield(.headers(401))
     late.yield(.bytes(Data(removedPhoneBody.utf8)))
     late.yield(.end)
@@ -64,11 +64,11 @@ private final class MemoryStore: PairingStore {
 
     server.reply(403, #"{"error":"配对码无效，请重新扫码"}"#)
     await #expect(throws: APIError.rejected("配对码无效，请重新扫码")) {
-        try await session.pair(url, name: "Phone", allowLoopback: false)
+        try await session.pair(url, name: "Phone", allowLocalHTTP: false)
     }
     #expect(store.load() == nil)
     server.reply(200, #"{"token":"new"}"#)
-    try await session.pair(url, name: "Phone", allowLoopback: false)
+    try await session.pair(url, name: "Phone", allowLocalHTTP: false)
     #expect(session.notice == nil)
     #expect(session.api != nil)
     #expect(store.load()?.token == "new")
@@ -113,7 +113,7 @@ private final class MemoryStore: PairingStore {
     let pending = Task { await session.unpair() }
     try await waitUntil { server.requests.count == 1 }
     server.reply(200, #"{"token":"new"}"#)
-    try await session.pair(pairingURL(server.url.absoluteString), name: "Phone", allowLoopback: false)
+    try await session.pair(pairingURL(server.url.absoluteString), name: "Phone", allowLocalHTTP: false)
     exit.yield(.headers(status))
     if status == 401 { exit.yield(.bytes(Data(removedPhoneBody.utf8))) }
     exit.yield(.end)
@@ -178,7 +178,7 @@ private final class MemoryStore: PairingStore {
     let pending = Task { try await oldLibrary.sync(.messages) }
     try await waitUntil { oldServer.requests.count == 4 }
     newServer.reply(200, #"{"token":"replacement"}"#)
-    try await old.pair(pairingURL(newServer.url.absoluteString), name: "Phone", allowLoopback: false)
+    try await old.pair(pairingURL(newServer.url.absoluteString), name: "Phone", allowLocalHTTP: false)
     let replacement = try #require(old.library)
     #expect(oldLibrary.messages.isEmpty)
     #expect(replacement.messages.isEmpty)
@@ -207,7 +207,7 @@ private final class MemoryStore: PairingStore {
     #expect(server.requests.isEmpty)
 
     server.reply(200, #"{"token":"new"}"#)
-    try await session.pair(pairingURL(server.url.absoluteString), name: "Phone", allowLoopback: false)
+    try await session.pair(pairingURL(server.url.absoluteString), name: "Phone", allowLocalHTTP: false)
     let library = try #require(session.library)
     #expect(library.messages.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: block.path))
@@ -227,7 +227,7 @@ private final class MemoryStore: PairingStore {
     store.rejectSave.withLock { $0 = true }
     server.reply(200, #"{"token":"replacement"}"#)
     await #expect(throws: CocoaError.self) {
-        try await session.pair(pairingURL(server.url.absoluteString), name: "Phone", allowLoopback: false)
+        try await session.pair(pairingURL(server.url.absoluteString), name: "Phone", allowLocalHTTP: false)
     }
     #expect(store.load() == nil)
     #expect(session.library == nil)
@@ -254,7 +254,7 @@ private final class MemoryStore: PairingStore {
 
     server.reply(200, #"{"token":"new"}"#)
     await #expect(throws: CocoaError.self) {
-        try await session.pair(pairingURL(server.url.absoluteString), name: "Phone", allowLoopback: false)
+        try await session.pair(pairingURL(server.url.absoluteString), name: "Phone", allowLocalHTTP: false)
     }
     #expect(store.load() == nil)
     #expect(session.library == nil)

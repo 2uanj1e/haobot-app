@@ -92,7 +92,7 @@ import Testing
     defer { server.close(); folder.remove() }
     let session = Session(store: EmptyStore(), urlSession: server.session, folder: folder.url)
     let url = pairingURL(server.url.absoluteString)
-    let link = try PairingLink(url, allowLoopback: false)
+    let link = try PairingLink(url, allowLocalHTTP: false)
     for body in ["", #"{"error":"拒绝配对"}"#] {
         server.reply(403, body)
         await #expect(throws: ExpiredPairingCode.self) { try await session.pair(link, name: "Phone") }
@@ -100,6 +100,6 @@ import Testing
     server.reply(503, #"{"error":"服务暂时不可用"}"#)
     await #expect(throws: APIError.rejected("服务暂时不可用")) { try await session.pair(link, name: "Phone") }
     server.reply(403, #"{"error":"拒绝配对"}"#)
-    await #expect(throws: APIError.rejected("拒绝配对")) { try await session.pair(url, name: "Phone", allowLoopback: false) }
+    await #expect(throws: APIError.rejected("拒绝配对")) { try await session.pair(url, name: "Phone", allowLocalHTTP: false) }
     #expect(session.api == nil)
 }

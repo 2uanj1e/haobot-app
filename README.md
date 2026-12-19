@@ -4,17 +4,17 @@
 
 这个仓库是开源项目 [号小助 haobot](https://github.com/f0rmatting/haobot)（MIT）的二次开发版本，在它的基础上加了：
 
-- **原生 iOS App**（`handoff-ios/`，SwiftUI）：扫码配对、短信和验证码一键复制、短信分类和筛选、彩信查看和手动下载、没网时也能看以前的短信、通话记录和 AI 代接小结、录音回放、在 App 里接打电话（CallKit）、来电规则和免打扰。
+- **原生 iOS App**（`handoff-ios/`，SwiftUI）：扫码配对、短信和验证码一键复制、短信分类和筛选、彩信查看和手动下载、没网时也能看以前的短信、通话记录和 AI 代接小结、录音回放、在 App 里接打电话（CallKit）、锁屏来电（手机锁着也像普通电话一样响铃、接听）、加密通知（验证码长按就能复制）、App 里选铃声、来电规则和免打扰。
 - **群晖 NAS 部署**（`deploy/`）：Docker 镜像，只通过 USB 连接模组，限制 CPU 和内存，不改宿主机。
-- **Bark 推送**、按卡设置 AI 代接、按号码的拒接规则、录音保留期限等。
+- **苹果推送**（也保留 Bark）、按卡设置 AI 代接、按号码的拒接规则、录音保留期限等。
 - **模拟模组**（`sim` 连接方式）：没有硬件也能跑起后端和 App，用来开发和演示。
 
 和上游的每一处改动列在 [FORK.md](FORK.md)。
 
 **两个分支，按你的 Apple 账号选：**
 
-- `main`（这个分支）：来电和短信提醒走 Bark，免费 Apple 账号就能把 App 装到手机上，7 天要重装一次。
-- [`callkit`](https://github.com/2uanj1e/haobot-app/tree/callkit)：多了锁屏来电（手机锁着也像普通电话一样响铃、接听）和号码托管自己的通知（内容加密，验证码在锁屏上就能看到、长按复制），不再需要 Bark。要付费的 Apple 开发者账号和一个苹果推送密钥（.p8）。
+- [`main`](https://github.com/2uanj1e/haobot-app/tree/main)：来电和短信提醒走 Bark，免费 Apple 账号就能把 App 装到手机上，7 天要重装一次。
+- `callkit`（这个分支）：多了锁屏来电（手机锁着也像普通电话一样响铃、接听）和号码托管自己的通知（内容加密，验证码在锁屏上就能看到、长按复制），不再需要 Bark。要付费的 Apple 开发者账号和一个苹果推送密钥（.p8）。
 
 | 首页 | 短信 | AI 代接 | 来电 |
 |---|---|---|---|
@@ -56,13 +56,31 @@ handoff-ios/dev/run-sim.sh          # 两张卡；只要一张卡用 run-sim.sh 
 
 **4. 装到自己的 iPhone**
 
-1. 在 Xcode → Settings → Apple Accounts 登录 Apple 账号（免费账号也行，7 天要重装一次）。
-2. 新建 `handoff-ios/Config/Local.xcconfig`，写一行 `DEVELOPMENT_TEAM = 你的10位团队编号`。这个文件不会进仓库。
+这个分支要用付费的 Apple 开发者账号：锁屏来电和推送要用的权限，免费账号签不出来（免费账号请用 `main` 分支）。签名一年有效，到期前重装一次。
+
+1. 在 Xcode → Settings → Apple Accounts 登录开发者账号。
+2. 新建 `handoff-ios/Config/Local.xcconfig`（这个文件不会进仓库），写两行：
+
+   ```
+   DEVELOPMENT_TEAM = 你的10位团队编号
+   APP_BUNDLE_ID = com.你的名字.handoff
+   ```
+
+   `APP_BUNDLE_ID` 要换成你自己的，默认的 `app.phonehandoff.ios` 已经被作者的账号用了。两个扩展（`.notify`、`.code`）跟着它改。
 3. 手机连上 Mac，运行 `handoff-ios/dev/install-device.sh`。
 
 真机配对要求后端用 HTTPS 和域名（例如 `https://phone.example.com`），不接受 IP 地址。配对二维码在后端网页「设置 → 通用 → 手机 App」里生成。
 
-**5. 部署到群晖 NAS**
+**5. 打开苹果推送**
+
+1. 在苹果开发者网站「Certificates, Identifiers & Profiles → Keys」新建一个密钥，勾选 Apple Push Notifications service (APNs)，下载 `AuthKey_XXXXXXXXXX.p8`。这个文件只能下载一次。
+2. 后端网页「设置 → 消息推送 → 苹果推送」填团队编号，选这个文件（密钥编号会自动填上），保存。密钥加密保存在后端，页面不显示内容。
+3. 手机上打开号码托管、允许通知，它会自动登记；回到网页发一条测试通知。
+4. 收到后把 Bark 关掉，免得一条消息收两遍。
+
+通知内容在家里的后端加密，手机收到后自己解密，苹果的服务器看不到号码和短信。
+
+**6. 部署到群晖 NAS**
 
 见 [deploy/README.md](deploy/README.md)：在 Mac 上用 Docker 构建 `linux/amd64` 镜像，拷到 NAS 上用 `docker compose` 启动。
 

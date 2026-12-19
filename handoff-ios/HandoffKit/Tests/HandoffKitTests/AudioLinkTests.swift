@@ -139,9 +139,20 @@ private final class Dialer: Sendable {
         #else
         #expect(throws: APIError.badData) { try localAPI.audioTask(cardID: "sim") }
         #endif
-        let remote = Pairing(server: URL(string: "http://example.com")!, token: "test-only")
-        let remoteAPI = API(remote, session: server.session, onUnpaired: {})
-        #expect(throws: APIError.badData) { try remoteAPI.audioTask(cardID: "sim") }
+        // The Mac's test gateway for a real iPhone, at a home address pairing allows.
+        let lan = Pairing(server: URL(string: "http://192.168.1.5:9191")!, token: "test-only")
+        let lanAPI = API(lan, session: server.session, onUnpaired: {})
+        #if DEBUG
+        #expect(try lanAPI.audioTask(cardID: "sim").originalRequest?.url?.absoluteString
+            == "ws://192.168.1.5:9191/api/devices/sim/call/audio")
+        #else
+        #expect(throws: APIError.badData) { try lanAPI.audioTask(cardID: "sim") }
+        #endif
+        for address in ["http://example.com", "http://8.8.8.8"] {
+            let remote = Pairing(server: URL(string: address)!, token: "test-only")
+            let remoteAPI = API(remote, session: server.session, onUnpaired: {})
+            #expect(throws: APIError.badData) { try remoteAPI.audioTask(cardID: "sim") }
+        }
     }
 }
 
@@ -260,9 +271,10 @@ extension TestSocket {
         defer { link.stop() }
         link.start { _ in }
         try await waitUntil { link.state == .open }
+        // Taken before the packet: the link notes its own time a moment later.
+        let lastAudio = ContinuousClock.now
         first.packet()
         try await waitUntil { first.reads.withLock { $0 } == 2 }
-        let lastAudio = ContinuousClock.now
         first.fail()
         try await waitUntil { link.recovering }
         #expect(!link.showsTrouble)

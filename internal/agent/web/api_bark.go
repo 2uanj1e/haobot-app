@@ -39,7 +39,7 @@ func toBarkJSON(cfg notify.BarkConfig) barkJSON {
 	}
 	return barkJSON{
 		Enabled: cfg.Enabled, Server: cmp.Or(cfg.Server, notify.DefaultBarkServer), Link: cfg.Link, OpenApp: cfg.OpenApp,
-		CallSound: cfg.EffectiveCallSound(), SMSSound: cfg.SMSSound, Sounds: notify.BarkSounds,
+		CallSound: cfg.CallSoundChoice(), SMSSound: cfg.SMSSound, Sounds: notify.BarkSounds,
 		HasKey: cfg.Key != "", KeyHint: hint, HasSecret: cfg.Secret != "",
 	}
 }
@@ -145,7 +145,7 @@ func (s *Server) testBark(w http.ResponseWriter, r *http.Request) {
 	note := notify.TestNote(notify.KindBark)
 	if req.Sound.value != nil {
 		sound := *req.Sound.value
-		if !notify.ValidBarkSound(sound) {
+		if valid := notify.ValidBarkSound(sound) || (req.Call && notify.ValidCallSound(sound)); !valid {
 			writeError(w, http.StatusBadRequest, "铃声无效，请选择 Bark 自带铃声或 Bark 默认")
 			return
 		}

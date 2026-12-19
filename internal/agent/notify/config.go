@@ -73,7 +73,7 @@ const (
 )
 
 // Kinds lists every channel, in the order the UI shows them.
-var Kinds = []Kind{KindTelegram, KindFeishu, KindDingTalk, KindWeCom, KindBark}
+var Kinds = []Kind{KindTelegram, KindFeishu, KindDingTalk, KindWeCom, KindBark, KindApple}
 
 // Label is the channel's name in messages and logs.
 func (k Kind) Label() string {
@@ -88,6 +88,8 @@ func (k Kind) Label() string {
 		return "企业微信"
 	case KindBark:
 		return "Bark"
+	case KindApple:
+		return "苹果推送"
 	}
 	return string(k)
 }
@@ -151,6 +153,8 @@ type Config struct {
 	WeCom    Webhook
 	// Bark configures push notifications to a Bark device.
 	Bark BarkConfig
+	// Apple sends to the 号码托管 app (see apple.go).
+	Apple AppleConfig
 }
 
 // Webhook returns a group-bot channel's configuration.
@@ -173,6 +177,8 @@ func (c Config) Ready(kind Kind) bool {
 		return c.Telegram.Ready()
 	case KindBark:
 		return c.Bark.Ready()
+	case KindApple:
+		return c.Apple.Ready()
 	}
 	return c.Webhook(kind).Ready()
 }

@@ -393,6 +393,7 @@ func runServe(args []string) error {
 	worker.Phonebook = book
 	aide.Note = devices.Note
 	notifier.Note = devices.Note
+	notifier.Apple = applePush(conf, st, log)
 	srv, err := web.New(web.Deps{
 		Store: st, Devices: devices, Settings: conf, Worker: worker, Client: client, Assistant: aide,
 		Calls: conf.Calls, AssistantUsable: calls.assistantUsable,

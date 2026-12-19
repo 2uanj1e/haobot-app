@@ -32,6 +32,7 @@ func (s *Server) routeApp(api, authed func(string, http.HandlerFunc)) {
 	authed("GET /api/app/messages/{block}", messages)
 	authed("GET /api/app/calls", calls)
 	authed("GET /api/app/calls/{block}", calls)
+	s.routePush(authed)
 }
 
 func (s *Server) startPairing(w http.ResponseWriter, r *http.Request) {

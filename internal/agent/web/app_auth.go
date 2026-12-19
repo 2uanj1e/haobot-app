@@ -76,6 +76,8 @@ var appRoutes = map[string]bool{
 	"GET /api/stream":                     true,
 	"GET /api/events":                     true,
 	"POST /api/app/unpair":                true,
+	"PUT /api/app/push":                   true,
+	"GET /api/app/push":                   true,
 	"PATCH /api/devices/{id}":             true,
 	"GET /api/devices/{id}/forwarding":    true,
 	"PUT /api/devices/{id}/forwarding":    true,

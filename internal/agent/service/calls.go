@@ -43,6 +43,9 @@ type CallEvent struct {
 	Record     store.CallRecord
 	DeviceName string
 	Quiet      bool // quiet mode when the ringing notification was screened
+	// AnswerAt is when the assistant picks up a ringing call; zero when it
+	// will not. Set on ringing events only.
+	AnswerAt time.Time
 }
 
 // callEvent passes the current record of a call to Options.OnCall.
@@ -54,7 +57,12 @@ func (s *Service) callEvent(ctx context.Context, kind string, id int64) {
 	if err != nil {
 		return
 	}
-	s.opts.OnCall(CallEvent{Kind: kind, Record: rec, DeviceName: s.Snapshot().Device.Name})
+	snap := s.Snapshot()
+	e := CallEvent{Kind: kind, Record: rec, DeviceName: snap.Device.Name}
+	if kind == CallEventRinging {
+		e.AnswerAt = snap.Assistant.AnswerAt
+	}
+	s.opts.OnCall(e)
 }
 
 // ErrCallBusy is returned when a call is already in progress.

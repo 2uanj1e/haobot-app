@@ -42,7 +42,9 @@ type Note struct {
 	Event Event
 	// Ref identifies the call shared by related notifications, when known.
 	Ref string
-	// Quiet keeps a ringing notification passive, including on retries.
+	// Quiet keeps a ringing notification passive, including on retries, and
+	// a missed call or a summary in quiet mode too, unless the summary is
+	// urgent.
 	Quiet bool
 	// Urgent reports whether the assistant rated the call's urgency high.
 	Urgent   bool
@@ -56,6 +58,12 @@ type Note struct {
 	Footnote string
 	Code     string // a verification code to copy
 	Color    string // card colour where supported: blue, green, orange, red, grey
+
+	// For the 号码托管 app (apple.go): the SIM card, the other party's
+	// normalised number, who they are (the phone book's name, or the number),
+	// and the call record.
+	CardID, CardName, Peer, Who string
+	CallID                      int64
 }
 
 // heading is the plain title line used where a separate title is needed.
@@ -82,7 +90,8 @@ func who(num, name string) []Span {
 // ""); a verification code is set apart so it can be copied with one tap,
 // or hidden when maskCodes is set.
 func MessageNote(m store.Message, name, device string, maskCodes bool) Note {
-	n := Note{Event: EventSMS, Icon: "💬", Title: "短信", Color: "blue"}
+	n := Note{Event: EventSMS, Icon: "💬", Title: "短信", Color: "blue",
+		CardID: m.DeviceID, CardName: device, Peer: m.Peer, Who: cmp.Or(name, number(m.Sender))}
 	if m.Kind == store.KindMMS {
 		n.Icon, n.Title = "🖼", "彩信通知"
 	}
@@ -130,19 +139,23 @@ func CallNote(e service.CallEvent, name string) Note {
 		tags = []string{e.DeviceName}
 	}
 	at := " · " + r.StartedAt.Format("01-02 15:04")
+	n := callNote(e, name)
 	switch e.Kind {
 	case service.CallEventRinging:
-		return Note{Event: EventRinging, Ref: ref, Quiet: e.Quiet, Icon: "📞", Title: "来电", Tags: tags, Color: "orange",
-			Meta: append(who(r.Number, name), Span{Text: " 正在呼入" + at})}
+		n.Event, n.Ref, n.Quiet, n.Icon, n.Title, n.Tags, n.Color = EventRinging, ref, e.Quiet, "📞", "来电", tags, "orange"
+		n.Meta = append(who(r.Number, name), Span{Text: " 正在呼入" + at})
+		return n
 	case service.CallEventMissed:
-		return Note{Event: EventMissed, Ref: ref, Icon: "📵", Title: "未接来电", Tags: tags, Color: "red",
-			Meta: append(who(r.Number, name), Span{Text: at})}
+		n.Event, n.Ref, n.Quiet, n.Icon, n.Title, n.Tags, n.Color = EventMissed, ref, e.Quiet, "📵", "未接来电", tags, "red"
+		n.Meta = append(who(r.Number, name), Span{Text: at})
+		return n
 	}
 	var s summary
 	json.Unmarshal([]byte(r.Summary), &s)
 	// What the caller said about themselves is all the note knows.
-	n := Note{Event: EventSummary, Ref: ref, Icon: "🤖", Title: "AI 接听", Tags: tags, Color: "blue", Headline: s.Brief, Footnote: cmp.Or(s.Error, "来电者的身份和说法未经核实"),
-		Meta: append(who(r.Number, name), Span{Text: at})}
+	n.Event, n.Ref, n.Quiet, n.Icon, n.Title, n.Tags, n.Color = EventSummary, ref, e.Quiet, "🤖", "AI 接听", tags, "blue"
+	n.Headline, n.Footnote = s.Brief, cmp.Or(s.Error, "来电者的身份和说法未经核实")
+	n.Meta = append(who(r.Number, name), Span{Text: at})
 	if !r.AnsweredAt.IsZero() && !r.EndedAt.IsZero() {
 		n.Meta = append(n.Meta, Span{Text: fmt.Sprintf(" · 通话 %d 秒", int(r.EndedAt.Sub(r.AnsweredAt).Seconds()))})
 	}
@@ -156,6 +169,12 @@ func CallNote(e service.CallEvent, name string) Note {
 		}
 	}
 	return n
+}
+
+// callNote fills in what the 号码托管 app needs about a call.
+func callNote(e service.CallEvent, name string) Note {
+	r := e.Record
+	return Note{CardID: r.DeviceID, CardName: e.DeviceName, Peer: r.Peer, Who: cmp.Or(name, number(r.Number)), CallID: r.ID}
 }
 
 // TestNote is sent by the settings page's test button.

@@ -661,3 +661,23 @@ func TestBarkOpensApp(t *testing.T) {
 		})
 	}
 }
+
+// TestBarkSystemSound: the phone's own ringtone is an Apple-only choice;
+// Bark rings with its default instead.
+func TestBarkSystemSound(t *testing.T) {
+	cfg := BarkConfig{Enabled: true, Key: barkTestKey, CallSound: CallSoundSystem}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if !ValidCallSound(CallSoundSystem) || ValidBarkSound(CallSoundSystem) {
+		t.Fatal("system is a ringtone choice only")
+	}
+	fields, err := barkPayload(cfg, Note{Event: EventRinging})
+	if err != nil || fields["sound"] != DefaultBarkCallSound {
+		t.Fatalf("sound = %q, %v", fields["sound"], err)
+	}
+	cfg.SMSSound = CallSoundSystem
+	if cfg.Validate() == nil {
+		t.Fatal("system accepted as a message sound")
+	}
+}

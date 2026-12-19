@@ -78,6 +78,20 @@
 | `internal/agent/web/dist/assets/index-*.js` | 重建通话控制与语音连接脚本。 | 第 3 阶段独立审查修复 |
 | `internal/agent/web/server.go` | 仅为通话声音路由记录鉴权、通话标识和升级失败的原因。 | 第 3 阶段真机声音修复 1 |
 | `internal/agent/web/api_calls.go` | 声音连接沿用原归属校验，记录连接和首个上行包，向支持的手机返回拒绝原因。 | 第 3 阶段真机声音修复 1 |
+| `internal/agent/notify/config.go` | 登记「苹果推送」渠道：`KindApple` 追加在 `Kinds` 末尾，`Config.Apple`、名称和就绪条件。 | 第 4 阶段任务 4 |
+| `internal/agent/notify/notifier.go` | 新增 `Apple`；苹果推送渠道交给它发送，重试判断认得它的错误；短信验证码像 Bark 一样不等分类就推给苹果推送；响铃先直接发锁屏来电推送，不受「响铃提醒」规则管，也不进苹果推送的队列，免打扰的响铃另发一条安静提醒。 | 第 4 阶段任务 4 |
+| `internal/agent/notify/message.go` | `Note` 新增卡、对方号码、对方称呼和通话记录编号，短信和通话通知填上。 | 第 4 阶段任务 4 |
+| `internal/agent/notify/message.go` | AI 小结带上「是不是免打扰时写的」（`Note.Quiet`），苹果推送据此不出声。 | 第 4 阶段任务 12 真机修复 |
+| `internal/agent/notify/message.go` | 未接来电也带上 `Note.Quiet`，免打扰时苹果推送不出声。 | 第 4 阶段任务 12 审查修复 |
+| `internal/agent/service/calls.go` | 响铃事件带上 AI 预计接起的时间（`CallEvent.AnswerAt`）。 | 第 4 阶段任务 4 |
+| `internal/agent/settings/settings.go` | 读通知配置时带上是否已上传苹果推送密钥。 | 第 4 阶段任务 4 |
+| `cmd/haobot-agent/main.go` | 给通知组装苹果推送（`applePush`）。 | 第 4 阶段任务 4 |
+| `internal/agent/web/api_notify.go` | 通知设置应答带上苹果推送是否已设置。 | 第 4 阶段任务 5 |
+| `ui/src/lib/api.ts` | 声明苹果推送设置、测试结果类型和四个请求，通知设置加 `apple`。 | 第 4 阶段任务 5 |
+| `ui/src/components/NotifySettings.tsx` | 「苹果推送」排在渠道首位，显示配置状态和卡片。 | 第 4 阶段任务 5 |
+| `internal/agent/web/dist/index.html` | 更新苹果推送卡片的构建资源引用。 | 第 4 阶段任务 5 |
+| `internal/agent/web/dist/assets/index-*.js` | 重新构建包含苹果推送卡片和「跟随 iPhone」铃声的管理页脚本。 | 第 4 阶段任务 5 |
+| `internal/agent/web/dist/assets/index-*.css` | 重新构建苹果推送卡片用到的样式。 | 第 4 阶段任务 5 |
 
 合并上游时，在 `handoff` 分支运行 `git fetch upstream && git merge upstream/main`。预计上表所列的接缝文件会发生冲突。
 
@@ -98,6 +112,15 @@
 - 上行声音跟着下行走的实现在 `internal/agent/service/uplink_pace.go`，测试在 `internal/agent/service/uplink_pace_test.go`。
 - 网页等待拨号及在通话结束时断开声音的逻辑在 `ui/src/lib/useAudioFollowsCall.ts`，麦克风 2 秒没接上才提醒的计时在 `ui/src/lib/useLasting.ts`。
 - Bark 发送、存储和 Web 接口在 `internal/agent/notify/bark.go`、`internal/agent/settings/bark.go` 和 `internal/agent/web/api_bark.go`，各有同目录的 `_test.go` 测试。管理页表单为 `ui/src/components/BarkForm.tsx`。
+- 苹果推送的发送（HTTP/2、.p8 签名令牌）和推送内容加密在 `internal/agent/apns/client.go`、`internal/agent/apns/seal.go`，测试在同目录的 `_test.go`；加密测试向量 `internal/agent/apns/testdata/seal-vector.json` 由 CryptoKit 生成，App 的测试用同一组值（第 4 阶段任务 2）。
+- 手机的苹果推送登记在 `internal/agent/store/app_push.go`（表并入 `app_devices.go` 的 `appSchema`，移除手机时一起删除；同一手机重新配对时旧登记让位），推送密钥和每台手机的内容密钥在 `internal/agent/settings/apns.go` 封存，手机登记和网页接口在 `internal/agent/web/api_push.go`（由 `api_app.go` 的 `routeApp` 接入，手机白名单在 `app_auth.go`），`notify.ApplePhone` 在 `internal/agent/notify/apple_phone.go`；测试为同目录的 `app_push_test.go`、`apns_test.go`、`api_push_test.go`（第 4 阶段任务 3）。
+- 「苹果推送」渠道、锁屏来电推送和推送内容格式在 `internal/agent/notify/apple.go`，测试在 `internal/agent/notify/apple_test.go`；组装在 `cmd/haobot-agent/apple.go`（测试 `apple_test.go`），网页的测试按钮在 `internal/agent/web/api_push.go`，响铃事件的接起时间测试在 `internal/agent/service/ring_event_test.go`。来电铃声可选「跟随 iPhone」（`notify.CallSoundSystem`），存在 Bark 设置里，Bark 遇到它用默认铃声（第 4 阶段任务 4）。
+- 网页的「苹果推送」卡片在 `ui/src/components/ApplePushForm.tsx`（第 4 阶段任务 5）；Bark 表单的来电铃声加了「跟随 iPhone」。
+- App 这边解开推送内容、来电推送和通知的格式、铃声文件名在 `handoff-ios/HandoffKit/Sources/HandoffKit/Push.swift`，推送密钥（钥匙串）在 `PushKey.swift`，推送登记、推送环境和登记状态请求在 `PushRegistration.swift`，测试在 `handoff-ios/HandoffKit/Tests/HandoffKitTests/PushTests.swift`（第 4 阶段任务 6）。
+- App 启动时由 `handoff-ios/Handoff/AppDelegate.swift` 建唯一的 `AppModel`；来电推送在 `handoff-ios/Handoff/Calling/PushCalls.swift` 收，交给常驻的 `CallKitBridge` 按来电报给系统，系统那边的接听、拒接等实时状态到了再发回家里（第 4 阶段任务 8）。模拟器没有系统通话界面，在那里来电和拨号都退回由 App 自己响铃、出声。
+- 锁屏时被推送叫醒：`Library` 不碰本机副本（`persistent`），`Session` 分清「没有配对」和「解锁前读不了」，解锁后原地接上；测试在 `handoff-ios/HandoffKit/Tests/HandoffKitTests/LockedTests.swift`。推送登记在 `handoff-ios/HandoffKit/Sources/HandoffKit/PushRegistrar.swift`（测试 `PushRegistrarTests.swift`），签名权限在 `handoff-ios/Config/Handoff.entitlements`，测试版用 `dev/install-device.sh --dev` 装，配 `dev/run-sim.sh lan` 起的测试号小助（第 4 阶段任务 9）。
+- 通知在手机上解开：解开、改写的逻辑在 `handoff-ios/HandoffKit/Sources/HandoffKit/NoteContent.swift`（测试 `NoteContentTests.swift`），扩展 `handoff-ios/HandoffNotify/NotificationService.swift` 只调用它（Info.plist 和权限在 `handoff-ios/Config/Notify-Info.plist`、`HandoffNotify.entitlements`，和 App 共用钥匙串组读推送密钥）；权限、验证码的「复制」按钮和点通知打开哪一页在 `handoff-ios/Handoff/Notifications.swift` 和 `AppModel.open`。模拟器的 `simctl push` 不经过扩展，扩展本身只能在真机上看；巡检带 `-HandoffWalk YES` 启动，不弹通知权限（第 4 阶段任务 10）。
+- 通知设置页（推送状态、铃声）在 `handoff-ios/Handoff/Settings/NotifySettingsView.swift`，推送状态怎么显示在 `handoff-ios/HandoffKit/Sources/HandoffKit/PushRegistration.swift` 的 `PushState`（测试在 `PushTests.swift`），试听在 `Settings/SoundPreview.swift`。铃声文件放在 `handoff-ios/Handoff/Resources/Sounds/`，来自 Bark 仓库的 `Sounds` 文件夹（MIT，许可原文 `LICENSE-Bark.txt`，「关于」里注明），App 里不再联网下载铃声（第 4 阶段任务 11）。
 - 手机配对数据及迁移测试在 `internal/agent/store/app_devices.go`、`internal/agent/store/app_devices_test.go`。配对码、手机鉴权和接口在 `internal/agent/web/app_auth.go`、`internal/agent/web/api_app.go`，接口测试在 `internal/agent/web/api_app_test.go`。管理页卡片在 `ui/src/components/AppDevices.tsx`。
 - 每张卡的 AI 代接开关保存在 `internal/agent/settings/app.go`，接听入口和测试在 `cmd/haobot-agent/percard.go`、`cmd/haobot-agent/percard_test.go`。
 - 来电规则与北京时间免打扰在 `internal/agent/callrules/rules.go`，设置存取在 `internal/agent/settings/calls.go`，手机接口在 `internal/agent/web/api_callrules.go`，各有同名的 `_test.go`（第 3 阶段任务 2）。

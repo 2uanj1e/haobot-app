@@ -499,16 +499,21 @@ public struct AssistantSettings: Decodable, Sendable, Equatable {
     }
 }
 
+/// Bark's settings on the server, which also keep the app's ringtones.
 public struct BarkSettings: Decodable, Sendable, Equatable {
-    public let hasKey: Bool
+    public let enabled: Bool, hasKey: Bool
     public internal(set) var callSound: String
     public internal(set) var smsSound: String
     public let sounds: [String]
 
-    private enum CodingKeys: CodingKey { case hasKey, callSound, smsSound, sounds }
+    /// Bark still pushes too, besides the app.
+    public var stillPushes: Bool { enabled && hasKey }
+
+    private enum CodingKeys: CodingKey { case enabled, hasKey, callSound, smsSound, sounds }
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try fields.value(.enabled, default: false)
         hasKey = try fields.value(.hasKey, default: false)
         callSound = try fields.value(.callSound, default: "multiwayinvitation")
         smsSound = try fields.value(.smsSound, default: "")

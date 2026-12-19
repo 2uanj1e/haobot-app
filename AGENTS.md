@@ -8,6 +8,7 @@
 - `ui/`：网页管理后台（React）。构建产物已提交在 `internal/agent/web/dist/`，Go 构建不需要 Node；改了 `ui/` 才需要 `make ui`（要 pnpm）。
 - `handoff-ios/`：iOS App。`Handoff/` 是 SwiftUI 界面，`HandoffKit/` 是可单测的 Swift 包，`HandoffUITests/` 是 UI 测试，`dev/` 是开发脚本。
 - `deploy/`：群晖 NAS 的 Docker 部署。
+- `internal/agent/apns/`、`handoff-ios/HandoffNotify/`、`handoff-ios/HandoffCode/`：苹果推送（只在 `callkit` 分支）：后端加密发送，手机上解密通知、展开验证码。
 
 ## 常用命令
 

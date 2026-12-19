@@ -128,6 +128,7 @@ export function BarkForm({ data }: { data: BarkSettings }) {
               <div className="flex gap-2">
                 <Select id={`bark-${field}`} value={form[field]} onChange={(e) => edit({ [field]: e.target.value })} className="min-w-0 flex-1 truncate">
                   {field === "smsSound" && <option value="">Bark 默认</option>}
+                  {field === "callSound" && <option value="system">跟随 iPhone（只对号码托管 App；Bark 用默认铃声）</option>}
                   {data.sounds.map((sound) => <option key={sound} value={sound}>{sound}</option>)}
                 </Select>
                 <Button icon={Play} aria-label={`试听${label}`} loading={busy === field} disabled={!canPreview} onClick={() => run(field)}>

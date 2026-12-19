@@ -11,7 +11,7 @@ func pairingURL(_ server: String, code: String = "abc") -> URL {
 
 @Test func pairingLinks() throws {
     func link(_ server: String, loopback: Bool = false) throws -> PairingLink {
-        try PairingLink(pairingURL(server), allowLoopback: loopback)
+        try PairingLink(pairingURL(server), allowLocalHTTP: loopback)
     }
     #expect(try link("https://example.com:19081").server.absoluteString == "https://example.com:19081")
     #expect(throws: PairingLinkError.needsHTTPS) { try link("http://example.com") }
@@ -19,12 +19,12 @@ func pairingURL(_ server: String, code: String = "abc") -> URL {
     #expect(throws: PairingLinkError.needsHTTPS) { try link("http://127.0.0.1:9191") }
     #expect(try link("http://127.0.0.1:9191", loopback: true).code == "abc")
     #expect(throws: PairingLinkError.notOurs) {
-        try PairingLink(URL(string: "https://example.com/?code=abc")!, allowLoopback: true)
+        try PairingLink(URL(string: "https://example.com/?code=abc")!, allowLocalHTTP: true)
     }
     #expect(throws: PairingLinkError.needsDomain) { try link("https://[::1]") }
     #expect(throws: PairingLinkError.needsHTTPS) { try link("http://example.com", loopback: true) }
     #expect(throws: PairingLinkError.notOurs) {
-        try PairingLink(pairingURL("https://example.com", code: ""), allowLoopback: false)
+        try PairingLink(pairingURL("https://example.com", code: ""), allowLocalHTTP: false)
     }
 }
 
@@ -75,7 +75,7 @@ extension StubServer {
     #expect(session.configuration.timeoutIntervalForRequest == 15)
 
     server.reply(200, #"{"token":"test-only"}"#)
-    let link = try PairingLink(pairingURL(server.url.absoluteString), allowLoopback: false)
+    let link = try PairingLink(pairingURL(server.url.absoluteString), allowLocalHTTP: false)
     #expect(try await API.pair(link, name: "Test phone", session: server.session) == server.pairing)
     let pairRequest = try #require(server.requests.first)
     #expect(pairRequest.url?.path == "/api/app/pair")

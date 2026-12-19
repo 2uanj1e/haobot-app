@@ -5,12 +5,14 @@ import { AlertTriangle, BellRing, Bot, Check, ChevronDown, CircleHelp, MessageSq
 import { api, Unclassified, type ClassifierSettings, type NotifyRules, type NotifySettings, type TelegramChat, type TelegramConfig, type WebhookKind, type WebhookSettings } from "../lib/api";
 import { categoryStyle } from "../lib/categories";
 import { usePrefs } from "../lib/prefs";
+import { ApplePushForm } from "./ApplePushForm";
 import { BarkForm } from "./BarkForm";
 import { Alert, Badge, Button, Card, CardBody, CardHeader, Field, Input, Spinner, Switch, useToast } from "./ui";
 
-type Kind = "bark" | "telegram" | WebhookKind;
+type Kind = "apple" | "bark" | "telegram" | WebhookKind;
 
 const channels: { kind: Kind; name: string; mark: string; color: string; note: string }[] = [
+  { kind: "apple", name: "苹果推送", mark: "号", color: "bg-gradient-accent", note: "号码托管 App 的通知和锁屏来电" },
   { kind: "bark", name: "Bark", mark: "B", color: "bg-[#FF3B30]", note: "iPhone 通知，来电连续响铃" },
   { kind: "telegram", name: "Telegram", mark: "TG", color: "bg-[#229ED9]", note: "机器人私聊或群组，国内网络需要代理" },
   { kind: "feishu", name: "飞书", mark: "飞", color: "bg-[#3370FF]", note: "群里的自定义机器人" },
@@ -19,6 +21,7 @@ const channels: { kind: Kind; name: string; mark: string; color: string; note: s
 ];
 
 function channelState(data: NotifySettings, kind: Kind): { configured: boolean; enabled: boolean } {
+  if (kind === "apple") return { configured: data.apple.configured, enabled: data.apple.configured };
   if (kind === "bark") return { configured: data.bark.hasKey, enabled: data.bark.enabled };
   if (kind === "telegram") return { configured: data.telegram.hasToken && !!data.telegram.chatId, enabled: data.telegram.enabled };
   return { configured: data[kind].hasUrl, enabled: data[kind].enabled };
@@ -78,7 +81,7 @@ function ChannelsCard({ data }: { data: NotifySettings }) {
               </button>
               {expanded && (
                 <div className="border-t border-line px-3.5 pt-4 pb-4">
-                  {c.kind === "bark" ? <BarkForm data={data.bark} /> : c.kind === "telegram" ? <TelegramForm data={data} /> : <WebhookForm kind={c.kind} data={data[c.kind]} />}
+                  {c.kind === "apple" ? <ApplePushForm /> : c.kind === "bark" ? <BarkForm data={data.bark} /> : c.kind === "telegram" ? <TelegramForm data={data} /> : <WebhookForm kind={c.kind} data={data[c.kind]} />}
                 </div>
               )}
             </div>

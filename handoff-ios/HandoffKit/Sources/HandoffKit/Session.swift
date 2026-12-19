@@ -18,19 +18,40 @@ public struct ExpiredPairingCode: Error {
     private let store: any PairingStore
     private let folder: URL
     private let urlSession: URLSession
+    private let protectedDataAvailable: @MainActor () -> Bool
     private var pairing: Pairing?
+    /// The pairing couldn't be read at launch: read it again after the unlock.
+    private var pairingUnread = false
 
-    public init(store: any PairingStore, urlSession: URLSession, folder: URL) {
+    /// `protectedDataAvailable` says whether the local copy can be opened. An
+    /// incoming-call push can launch the app on the lock screen, when it can't.
+    public init(store: any PairingStore, urlSession: URLSession, folder: URL,
+                protectedDataAvailable: @escaping @MainActor () -> Bool = { true }) {
         self.folder = folder
         self.store = store
         self.urlSession = urlSession
-        if let pairing = store.load() {
-            install(pairing)
+        self.protectedDataAvailable = protectedDataAvailable
+        load()
+    }
+
+    private func load() {
+        do {
+            pairingUnread = false
+            if let pairing = try store.load() { install(pairing) }
+        } catch {
+            pairingUnread = true
         }
     }
 
-    public func pair(_ url: URL, name: String, allowLoopback: Bool) async throws {
-        let link = try PairingLink(url, allowLoopback: allowLoopback)
+    /// The phone was unlocked: the pairing and the local copy can be read now.
+    /// The library stays the same object.
+    public func protectedDataBecameAvailable() {
+        if pairingUnread, pairing == nil { load() }
+        library?.becomePersistent()
+    }
+
+    public func pair(_ url: URL, name: String, allowLocalHTTP: Bool) async throws {
+        let link = try PairingLink(url, allowLocalHTTP: allowLocalHTTP)
         do { try await pair(link, name: name) }
         catch let expired as ExpiredPairingCode { throw expired.rejection }
     }
@@ -54,13 +75,14 @@ public struct ExpiredPairingCode: Error {
             }
         }
         self.api = api
-        library = Library(api: api, folder: folder)
+        library = Library(api: api, folder: folder, persistent: protectedDataAvailable())
     }
 
     private func clear() throws {
         library?.discardContents()
         library = nil
         pairing = nil
+        pairingUnread = false
         api = nil
         store.clear()
         try Library.removeFolder(folder)

@@ -38,6 +38,8 @@ type notifyJSON struct {
 	WeCom          webhookJSON  `json:"wecom"`
 	// Bark holds the Bark settings visible to the browser.
 	Bark barkJSON `json:"bark"`
+	// Apple says whether an Apple push key is uploaded (see api_push.go).
+	Apple notify.AppleConfig `json:"apple"`
 }
 
 // urlHint shows a webhook URL's host and the end of its token.
@@ -65,6 +67,7 @@ func toNotifyJSON(cfg notify.Config) notifyJSON {
 		Rules:          cfg.Rules,
 		CallCategories: assistant.CallCategories,
 		Bark:           toBarkJSON(cfg.Bark),
+		Apple:          cfg.Apple,
 		Telegram:       telegramJSON{TelegramConfig: cfg.Telegram, HasToken: cfg.Telegram.Token != "", TokenHint: keyHint(cfg.Telegram.Token)},
 		Feishu:         toWebhookJSON(cfg.Feishu),
 		DingTalk:       toWebhookJSON(cfg.DingTalk),

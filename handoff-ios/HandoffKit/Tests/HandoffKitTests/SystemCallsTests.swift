@@ -28,18 +28,20 @@ import Testing
     @Test(arguments: [true, false]) func answeredCall(local: Bool) async throws {
         let server = StubServer()
         defer { server.close() }
-        let center = CallCenter(api: server.api, audio: SilentAudio(), rules: { nil })
+        let loud = CallRules(rules: [], quiet: .init(enabled: false, from: "23:00", to: "07:00"), decline: "assistant")
+        let center = CallCenter(api: server.api, audio: SilentAudio(), rules: { loud })
         let system = center.systemCalls
         center.update([try card("incoming")])
-        #expect(system.update(center.phase).isEmpty)
+        let id = systemCallID(cardID: "sim", recordID: 25)
+        #expect(system.update(center.phase) == [.incoming(id, number: "13800001001", name: "张师傅")])
+        #expect(system.requestAnswer() == [.answer(id)])
+        #expect(system.systemAnswered(id))
         server.reply()
         let answer = try #require(center.beginAnswer())
-        let start = system.update(center.phase)
-        let id = try startID(start)
-        #expect(start == [.start(id, number: "13800001001", name: "张师傅", outgoing: false)])
+        #expect(system.update(center.phase).isEmpty)
         await answer.value
         center.update([try card("active")])
-        #expect(system.update(center.phase) == [.connected(id)])
+        #expect(system.update(center.phase).isEmpty)
         if local {
             server.reply()
             await center.hangup()
@@ -89,10 +91,14 @@ import Testing
         let ai = try card("active", assistant: true)
         let call = ai.calls[0]
         let ringing = try card("incoming")
-        #expect(system.update(.ringing(cardID: "sim", call: ringing.calls[0], aiAt: nil, silent: false)).isEmpty)
-        let id = try startID(system.update(.connecting(cardID: "sim", number: call.number)))
+        let id = systemCallID(cardID: "sim", recordID: 25)
+        #expect(system.update(.ringing(cardID: "sim", call: ringing.calls[0], aiAt: nil, silent: false))
+                == [.incoming(id, number: "13800001001", name: "张师傅")])
         let assistant = CallCenter.Phase.assistant(cardID: "sim", call: call, ai: ai.assistant)
         #expect(system.update(assistant) == [.end(id, reason: .elsewhere)])
+        #expect(system.update(assistant).isEmpty)
+        // A late snapshot of the ringing call must not ring the phone again.
+        #expect(system.update(.ringing(cardID: "sim", call: ringing.calls[0], aiAt: nil, silent: false)).isEmpty)
         #expect(system.update(assistant).isEmpty)
         let takeover = system.update(.active(cardID: "sim", call: call))
         let next = try startID(takeover)
@@ -123,5 +129,365 @@ import Testing
         #expect(dialNumber(from: "+86") == nil)
         #expect(dialNumber(from: "+86+10086") == nil)
         #expect(dialNumber(from: "10086;1") == nil)
+    }
+}
+
+@MainActor struct IncomingSystemCallsTests {
+    private static let start = Date(timeIntervalSince1970: 1_797_732_000)
+
+    private func live(record: Int = 42, state: String = "incoming", name: String = "张师傅",
+                      startedAt: Date = start) throws -> LiveCall {
+        let card: Card = try API.decode(Data("""
+        {"id":"c1","calls":[{"id":1,"recordId":\(record),"state":"\(state)","incoming":true,"name":"\(name)",
+         "number":"13800001001","startedAt":"\(startedAt.formatted(.iso8601))"}]}
+        """.utf8))
+        return card.calls[0]
+    }
+
+    private func ringing(record: Int = 42, aiAt: Date? = nil, silent: Bool = false,
+                         name: String = "张师傅") throws -> CallCenter.Phase {
+        .ringing(cardID: "c1", call: try live(record: record, name: name), aiAt: aiAt, silent: silent)
+    }
+
+    private func push(record: Int = 42, name: String = "张师傅", until: Date = start.addingTimeInterval(20)) throws -> PushedCall {
+        let json = """
+        {"v":1,"t":"ring","card":"c1","cardName":"主号","record":\(record),"number":"13800001001","name":"\(name)",
+         "startedAt":"\(Self.start.formatted(.iso8601))","until":"\(until.formatted(.iso8601))","sound":""}
+        """
+        return .call(try JSONDecoder().decode(IncomingPush.self, from: Data(json.utf8)))
+    }
+
+    private let id = systemCallID(cardID: "c1", recordID: 42)
+    private var reported: [SystemCallCommand] { [.incoming(id, number: "13800001001", name: "张师傅")] }
+
+    private func incomingID(_ commands: [SystemCallCommand]) throws -> UUID {
+        guard case let .incoming(id, _, _) = commands.first else { throw Missing() }
+        return id
+    }
+    private struct Missing: Error {}
+
+    @Test func callIDs() {
+        #expect(systemCallID(cardID: "c1", recordID: 42) == systemCallID(cardID: "c1", recordID: 42))
+        #expect(systemCallID(cardID: "c1", recordID: 42) != systemCallID(cardID: "c1", recordID: 43))
+        #expect(systemCallID(cardID: "c1", recordID: 42) != systemCallID(cardID: "c2", recordID: 42))
+        let bytes = systemCallID(cardID: "c1", recordID: 42).uuid
+        #expect(bytes.6 >> 4 == 5)
+        #expect(bytes.8 >> 6 == 0b10)
+    }
+
+    @Test func ringingReportsIncoming() throws {
+        let system = SystemCalls()
+        #expect(system.update(try ringing()) == reported)
+        #expect(system.update(try ringing()).isEmpty)
+        #expect(system.ringingCall?.cardID == "c1")
+        #expect(system.ringingCall?.recordID == 42)
+        #expect(!system.needsAppRinger)
+        // A caller without a name is shown by number.
+        let other = SystemCalls()
+        let commands = other.update(try ringing(name: "  "))
+        #expect(commands == [.incoming(id, number: "13800001001", name: phoneText("13800001001"))])
+    }
+
+    @Test func silentNotReported() throws {
+        let system = SystemCalls()
+        #expect(system.update(try ringing(silent: true)).isEmpty)
+        #expect(system.ringingCall == nil)
+        #expect(!system.needsAppRinger)
+    }
+
+    @Test func pushThenStatus() throws {
+        let system = SystemCalls()
+        #expect(system.pushed(try push(), now: Self.start) == reported)
+        #expect(system.update(try ringing()).isEmpty)
+        #expect(system.pushed(try push(), now: Self.start).isEmpty)
+    }
+
+    @Test func statusThenPush() throws {
+        let system = SystemCalls()
+        #expect(system.update(try ringing()) == reported)
+        #expect(system.pushed(try push(), now: Self.start).isEmpty)
+        #expect(system.currentID == id)
+    }
+
+    @Test func answeredFromSystem() throws {
+        let system = SystemCalls()
+        _ = system.update(try ringing())
+        #expect(!system.systemAnswered(UUID()))
+        #expect(system.systemAnswered(id))
+        #expect(!system.systemAnswered(id))
+        #expect(system.ringingCall == nil)
+        #expect(system.update(.connecting(cardID: "c1", number: "13800001001")).isEmpty)
+        #expect(system.update(.active(cardID: "c1", call: try live(state: "active"))).isEmpty)
+        #expect(system.update(.ended("通话结束")) == [.end(id, reason: .remote)])
+        #expect(system.update(.idle).isEmpty)
+    }
+
+    @Test func answerInApp() throws {
+        let system = SystemCalls()
+        _ = system.update(try ringing())
+        #expect(system.requestAnswer() == [.answer(id)])
+
+        let refused = SystemCalls()
+        _ = refused.update(try ringing())
+        refused.reportFailed(id)
+        #expect(refused.requestAnswer().isEmpty)
+        #expect(refused.needsAppRinger)
+        // Later snapshots of the same call are not reported again.
+        #expect(refused.update(try ringing()).isEmpty)
+        #expect(refused.needsAppRinger)
+        let start = refused.update(.connecting(cardID: "c1", number: "13800001001"))
+        guard case let .start(next, number, name, outgoing) = start.first, start.count == 1 else {
+            Issue.record("expected a start, got \(start)")
+            return
+        }
+        #expect(next != id)
+        #expect(number == "13800001001" && name == "张师傅" && !outgoing)
+        #expect(!refused.needsAppRinger)
+    }
+
+    @Test func callerHungUp() throws {
+        let system = SystemCalls()
+        _ = system.update(try ringing())
+        #expect(system.update(.ended("对方挂断了")) == [.end(id, reason: .unanswered)])
+        #expect(system.update(.idle).isEmpty)
+    }
+
+    @Test func declinedFromSystem() throws {
+        let system = SystemCalls()
+        _ = system.update(try ringing())
+        #expect(!system.systemDeclined(UUID()))
+        #expect(system.systemDeclined(id))
+        #expect(!system.systemDeclined(id))
+        #expect(system.requestAnswer().isEmpty)
+        // The decline is still on its way to the server.
+        #expect(system.update(try ringing()).isEmpty)
+        #expect(system.update(.ended("对方挂断了")).isEmpty)
+
+        // Declined, then the AI takes it: nothing more for the system.
+        let ai = SystemCalls()
+        _ = ai.update(try ringing())
+        #expect(ai.systemDeclined(id))
+        let card: Card = try API.decode(Data(#"{"id":"c1","calls":[],"assistant":{"active":true,"recordId":42}}"#.utf8))
+        #expect(ai.update(.assistant(cardID: "c1", call: try live(state: "active"), ai: card.assistant)).isEmpty)
+    }
+
+    // Declined on the lock screen, then answered in the app before the decline reached home.
+    @Test func answeredAfterDecline() throws {
+        let system = SystemCalls()
+        _ = system.update(try ringing())
+        #expect(system.systemDeclined(id))
+        let start = system.update(.connecting(cardID: "c1", number: "13800001001"))
+        guard case let .start(next, _, name, outgoing) = start.first, start.count == 1 else {
+            Issue.record("expected a start, got \(start)")
+            return
+        }
+        #expect(next != id && name == "张师傅" && !outgoing)
+    }
+
+    // Answered on the system's screen, but home refused the answer.
+    @Test func answerFailedAtHome() throws {
+        let system = SystemCalls()
+        _ = system.pushed(try push(), now: Self.start)
+        #expect(system.ringingID == id)
+        #expect(system.systemAnswered(id))
+        #expect(system.ringingID == nil)
+        system.reportFailed(id)
+        #expect(system.currentID == nil)
+        #expect(system.needsAppRinger)
+        #expect(system.update(try ringing()).isEmpty)
+        let start = system.update(.connecting(cardID: "c1", number: "13800001001"))
+        guard case let .start(next, _, _, outgoing) = start.first, start.count == 1 else {
+            Issue.record("expected a start, got \(start)")
+            return
+        }
+        #expect(next != id && !outgoing)
+    }
+
+    @Test func declinedBeforeAnswering() throws {
+        let system = SystemCalls()
+        _ = system.update(try ringing())
+        #expect(system.systemAnswered(id))
+        #expect(!system.systemDeclined(id))
+    }
+
+    @Test func nextCallRingsAgain() throws {
+        let system = SystemCalls()
+        _ = system.update(try ringing())
+        let next = systemCallID(cardID: "c1", recordID: 43)
+        #expect(system.update(try ringing(record: 43))
+                == [.end(id, reason: .unanswered), .incoming(next, number: "13800001001", name: "张师傅")])
+    }
+
+    @Test func pushedButGone() throws {
+        let system = SystemCalls()
+        _ = system.pushed(try push(), now: Self.start)
+        #expect(system.update(.idle) == [.end(id, reason: .unanswered)])
+        #expect(system.ringingCall == nil)
+    }
+
+    @Test func expires() throws {
+        let until = Self.start.addingTimeInterval(20)
+        let system = SystemCalls()
+        _ = system.pushed(try push(until: until), now: Self.start)
+        #expect(system.ringingUntil == until)
+        #expect(system.expire(now: until.addingTimeInterval(-1)).isEmpty)
+        #expect(system.expire(now: until.addingTimeInterval(1)) == [.end(id, reason: .unanswered)])
+        #expect(system.expire(now: until.addingTimeInterval(2)).isEmpty)
+        #expect(system.ringingUntil == nil)
+        // The call may still show as ringing for a moment; don't ring again.
+        #expect(system.update(try ringing()).isEmpty)
+
+        let answered = SystemCalls()
+        _ = answered.pushed(try push(until: until), now: Self.start)
+        #expect(answered.systemAnswered(id))
+        #expect(answered.expire(now: until.addingTimeInterval(1)).isEmpty)
+    }
+
+    // The deadline follows the live status: the owner may skip the AI.
+    @Test func deadlineFollowsStatus() throws {
+        let until = Self.start.addingTimeInterval(20)
+        let system = SystemCalls()
+        _ = system.pushed(try push(until: until), now: Self.start)
+        #expect(system.update(try ringing(aiAt: nil)).isEmpty)
+        #expect(system.ringingUntil == Self.start.addingTimeInterval(90))
+        #expect(system.expire(now: until.addingTimeInterval(1)).isEmpty)
+        let soon = Self.start.addingTimeInterval(10)
+        #expect(system.update(try ringing(aiAt: soon)).isEmpty)
+        #expect(system.ringingUntil == soon)
+    }
+
+    @Test func unreadableAdopted() throws {
+        let system = SystemCalls()
+        let commands = system.pushed(.unreadable, now: Self.start)
+        let u = try incomingID(commands)
+        #expect(commands == [.incoming(u, number: "", name: "号码托管来电")])
+        #expect(system.ringingCall == nil)
+        #expect(system.pushed(.unreadable, now: Self.start).isEmpty)
+        #expect(system.update(try ringing()) == [.update(u, number: "13800001001", name: "张师傅")])
+        #expect(system.update(try ringing()).isEmpty)
+        #expect(system.ringingCall?.recordID == 42)
+        #expect(system.pushed(try push(), now: Self.start).isEmpty)
+        #expect(system.systemAnswered(u))
+    }
+
+    @Test func unreadableThenReadablePush() throws {
+        let system = SystemCalls()
+        let u = try incomingID(system.pushed(.unreadable, now: Self.start))
+        #expect(system.pushed(try push(), now: Self.start) == [.update(u, number: "13800001001", name: "张师傅")])
+        #expect(system.ringingUntil == Self.start.addingTimeInterval(20))
+    }
+
+    @Test func unreadableExpires() throws {
+        let system = SystemCalls()
+        let u = try incomingID(system.pushed(.unreadable, now: Self.start))
+        #expect(system.expire(now: Self.start.addingTimeInterval(59)).isEmpty)
+        #expect(system.expire(now: Self.start.addingTimeInterval(61)) == [.end(u, reason: .unanswered)])
+    }
+
+    // Answered or declined on the lock screen before the live status arrived.
+    @Test func unreadableAnsweredEarly() throws {
+        let system = SystemCalls()
+        let u = try incomingID(system.pushed(.unreadable, now: Self.start))
+        #expect(system.systemDeclined(u))
+        #expect(system.update(try ringing()).isEmpty)
+        #expect(system.update(.ended("对方挂断了")).isEmpty)
+        #expect(system.update(try ringing(record: 43)) == [.incoming(systemCallID(cardID: "c1", recordID: 43),
+                                                                       number: "13800001001", name: "张师傅")])
+    }
+
+    // Every push must reach the system, even one it cannot keep ringing.
+    @Test func pushWhileBusy() throws {
+        let system = SystemCalls()
+        let call = try live(state: "active")
+        let active = system.update(.active(cardID: "c1", call: call))
+        guard case let .start(current, _, _, _) = active.first else {
+            Issue.record("expected a start")
+            return
+        }
+        let commands = system.pushed(try push(record: 43), now: Self.start)
+        let extra = try incomingID(commands)
+        #expect(extra != current)
+        #expect(commands == [.incoming(extra, number: "13800001001", name: "张师傅"), .end(extra, reason: .unanswered)])
+        #expect(system.currentID == current)
+        #expect(system.pushed(.unreadable, now: Self.start).isEmpty)
+    }
+
+    // Suspended right after a decline on the lock screen, the app never heard
+    // how that call ended. The next call's push must still ring.
+    @Test func pushAfterDeclineUnheard() throws {
+        let system = SystemCalls()
+        _ = system.pushed(try push(), now: Self.start)
+        #expect(system.systemDeclined(id))
+        let next = systemCallID(cardID: "c1", recordID: 43)
+        #expect(system.pushed(try push(record: 43), now: Self.start.addingTimeInterval(80))
+                == [.incoming(next, number: "13800001001", name: "张师傅")])
+        #expect(system.ringingID == next)
+        // The new call, pushed again, rings only once.
+        let again = system.pushed(try push(record: 43), now: Self.start.addingTimeInterval(81))
+        #expect(again.isEmpty)
+    }
+
+    // Suspended through the expiry of an unanswered call.
+    @Test func pushAfterExpiryUnheard() throws {
+        let until = Self.start.addingTimeInterval(20)
+        let system = SystemCalls()
+        _ = system.pushed(try push(until: until), now: Self.start)
+        let next = systemCallID(cardID: "c1", recordID: 43)
+        #expect(system.pushed(try push(record: 43, until: until.addingTimeInterval(80)), now: until.addingTimeInterval(60))
+                == [.end(id, reason: .unanswered), .incoming(next, number: "13800001001", name: "张师傅")])
+        #expect(system.ringingID == next)
+        // A call still ringing in time keeps the system busy.
+        let other = try push(record: 44, until: until.addingTimeInterval(80))
+        let busy = system.pushed(other, now: until.addingTimeInterval(61))
+        let extra = try incomingID(busy)
+        #expect(busy == [.incoming(extra, number: "13800001001", name: "张师傅"), .end(extra, reason: .unanswered)])
+        #expect(system.ringingID == next)
+    }
+
+    // Every push must report a call inside its PushKit callback. Commands
+    // that report none leave the bridge to report the matched call again.
+    @Test func pushReportsACall() throws {
+        let system = SystemCalls()
+        #expect(system.pushed(.unreadable, now: Self.start).reportsCall)
+        // Naming the unreadable call is only an update: reported again.
+        #expect(!system.pushed(try push(), now: Self.start).reportsCall)
+        #expect(!system.pushed(try push(), now: Self.start).reportsCall)
+        // Busy with it: another call is reported and ended.
+        #expect(system.pushed(try push(record: 43), now: Self.start).reportsCall)
+    }
+
+    // An unreadable push lets go of a call the app slept through, too.
+    @Test func unreadablePushAfterDeclineUnheard() throws {
+        let system = SystemCalls()
+        _ = system.pushed(try push(), now: Self.start)
+        #expect(system.systemDeclined(id))
+        let commands = system.pushed(.unreadable, now: Self.start.addingTimeInterval(80))
+        let next = try incomingID(commands)
+        #expect(commands == [.incoming(next, number: "", name: SystemCalls.unreadableName)])
+        #expect(system.ringingID == next)
+    }
+
+    @Test func unreadablePushAfterExpiryUnheard() throws {
+        let until = Self.start.addingTimeInterval(20)
+        let system = SystemCalls()
+        _ = system.pushed(try push(until: until), now: Self.start)
+        let commands = system.pushed(.unreadable, now: until.addingTimeInterval(60))
+        let next = try incomingID(Array(commands.dropFirst()))
+        #expect(commands == [.end(id, reason: .unanswered), .incoming(next, number: "", name: SystemCalls.unreadableName)])
+        #expect(system.ringingID == next)
+        // A call still ringing in time keeps the system busy.
+        #expect(system.pushed(.unreadable, now: until.addingTimeInterval(61)).isEmpty)
+        #expect(system.ringingID == next)
+    }
+
+    @Test func pushAfterTheCallEnded() throws {
+        let system = SystemCalls()
+        _ = system.update(try ringing())
+        #expect(system.systemDeclined(id))
+        _ = system.update(.ended("对方挂断了"))
+        let commands = system.pushed(try push(), now: Self.start)
+        let extra = try incomingID(commands)
+        #expect(extra != id)
+        #expect(commands == [.incoming(extra, number: "13800001001", name: "张师傅"), .end(extra, reason: .unanswered)])
     }
 }

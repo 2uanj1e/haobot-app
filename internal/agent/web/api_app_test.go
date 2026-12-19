@@ -275,6 +275,7 @@ func TestPhoneRoutesExist(t *testing.T) {
 		"GET /api/settings/recordings", "GET /api/settings/calls", "PUT /api/settings/calls",
 		"PUT /api/call-rules/quiet-now",
 		"GET /api/status", "GET /api/stream", "GET /api/events", unpair,
+		"PUT /api/app/push", "GET /api/app/push",
 		"PATCH /api/devices/{id}", "GET /api/devices/{id}/forwarding", "PUT /api/devices/{id}/forwarding",
 		"GET /api/devices/{id}/assistant", "PUT /api/devices/{id}/assistant", "PATCH /api/settings/assistant",
 		"GET /api/app/messages", "GET /api/app/messages/{block}", "GET /api/app/calls", "GET /api/app/calls/{block}",

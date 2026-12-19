@@ -38,6 +38,9 @@ type Notifier struct {
 	Bots     Bots
 	// Bark sends notifications to a Bark device.
 	Bark Bark
+	// Apple sends to the 号码托管 app and rings its call screen; nil when
+	// not wired up.
+	Apple *Apple
 
 	once   sync.Once
 	queues map[Kind]chan Note
@@ -100,6 +103,11 @@ func (n *Notifier) Send(ctx context.Context, kind Kind, cfg Config, note Note) e
 		return n.Telegram.Send(ctx, cfg.Telegram, note.HTML())
 	case KindBark:
 		return n.Bark.Send(ctx, cfg.Bark, note)
+	case KindApple:
+		if n.Apple == nil {
+			return &appleError{text: "苹果推送没有接好"}
+		}
+		return n.Apple.Send(ctx, note)
 	}
 	return n.Bots.Send(ctx, kind, cfg.Webhook(kind), note)
 }
@@ -129,6 +137,13 @@ func retryable(err error, attempt int) (time.Duration, bool) {
 		if bot.limited && wait < time.Minute {
 			wait = time.Minute // the group bots count per minute
 		}
+	}
+	var apple *appleError
+	if errors.As(err, &apple) {
+		if !apple.retry {
+			return 0, false
+		}
+		wait = max(wait, apple.wait)
 	}
 	return wait, true
 }
@@ -210,12 +225,13 @@ func (n *Notifier) pushMessage(ctx context.Context, id int64) {
 		if err != nil || !cfg.Rules.SMS {
 			return
 		}
-		// Bark can offer a code immediately unless category filters decide
-		// whether this SMS may be pushed. Other channels keep their usual tags.
-		if m.Kind == store.KindSMS && cfg.Bark.Ready() && len(cfg.Rules.SkipCategories) == 0 {
-			n.enqueue(Config{Bark: cfg.Bark}, n.messageNote(ctx, m, cfg.Rules.MaskCodes))
+		// Bark and Apple can offer a code immediately unless category filters
+		// decide whether this SMS may be pushed. Other channels keep their
+		// usual tags.
+		if m.Kind == store.KindSMS && (cfg.Bark.Ready() || cfg.Apple.Ready()) && len(cfg.Rules.SkipCategories) == 0 {
+			n.enqueue(Config{Bark: cfg.Bark, Apple: cfg.Apple}, n.messageNote(ctx, m, cfg.Rules.MaskCodes))
 			barkQueued = true
-			cfg.Bark.Enabled = false
+			cfg.Bark.Enabled, cfg.Apple = false, AppleConfig{}
 			if !cfg.Any() {
 				return
 			}
@@ -234,7 +250,7 @@ func (n *Notifier) pushMessage(ctx context.Context, id int64) {
 		return
 	}
 	if barkQueued {
-		cfg.Bark.Enabled = false
+		cfg.Bark.Enabled, cfg.Apple = false, AppleConfig{}
 	}
 	n.enqueue(cfg, n.messageNote(ctx, m, cfg.Rules.MaskCodes))
 }
@@ -254,12 +270,18 @@ func (n *Notifier) Call(e service.CallEvent) {
 		n.assistantNote(cfg, e)
 		return
 	case service.CallEventRinging:
+		if !e.Quiet {
+			// The phones' call screen rings whatever the rules say; the
+			// notification queue would only repeat it.
+			n.ring(cfg, e)
+			cfg.Apple = AppleConfig{}
+		}
 		if !cfg.Rules.Ringing {
 			return
 		}
 		if e.Quiet {
-			// Only Bark gets a passive alert. Other channels stay silent.
-			cfg = Config{Bark: cfg.Bark}
+			// Only Bark and Apple get a passive alert. Other channels stay silent.
+			cfg = Config{Bark: cfg.Bark, Apple: cfg.Apple}
 		}
 	case service.CallEventMissed:
 		if !cfg.Rules.Missed {

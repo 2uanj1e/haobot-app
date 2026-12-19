@@ -125,6 +125,7 @@ struct AppSettingsTests {
         try await load(store)
         #expect(store.bark?.sounds == ["alarm", "bell", "chime"])
         #expect(store.bark?.hasKey == true)
+        #expect(store.bark?.stillPushes == true)
 
         server.reply(200, #"{"ok":true}"#)
         await store.setBarkSound("chime", call: true)
@@ -145,31 +146,6 @@ struct AppSettingsTests {
         #expect(store.notice == "保存失败")
         #expect(store.bark?.callSound == "chime")
         #expect(store.rules?["sms"] == true)
-    }
-
-    @Test(arguments: [200, 503]) func barkPreviewUsesLocalCache(cdnStatus: Int) async throws {
-        defer { server.close() }
-        let store = SettingsStore(api: server.api)
-        try await load(store)
-        let bark = try #require(store.bark)
-        let folder = try TestFolder()
-        defer { folder.remove() }
-        let cdn = "https://cdn.jsdelivr.net/gh/Finb/Bark@master/Sounds/chime.caf"
-        let fallback = "https://raw.githubusercontent.com/Finb/Bark/master/Sounds/chime.caf"
-        let requests = Mutex<[String]>([])
-        let bytes = Data("caff-test-data".utf8)
-        for _ in 0..<2 {
-            let data = try await bark.soundData("chime", directory: folder.url) { url in
-                requests.withLock { $0.append(url.absoluteString) }
-                let status = url.absoluteString == cdn ? cdnStatus : 200
-                return (bytes, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
-            }
-            #expect(data == bytes)
-        }
-        #expect(requests.withLock { $0 } == (cdnStatus == 200 ? [cdn] : [cdn, fallback]))
-        #expect(try Data(contentsOf: folder.file("chime.caf")) == bytes)
-        #expect(store.bark == bark)
-        #expect(server.requests.count == 3)
     }
 
     @Test func rejectedSaveGoesBack() async throws {
@@ -229,72 +205,4 @@ struct AppSettingsTests {
         #expect(store.assistant?.greeting == "保存后的话")
         #expect(store.rules?["sms"] == false)
     }
-}
-
-@Test func barkPreviewChecksNameBeforeCacheOrDownload() async throws {
-    let folder = try TestFolder()
-    defer { folder.remove() }
-    try FileManager.default.createDirectory(at: folder.url, withIntermediateDirectories: true)
-    try Data("caff-test-data".utf8).write(to: folder.file("unlisted.caf"))
-    let invalid = ["", "../bell", "/alarm", "a\\b", "%2Fbell", "bell?x", "bell.caf"]
-    let bark: BarkSettings = try API.decode(JSONEncoder().encode(["sounds": invalid]))
-    for name in invalid + ["unlisted"] {
-        await #expect(throws: URLError(.badURL)) {
-            try await bark.soundData(name, directory: folder.url) { _ in
-                Issue.record("Unexpected download for \(name)")
-                throw URLError(.unsupportedURL)
-            }
-        }
-    }
-}
-
-@Test func barkPreviewDoesNotCacheFailedDownloads() async throws {
-    let folder = try TestFolder()
-    defer { folder.remove() }
-    let bark: BarkSettings = try API.decode(Data(#"{"sounds":["bell"]}"#.utf8))
-    let requests = Mutex<[String]>([])
-    await #expect(throws: URLError(.badServerResponse)) {
-        try await bark.soundData("bell", directory: folder.url) { url in
-            requests.withLock { $0.append(url.host!) }
-            if url.host == "cdn.jsdelivr.net" { throw URLError(.timedOut) }
-            return (Data("<html>error</html>".utf8),
-                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        }
-    }
-    #expect(requests.withLock { $0 } == ["cdn.jsdelivr.net", "raw.githubusercontent.com"])
-    #expect(!FileManager.default.fileExists(atPath: folder.file("bell.caf").path))
-}
-
-@Test func barkPreviewReplacesDamagedCache() async throws {
-    let folder = try TestFolder()
-    defer { folder.remove() }
-    let bark: BarkSettings = try API.decode(Data(#"{"sounds":["bell"]}"#.utf8))
-    let file = folder.file("bell.caf")
-    try FileManager.default.createDirectory(at: folder.url, withIntermediateDirectories: true)
-    try Data("caff".utf8).write(to: file)
-    let bytes = Data("caff-test-data".utf8)
-    let data = try await bark.soundData("bell", directory: folder.url) { url in
-        (bytes, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-    }
-    #expect(data == bytes)
-    #expect(try Data(contentsOf: file) == bytes)
-    // The player can reject a file even after it passes the header check.
-    bark.discardCachedSound("bell", directory: folder.url)
-    #expect(!FileManager.default.fileExists(atPath: file.path))
-}
-
-@Test func barkPreviewCancellationSkipsFallback() async throws {
-    let folder = try TestFolder()
-    defer { folder.remove() }
-    let bark: BarkSettings = try API.decode(Data(#"{"sounds":["bell"]}"#.utf8))
-    let attempts = Mutex(0)
-    let preview = Task {
-        try await bark.soundData("bell", directory: folder.url) { _ in
-            attempts.withLock { $0 += 1 }
-            withUnsafeCurrentTask { $0?.cancel() }
-            throw URLError(.cancelled)
-        }
-    }
-    await #expect(throws: CancellationError.self) { try await preview.value }
-    #expect(attempts.withLock { $0 } == 1)
 }

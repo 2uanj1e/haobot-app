@@ -63,7 +63,7 @@ extension API {
     // Shortcuts can run before there is a UI session. Read the current pairing
     // on every invocation and leave pairing changes to the foreground session.
     public static func setFocusQuiet(_ on: Bool, store: any PairingStore, session: URLSession) async throws {
-        guard let pairing = store.load() else { throw APIError.unpaired }
+        guard let pairing = try store.load() else { throw APIError.unpaired }
         let api = API(pairing, session: session, onUnpaired: {})
         _ = try await api.setQuietNow(on, source: .focus)
     }

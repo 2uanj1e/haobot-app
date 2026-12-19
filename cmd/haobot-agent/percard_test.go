@@ -141,7 +141,8 @@ func TestScreenNotification(t *testing.T) {
 		}
 		cfg.Quiet.Enabled = tc.quiet
 		e, send := s.notification(service.CallEvent{Kind: tc.kind, Record: store.CallRecord{Number: "100"}})
-		if send != tc.send || send && e.Quiet != (tc.quiet && tc.kind == service.CallEventRinging) {
+		quiet := tc.quiet && tc.kind != service.CallEventAssistant
+		if send != tc.send || send && e.Quiet != quiet {
 			t.Errorf("%+v: send %v, quiet %v", tc, send, e.Quiet)
 		}
 	}

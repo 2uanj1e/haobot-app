@@ -28,7 +28,8 @@ struct IncomingCallView: View {
                     }
                     CallIdentity(cardID: cardID, number: call.number, call: call, incoming: true)
                     if let aiAt { assistantControls(aiAt).disabled(actionsDisabled) }
-                    if !silent {
+                    // The system's own ringtone is silenced with the side button.
+                    if !silent && !model.systemRinging {
                         Button(center.ringerSilenced ? "恢复铃声" : "静音铃声",
                                systemImage: center.ringerSilenced ? "bell.fill" : "bell.slash.fill") {
                             if center.isRinging(cardID, call) { center.toggleRinger() }
@@ -50,7 +51,7 @@ struct IncomingCallView: View {
             HStack(alignment: .top, spacing: 16) {
                 CallButton(title: "拒接", icon: "phone.down.fill", color: .red,
                            detail: model.callRules?.rules?.decline == "assistant" ? "交给 AI" : nil) {
-                    send { await center.decline() }
+                    send { await model.decline(center) }
                 }
                 CallButton(title: "接听", icon: "phone.fill", color: .green) {
                     if isCurrent { model.answer(center) }

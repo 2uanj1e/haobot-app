@@ -1,15 +1,23 @@
 #!/bin/sh
-# 用法：handoff-ios/dev/install-device.sh [设备 ID]，也可用 DEVICE 指定。
+# 用法：handoff-ios/dev/install-device.sh [--dev] [设备 ID]，也可用 DEVICE 指定。
+#   不带 --dev：正式版「号码托管」，Release 编译。
+#   --dev：测试版「号码托管（测试）」，Debug 编译，和正式版并排装着，配 Mac 上的测试号小助。
 set -eu
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 cd "$(dirname "$0")/.."
 
+usage='用法：handoff-ios/dev/install-device.sh [--dev] [设备 ID]'
+dev=
+if [ "${1:-}" = --dev ]; then
+	dev=1
+	shift
+fi
 if [ "$#" -gt 1 ]; then
-	echo '用法：handoff-ios/dev/install-device.sh [设备 ID]' >&2
+	echo "$usage" >&2
 	exit 2
 fi
 if [ ! -f Config/Local.xcconfig ]; then
-	echo '请在 Xcode → Settings → Apple Accounts 登录 Apple 账号，在临时 iOS 工程的 Signing & Capabilities 选择 Personal Team，从该工程的 project.pbxproj 复制 DEVELOPMENT_TEAM 的 10 位团队编号，把 DEVELOPMENT_TEAM = 你的团队编号 写入 handoff-ios/Config/Local.xcconfig 后重试。' >&2
+	echo '请在 Xcode → Settings → Apple Accounts 登录开发者账号，在 developer.apple.com 的 Membership details 里找到 10 位的 Team ID，把 DEVELOPMENT_TEAM = 你的 Team ID 写入 handoff-ios/Config/Local.xcconfig 后重试。' >&2
 	exit 1
 fi
 
@@ -23,10 +31,16 @@ if [ -n "$requested" ]; then
 	filter="$filter AND (coreDeviceID =[c] '$requested' OR Identifier =[c] '$requested')"
 fi
 
-derived_data=../.cache/xcode-device
-xcodebuild -project Handoff.xcodeproj -scheme Handoff -configuration Release \
+if [ -n "$dev" ]; then
+	configuration=Debug derived_data=../.cache/xcode-device-dev
+	set -- APP_BUNDLE_ID=app.phonehandoff.ios.dev 'APP_DISPLAY_NAME=号码托管（测试）'
+else
+	configuration=Release derived_data=../.cache/xcode-device
+	set --
+fi
+xcodebuild -project Handoff.xcodeproj -scheme Handoff -configuration "$configuration" \
 	-destination 'generic/platform=iOS' -allowProvisioningUpdates \
-	-derivedDataPath "$derived_data" build
+	-derivedDataPath "$derived_data" build "$@"
 
 devices=$(xcrun devicectl list devices --filter "$filter" \
 	--hide-default-columns --columns 'CoreDevice ID' --hide-headers)
@@ -42,4 +56,4 @@ if [ "$(printf '%s\n' "$ids" | wc -l)" -gt 1 ]; then
 fi
 
 exec xcrun devicectl device install app --device "$ids" \
-	"$derived_data/Build/Products/Release-iphoneos/Handoff.app"
+	"$derived_data/Build/Products/$configuration-iphoneos/Handoff.app"

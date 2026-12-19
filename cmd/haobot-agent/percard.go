@@ -48,6 +48,11 @@ func (s screen) Reject(ctx context.Context, deviceID, number string) bool {
 
 // notification applies the current rules once, before the event is queued.
 func (s screen) notification(e service.CallEvent) (service.CallEvent, bool) {
+	if e.Kind == service.CallEventNote || e.Kind == service.CallEventMissed {
+		// A note or missed call in quiet mode stays as quiet as the ringing was.
+		e.Quiet = s.decision(context.Background(), e.Record.Number).Quiet
+		return e, true
+	}
 	if e.Kind != service.CallEventRinging && e.Kind != service.CallEventAssistant {
 		return e, true
 	}

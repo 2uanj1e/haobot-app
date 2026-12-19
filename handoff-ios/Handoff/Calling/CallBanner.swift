@@ -63,7 +63,7 @@ struct CallBanner: View {
                     Task {
                         defer { declining = false }
                         guard model.freshStatus, !model.isOffline, center.isRinging(cardID, call) else { return }
-                        await center.decline()
+                        await model.decline(center)
                     }
                 } label: {
                     bannerIcon("phone.down.fill", color: .red)

@@ -69,7 +69,7 @@ public struct Items<T: Decodable & Sendable>: Decodable, Sendable {
 }
 
 public struct API: Sendable {
-    private let pairing: Pairing
+    let pairing: Pairing
     private let session: URLSession
     private let onUnpaired: @Sendable () -> Void
 
@@ -140,7 +140,8 @@ public struct API: Sendable {
         switch parts.scheme?.lowercased() {
         case "https": parts.scheme = "wss"
         #if DEBUG
-        case "http" where parts.host == "127.0.0.1": parts.scheme = "ws"
+        // The same plain-http gateways at home that debug pairing allows.
+        case "http" where PairingLink.isLocal(parts.host?.lowercased() ?? ""): parts.scheme = "ws"
         #endif
         default: throw APIError.badData
         }

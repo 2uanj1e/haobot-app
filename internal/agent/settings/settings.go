@@ -286,6 +286,9 @@ func (s *Settings) Notify(ctx context.Context) (notify.Config, error) {
 	if cfg.Bark, err = s.bark(ctx); err != nil {
 		return cfg, err
 	}
+	if cfg.Apple, err = s.appleConfig(ctx); err != nil {
+		return cfg, err
+	}
 	for _, kind := range notify.WebhookKinds {
 		key, urlKey, secretKey := webhookKeys(kind)
 		var w notify.Webhook

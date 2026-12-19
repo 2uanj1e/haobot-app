@@ -12,6 +12,11 @@ struct AboutView: View {
                 FieldRow(label: "连接", value: connection)
                 FieldRow(label: "版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
             }
+            Section {
+                Text("来电和短信铃声来自开源项目 Bark（github.com/Finb/Bark），按 MIT 许可使用。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
             if store.hasLoadedEvents {
                 Section("最近的记录") {
                     ForEach(store.events) { event in

@@ -223,6 +223,77 @@ extension TestSocket {
         #expect(link.notice == nil)
     }
 
+    // A call that ends at home closes its audio a moment before the live
+    // status says so, and the retry is refused. The screen must not flash
+    // "网络不好" or "通话已变化" in between.
+    @Test func endedCallDoesNotFlashTrouble() async throws {
+        let first = TestSocket()
+        let attempts = Mutex(0)
+        let link = AudioLink(connect: {
+            guard attempts.withLock({ $0 += 1; return $0 }) == 1 else { throw audioRejection("generation")! }
+            return first
+        }, retry: [.zero], grace: .milliseconds(400))
+        defer { link.stop() }
+        link.start { _ in }
+        try await waitUntil { link.state == .open }
+        first.packet()
+        try await waitUntil { first.reads.withLock { $0 } == 2 }
+        first.fail()
+        try await waitUntil { link.state == .lost }
+        #expect(link.notice == "通话已变化，请确认当前通话")
+        #expect(!link.showsTrouble)
+        link.stop()
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(!link.showsTrouble)
+    }
+
+    @Test func troubleShowsOnceItLasts() async throws {
+        let first = TestSocket(), second = TestSocket()
+        let attempts = Mutex(0)
+        let link = AudioLink(connect: {
+            switch attempts.withLock({ $0 += 1; return $0 }) {
+            case 1: return first
+            case 2: throw URLError(.cannotConnectToHost)
+            default: return second
+            }
+        }, retry: [.zero], grace: .milliseconds(200))
+        defer { link.stop() }
+        link.start { _ in }
+        try await waitUntil { link.state == .open }
+        first.packet()
+        try await waitUntil { first.reads.withLock { $0 } == 2 }
+        let lastAudio = ContinuousClock.now
+        first.fail()
+        try await waitUntil { link.recovering }
+        #expect(!link.showsTrouble)
+        try await waitUntil { link.showsTrouble }
+        #expect(ContinuousClock.now - lastAudio >= .milliseconds(200))
+        #expect(link.state == .lost)
+        // Reconnecting by hand keeps the message until audio flows again.
+        link.reconnect()
+        try await waitUntil { link.state == .open }
+        #expect(link.showsTrouble)
+        second.packet()
+        try await waitUntil { !link.showsTrouble }
+        #expect(!link.recovering)
+    }
+
+    // Silence already lasted: no second wait before telling the caller.
+    @Test func silenceShowsAtOnce() async throws {
+        let dialer = Dialer(), socket = TestSocket()
+        let link = AudioLink(connect: dialer.connect, retry: [.seconds(30)], silence: .milliseconds(300),
+                             grace: .milliseconds(300))
+        defer { link.stop() }
+        dialer.succeed(socket)
+        link.start { _ in }
+        try await waitUntil { link.state == .open }
+        socket.packet()
+        try await waitUntil { link.recovering }
+        let noticed = ContinuousClock.now
+        try await waitUntil { link.showsTrouble }
+        #expect(ContinuousClock.now - noticed < .milliseconds(150))
+    }
+
     @Test func rejectionWireCodes() {
         #expect(audioRejection("generation") == .rejected("通话已变化，请确认当前通话"))
         #expect(audioRejection("stream") == .rejected("当前声音连接与接听时不一致"))

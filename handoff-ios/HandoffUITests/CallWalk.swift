@@ -90,6 +90,19 @@ nonisolated final class CallWalk: WalkCase {
         try checkCard("副号", in: app.scrollViews.containing(.staticText, identifier: "call.duration").firstMatch)
     }
 
+    // A call that ends goes straight to 通话结束. Its audio closes a moment
+    // before the status changes, which must not flash an audio problem.
+    private func endsQuietly(_ what: String) throws {
+        let ended = app.staticTexts["通话结束"].firstMatch
+        let problems = ["网络不好，正在重连声音…", "通话已变化，请确认当前通话", "声音断了，电话还没挂"]
+        let problem = app.staticTexts.matching(NSPredicate(format: "label IN %@", problems)).firstMatch
+        let deadline = Date.now.addingTimeInterval(10)
+        while !ended.exists {
+            if problem.exists { throw WalkIssue("「\(problem.label)」 flashed during \(what).") }
+            guard Date.now < deadline else { throw WalkIssue("Missing 通话结束 after \(what).") }
+        }
+    }
+
     func test01AnswerAndSendKey() throws {
         try prepare()
         try incoming()
@@ -118,7 +131,7 @@ nonisolated final class CallWalk: WalkCase {
         try openRow(button("key.1"), "DTMF 1")
         try control("call-dtmf")
         try modem("hangup", card: modemName)
-        try see(app.staticTexts["通话结束"].firstMatch, "remote hangup")
+        try endsQuietly("remote hangup")
     }
 
     func test02DeclineToAssistant() throws {
@@ -173,7 +186,7 @@ nonisolated final class CallWalk: WalkCase {
         try modem("answer", card: modemName)
         try activeCall()
         try openRow(button("挂断"), "end outgoing call")
-        try see(app.staticTexts["通话结束"].firstMatch, "local hangup")
+        try endsQuietly("local hangup")
         try tap("拨号盘")
         let number = app.staticTexts["dial.number"].firstMatch
         try wait("The dial pad should start empty.") { number.current?.label == "输入号码" }
@@ -229,7 +242,7 @@ nonisolated final class CallWalk: WalkCase {
         try see(app.staticTexts["call.duration"].firstMatch, "the live call after takeover")
         try control("call-taken")
         try openRow(button("挂断"), "end the taken-over call")
-        try see(app.staticTexts["通话结束"].firstMatch, "hangup after takeover")
+        try endsQuietly("hangup after takeover")
         try control("call-no-summary")
         try checkDetails("139 0000 0071", hasSummary: false)
     }

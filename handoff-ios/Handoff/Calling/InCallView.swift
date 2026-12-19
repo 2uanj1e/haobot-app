@@ -85,16 +85,20 @@ struct AudioStatus: View {
         Group {
             switch voice.link?.state {
             case .retrying, .open:
-                if voice.link?.recovering == true { Text("网络不好，正在重连声音…") }
-                else if let failure = voice.audioNotice {
+                if voice.link?.recovering == true {
+                    // A call that just ended drops its audio a moment before the screen changes.
+                    if voice.link?.showsTrouble == true { Text("网络不好，正在重连声音…") }
+                } else if let failure = voice.audioNotice {
                     Text(failure)
                     Button("重新打开声音") { voice.restartEngine() }.buttonStyle(.bordered)
                 } else if let failure = voice.failure { Text(failure) }
-            case .lost:
+            case .lost where voice.link?.showsTrouble == true:
                 Text(voice.link?.notice ?? "声音断了，电话还没挂")
                 Button("重新连接") { voice.link?.reconnect() }
                     .buttonStyle(.bordered)
                     .tint(.accentColor)
+            case .lost:
+                EmptyView()
             default:
                 if let failure = voice.failure { Text(failure) }
             }

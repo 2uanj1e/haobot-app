@@ -96,9 +96,19 @@ private final class LiveAudioSocket: AudioSocket {
 
 @MainActor @Observable public final class AudioLink {
     public enum State: Equatable, Sendable { case connecting, open, retrying, lost }
-    public private(set) var state: State = .connecting
+    public private(set) var state: State = .connecting {
+        didSet { if oldValue != state { troubleChanged() } }
+    }
     public private(set) var notice: String?
-    public private(set) var recovering = false
+    public private(set) var recovering = false {
+        didSet { if oldValue != recovering { troubleChanged() } }
+    }
+    /// Whether the call screen should say the audio is in trouble
+    /// (`recovering` or `.lost`). A call that ends at home closes its audio a
+    /// moment before the live status says so, and a retry is then refused;
+    /// that must not flash on screen. So trouble shows only once there has
+    /// been no audio for `grace`.
+    public private(set) var showsTrouble = false
     // An outgoing leg may be alerting without ringback PCM.
     public var expectsMedia = true {
         didSet { if oldValue != expectsMedia { lastPacket = .now } }
@@ -108,7 +118,9 @@ private final class LiveAudioSocket: AudioSocket {
     public nonisolated static let retrySchedule: [Duration] = [1, 2, 3, 4, 5, 5, 5, 5].map { .seconds($0) }
     private let retry: [Duration]
     private let silence: Duration
+    private let grace: Duration
     private let paths: (() -> AsyncStream<LivePath>)?
+    @ObservationIgnored private var reveal: Task<Void, Never>?
     @ObservationIgnored private var pathTask: Task<Void, Never>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     @ObservationIgnored private var lastPacket = ContinuousClock.now
@@ -120,23 +132,26 @@ private final class LiveAudioSocket: AudioSocket {
 
     public convenience init(connect: @escaping @Sendable () async throws -> any AudioSocket,
                             retry: [Duration] = AudioLink.retrySchedule, silence: Duration = .seconds(3),
-                            watchNetwork: Bool = false) {
+                            grace: Duration = .seconds(3), watchNetwork: Bool = false) {
         if watchNetwork {
-            self.init(connect: connect, retry: retry, silence: silence, paths: LivePath.updates)
+            self.init(connect: connect, retry: retry, silence: silence, grace: grace, paths: LivePath.updates)
         } else {
-            self.init(connect: connect, retry: retry, silence: silence, paths: nil)
+            self.init(connect: connect, retry: retry, silence: silence, grace: grace, paths: nil)
         }
     }
 
     init(connect: @escaping @Sendable () async throws -> any AudioSocket,
-         retry: [Duration], silence: Duration = .seconds(3), paths: (() -> AsyncStream<LivePath>)?) {
+         retry: [Duration], silence: Duration = .seconds(3), grace: Duration = .seconds(3),
+         paths: (() -> AsyncStream<LivePath>)?) {
         self.connect = connect
         self.retry = retry
         self.silence = silence
+        self.grace = grace
         self.paths = paths
     }
 
     deinit {
+        reveal?.cancel()
         watchdog?.cancel()
         pathTask?.cancel()
         reader?.cancel()
@@ -275,6 +290,27 @@ private final class LiveAudioSocket: AudioSocket {
     }
 
     public func send(_ frame: Data) { outbound?.yield(frame) }
+
+    private func troubleChanged() {
+        guard recovering || state == .lost else {
+            reveal?.cancel()
+            reveal = nil
+            showsTrouble = false
+            return
+        }
+        guard !showsTrouble, reveal == nil else { return }
+        let deadline = lastPacket + grace
+        guard deadline > .now else {
+            showsTrouble = true
+            return
+        }
+        reveal = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            reveal = nil
+            if recovering || state == .lost { showsTrouble = true }
+        }
+    }
 
     private func detach() {
         watchdog?.cancel()

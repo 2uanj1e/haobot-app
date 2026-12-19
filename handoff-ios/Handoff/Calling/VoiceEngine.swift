@@ -119,7 +119,8 @@ private nonisolated final class Capture: Sendable {
     private(set) var link: AudioLink?
     private(set) var failure: String?
     private let io = VoiceIO()
-    var audioNotice: String? { link?.notice ?? io.failure }
+    // The link's reason waits like its trouble does: a call ending at home refuses the retry.
+    var audioNotice: String? { (link?.showsTrouble == true ? link?.notice : nil) ?? io.failure }
     private var route = SpeakerRoute()
     var speaker: Bool { route.speaker }
     private var scope: CallScope?

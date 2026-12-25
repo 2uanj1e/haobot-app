@@ -4,6 +4,7 @@
 
 let ctx: AudioContext | null = null;
 let timer: number | undefined;
+let paused = false;
 
 function burst(c: AudioContext, at: number) {
   for (const [freq, offset] of [
@@ -23,7 +24,7 @@ function burst(c: AudioContext, at: number) {
   }
 }
 
-export function startRingtone() {
+export function startRingtone(intervalMs = 2500) {
   if (timer !== undefined) return;
   try {
     ctx = new AudioContext();
@@ -31,18 +32,35 @@ export function startRingtone() {
     return;
   }
   const ring = () => {
-    if (!ctx) return;
+    if (!ctx || paused) return;
     const t = ctx.currentTime + 0.05;
     burst(ctx, t);
     burst(ctx, t + 0.4);
   };
   ring();
-  timer = window.setInterval(ring, 2500);
+  timer = window.setInterval(ring, intervalMs);
 }
 
 export function stopRingtone() {
   if (timer !== undefined) window.clearInterval(timer);
   timer = undefined;
+  paused = false;
   ctx?.close().catch(() => {});
   ctx = null;
+}
+
+// Keep the current reminder alive but leave the short local replay audible.
+// If the call ends while replaying, do not restart its ringtone.
+export function pauseRingtone(): () => void {
+  const current = ctx;
+  if (current) {
+    paused = true;
+    current.suspend().catch(() => {});
+  }
+  return () => {
+    if (current && current === ctx) {
+      paused = false;
+      current.resume().catch(() => {});
+    }
+  };
 }

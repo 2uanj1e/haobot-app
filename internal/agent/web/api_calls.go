@@ -22,19 +22,23 @@ import (
 )
 
 type callJSON struct {
-	Generation string `json:"generation"`
-	Operation  string `json:"operation,omitempty"`
-	Silent     bool   `json:"silent"`
-	owner      int64
-	ID         int        `json:"id"`
-	Incoming   bool       `json:"incoming"`
-	State      string     `json:"state"` // active, held, dialing, alerting, incoming, waiting
-	Number     string     `json:"number"`
-	StartedAt  time.Time  `json:"startedAt"`
-	AnsweredAt *time.Time `json:"answeredAt"`
-	RecordID   int64      `json:"recordId"`
-	Codec      string     `json:"codec,omitempty"` // as in callRecordJSON
-	Rate       int        `json:"rate,omitempty"`
+	QueueRevision int                 `json:"queueRevision"`
+	QueueFeatures bool                `json:"queueFeatures,omitempty"`
+	Queue         *service.QueueInfo  `json:"queue,omitempty"`
+	Redial        *service.RedialInfo `json:"redial,omitempty"`
+	Generation    string              `json:"generation"`
+	Operation     string              `json:"operation,omitempty"`
+	Silent        bool                `json:"silent"`
+	owner         int64
+	ID            int        `json:"id"`
+	Incoming      bool       `json:"incoming"`
+	State         string     `json:"state"` // active, held, dialing, alerting, incoming, waiting
+	Number        string     `json:"number"`
+	StartedAt     time.Time  `json:"startedAt"`
+	AnsweredAt    *time.Time `json:"answeredAt"`
+	RecordID      int64      `json:"recordId"`
+	Codec         string     `json:"codec,omitempty"` // as in callRecordJSON
+	Rate          int        `json:"rate,omitempty"`
 	caller
 }
 
@@ -63,6 +67,7 @@ func (s *Server) toCallsJSON(snap service.Snapshot) ([]callJSON, audioJSON) {
 		}
 		calls = append(calls, callJSON{
 			Generation: c.Generation, Operation: c.Operation, owner: c.Owner.Phone,
+			Redial: c.Redial, Queue: c.Queue, QueueFeatures: !c.Incoming, QueueRevision: c.QueueRevision,
 			ID: c.ID, Incoming: c.Incoming, State: state, Number: c.Number, StartedAt: c.StartedAt,
 			AnsweredAt: timePtr(c.AnsweredAt), RecordID: c.RecordID, Codec: c.Codec, Rate: c.Rate, caller: s.caller(c.Number),
 		})
@@ -196,6 +201,14 @@ func (s *Server) callRecording(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dial(w http.ResponseWriter, r *http.Request) {
+	s.placeCall(w, r, (*service.Service).Dial)
+}
+
+func (s *Server) redial(w http.ResponseWriter, r *http.Request) {
+	s.placeCall(w, r, (*service.Service).Redial)
+}
+
+func (s *Server) placeCall(w http.ResponseWriter, r *http.Request, dial func(*service.Service, context.Context, string) error) {
 	svc, found := s.device(w, r)
 	if !found {
 		return
@@ -206,7 +219,7 @@ func (s *Server) dial(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	if err := svc.Dial(r.Context(), req.To); err != nil {
+	if err := dial(svc, r.Context(), req.To); err != nil {
 		s.opError(w, err)
 		return
 	}
@@ -293,6 +306,43 @@ func (s *Server) callAction(action func(*service.Service, context.Context) error
 	}
 }
 
+func (s *Server) waitInQueue(w http.ResponseWriter, r *http.Request) {
+	svc, found := s.device(w, r)
+	if !found {
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+		service.QueueOptions
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "请选择开始等候或接手")
+		return
+	}
+	if err := svc.ConfigureQueue(r.Context(), *req.Enabled, req.QueueOptions); err != nil {
+		s.opError(w, err)
+		return
+	}
+	ok(w)
+}
+
+func (s *Server) queueReplay(w http.ResponseWriter, r *http.Request) {
+	svc, found := s.device(w, r)
+	if !found {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store, private")
+	replay, err := svc.ReplayQueue(r.Context())
+	if err != nil {
+		s.opError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, replay)
+}
+
 func (s *Server) dtmf(w http.ResponseWriter, r *http.Request) {
 	svc, found := s.device(w, r)
 	if !found {
@@ -372,6 +422,32 @@ func (s *Server) callAudio(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	// A silent busy line can leave a dead TCP connection looking like an
+	// attending caller. Ping only during automated outbound assistance.
+	go func() {
+		tick := time.NewTicker(3 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				for _, c := range svc.Snapshot().Calls {
+					if c.Queue == nil && (c.Redial == nil || !c.AnsweredAt.IsZero()) {
+						continue
+					}
+					probe, done := context.WithTimeout(ctx, 3*time.Second)
+					err := conn.Ping(probe)
+					done()
+					if err != nil {
+						cancel()
+						return
+					}
+					break
+				}
+			}
+		}
+	}()
 	_, packed := audioFormat(r.URL.Query())
 	go func() {
 		defer cancel()
@@ -435,6 +511,9 @@ func (s *Server) routeCalls(authed func(string, http.HandlerFunc)) {
 	authed("POST /api/calls/delete", s.deleteCalls)
 	authed("GET /api/calls/{id}/recording", s.callRecording)
 	authed("POST /api/devices/{id}/call/dial", s.dial)
+	authed("POST /api/devices/{id}/call/redial", s.redial)
+	authed("POST /api/devices/{id}/call/queue", s.waitInQueue)
+	authed("POST /api/devices/{id}/call/queue/replay", s.queueReplay)
 	authed("POST /api/devices/{id}/call/answer", s.answerCall)
 	authed("POST /api/devices/{id}/call/hold", s.holdCall)
 	authed("POST /api/devices/{id}/call/hangup", s.hangupCall)

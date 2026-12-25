@@ -13,6 +13,8 @@ struct DialPadView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .largeTitle) private var displaySize: CGFloat = 44
+    @AppStorage(QueuePreferences.enabled) private var localHints = true
+    @AppStorage(QueuePreferences.voicemail) private var checkVoicemail = true
     @AppStorage("lastCallCardID") private var lastID = ""
     @AppStorage("lastDialedNumber") private var lastNumber = ""
     @State private var selection: String?
@@ -93,14 +95,41 @@ struct DialPadView: View {
                 Text("粘贴的号码格式不正确").font(.callout).foregroundStyle(.secondary)
             } else if number.contains("*") || number.contains("#") || number.count(where: \.isNumber) > 20 {
                 Text("请输入 3 到 20 位数字，国际号码以 + 开头").font(.callout).foregroundStyle(.secondary)
+            } else if canRedial {
+                Group {
+                    if #available(iOS 26, *), localHints && checkVoicemail {
+                        Text("未接通或识别到语音信箱时继续重拨")
+                    } else {
+                        Text("自动重拨会一直拨到接通或手动停止")
+                    }
+                }
+                .font(.footnote).foregroundStyle(.secondary)
             }
         }
     }
 
+    private var canRedial: Bool {
+        guard model.canDial, callIssue(card) == nil, let to = dialNumber(from: number) else { return false }
+        return to.count(where: \.isNumber) >= 5
+    }
+
     private func dialControls(_ pad: PhoneKeyLayout) -> some View {
         HStack(spacing: pad.columnGap) {
-            Color.clear.frame(width: pad.diameter, height: pad.diameter)
-            DialButton(title: "拨号", diameter: pad.diameter, enabled: true, action: dial)
+            Button {
+                dial(redial: true)
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise").font(.title3.weight(.semibold))
+                    Text("自动重拨").font(.footnote.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
+                }
+                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                .frame(width: pad.diameter, height: pad.diameter)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("自动重拨")
+            .accessibilityHint("立即拨号，未接通时自动再拨，直到接通或手动停止。")
+            .disabled(!canRedial)
+            DialButton(title: "拨号", diameter: pad.diameter, enabled: true) { dial() }
                 .font(.system(size: pad.diameter * 0.4))
             DeleteKey(number: $number, diameter: pad.diameter)
         }
@@ -115,14 +144,14 @@ struct DialPadView: View {
         number = pasted
     }
 
-    private func dial() {
+    private func dial(redial: Bool = false) {
         if number.isEmpty {
             number = lastDialedNumber(in: library.calls, fallback: lastNumber) ?? ""
             return
         }
         guard model.canDial, let card, callIssue(card) == nil,
               let destination = dialNumber(from: number) else { return }
-        model.dial(destination, cardID: card.id)
+        model.dial(destination, cardID: card.id, redial: redial)
     }
 }
 

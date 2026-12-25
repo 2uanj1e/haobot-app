@@ -4,7 +4,18 @@ import SwiftUI
 struct InCallView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(QueuePreferences.enabled) private var hintsEnabled = true
+    @AppStorage(QueuePreferences.voicemail) private var checkVoicemail = true
+    @AppStorage(QueuePreferences.speakOnHuman) private var speakOnHuman = false
+    @AppStorage(QueuePreferences.language) private var language = QueuePreferences.defaultLanguage
     @State private var keyboard = false
+    @State private var showOptions = false
+    @State private var suggestionSession: UUID?
+    @State private var replay: QueueReplay?
+    @State private var replayFailed = false
+    @State private var replayRetry = 0
+    @State private var showAssetHint = false
     let center: CallCenter
     let voice: VoiceEngine
     let cardID: String
@@ -19,8 +30,175 @@ struct InCallView: View {
         }
     }
 
+    private struct HintTarget: Equatable {
+        let generation: String
+        let audio: ObjectIdentifier
+        let language: String
+        let voicemail: Bool
+        let offerKey: Bool
+    }
+
+    private var canOfferQueue: Bool {
+        guard isCurrent, let call, !call.incoming, call.state == "active", call.queue == nil, !center.queuePending,
+              center.waitingCall == nil, center.heldCall?.cardID != cardID, !center.switching,
+              !center.changingQueue, !center.continuingRedial, !model.isOffline, model.freshStatus,
+              voice.link?.state == .open, voice.connectedScope?.ownsQueueAudio(for: call) == true else { return false }
+        return true
+    }
+
+    private var hintTarget: HintTarget? {
+        guard #available(iOS 26, *), hintsEnabled, scenePhase == .active, !keyboard,
+              canOfferQueue, let call, let link = voice.link else { return nil }
+        return HintTarget(generation: call.generation, audio: ObjectIdentifier(link), language: language,
+                          voicemail: checkVoicemail && call.redial != nil, offerKey: call.queueFeatures == true)
+    }
+
+    private var canRetry: Bool {
+        guard let call, canOfferQueue, model.live?.link == .online else { return false }
+        return center.canContinueRedial(cardID: cardID, generation: call.generation)
+    }
+
+    private func mailboxCheck(for target: HintTarget, locale: Locale) -> VoicemailCheck? {
+        guard target.voicemail, let call, let answered = call.answeredAt,
+              VoicemailCheck.withinWindow(answered),
+              center.allowsVoicemailDetection(cardID: cardID, generation: target.generation) else { return nil }
+        let card = cardID
+        return VoicemailCheck(answered: answered, locale: locale) { [weak center, weak model, weak voice] decision in
+            guard let center, let model, let voice, let link = voice.link, link.state == .open,
+                  ObjectIdentifier(link) == target.audio else { return }
+            if decision == .retry {
+                model.continueRedial(center, cardID: card, generation: target.generation, automatic: true)
+            } else if decision == .protect {
+                center.protectFromVoicemail(generation: target.generation)
+            }
+        }
+    }
+
+    private var suggested: Bool {
+        guard let target = hintTarget else { return false }
+        return voice.queueSuggestion.shownFor == target.generation
+    }
+
+    private func updateHints(_ target: HintTarget?) {
+        guard #available(iOS 26, *), let target else {
+            voice.queueSuggestion.stop(ifCurrent: suggestionSession)
+            suggestionSession = nil
+            return
+        }
+        let locale = Locale(identifier: target.language)
+        let mailbox = mailboxCheck(for: target, locale: locale)
+        #if DEBUG && targetEnvironment(simulator)
+        let scripted = VoiceEngine.simulatedIO
+        let simulateKey = ProcessInfo.processInfo.environment["HANDOFF_WALK_QUEUE_KEY"] == "1"
+        let simulateWait = ProcessInfo.processInfo.environment["HANDOFF_WALK_QUEUE_CUE"] == "1"
+        let simulateMailbox = ProcessInfo.processInfo.environment["HANDOFF_WALK_VOICEMAIL"] == "1"
+        let replayAudio = ProcessInfo.processInfo.environment["HANDOFF_WALK_AUDIO_MAILBOX"] == "1"
+            || ProcessInfo.processInfo.environment["HANDOFF_WALK_LIVE_MUSIC"] == "1"
+        #endif
+        let monitor = voice.queueSuggestion
+        suggestionSession = monitor.start(generation: target.generation, voicemail: mailbox,
+                                          detectMusic: true, offerKey: target.offerKey) { [weak monitor] packets, onText in
+            #if DEBUG && targetEnvironment(simulator)
+            if scripted {
+                if replayAudio {
+                    // Exercise real downlink matching without a language asset or a scripted transcript.
+                    await monitor?.speechAvailable(false, for: target.generation)
+                    return
+                }
+                if simulateMailbox {
+                    try await Task.sleep(for: .seconds(4))
+                    await onText("您的来电已转接至语音信箱，请在提示音后留言。")
+                    return
+                }
+                if simulateKey {
+                    try await Task.sleep(for: .seconds(3))
+                    await monitor?.offerFinal("如需继续等待，请按七。", for: target.generation)
+                    return
+                }
+                await onText("你等我一下，我去拿东西。")
+                if simulateWait {
+                    try await Task.sleep(for: .seconds(4))
+                    await onText("当前所有坐席均忙，您前面还有三位正在排队。")
+                }
+                return
+            }
+            #endif
+            try await QueueSpeech.run(locale: locale, packets: packets, finalOnly: mailbox != nil,
+                                      onStatus: { [weak monitor] status in
+                guard !Task.isCancelled else { return }
+                let running = status == .listening || status == .heardSpeech
+                await monitor?.speechAvailable(running, for: target.generation)
+            }, onFinal: { [weak monitor] text in
+                guard !Task.isCancelled, target.offerKey else { return }
+                if let text {
+                    await monitor?.offerFinal(text, for: target.generation)
+                } else { await monitor?.clearOffer() }
+            }, onText: onText)
+        } classify: { text in
+            await QueueIntent.suggestsWaiting(text, locale: locale)
+        }
+    }
+
+    private var assetMissing: Bool {
+        hintTarget != nil && voice.queueSuggestion.speechUnavailable
+    }
+
+    private var cloudDetail: String {
+        if call?.queueFeatures == true && speakOnHuman { return "千问识别可能收费，接通后会请客服稍等" }
+        return "千问识别对方语音，可能收费"
+    }
+
+    private func startQueue(_ generation: String, offer: QueueKeyOffer? = nil) {
+        guard canOfferQueue, generation == call?.generation else { return }
+        if let offer, !voice.queueSuggestion.consume(offer, for: generation) {
+            model.showToast("按键提示已过期，请根据当前语音操作")
+            return
+        }
+        voice.queueSuggestion.dismiss(generation)
+        _ = center.beginQueue(true, cardID: cardID, generation: generation,
+                              speakOnHuman: speakOnHuman, initialKey: offer)
+    }
+
+    private struct ReplayTarget: Equatable {
+        let generation: String
+        let attempt: Int
+    }
+
+    private var replayTarget: ReplayTarget? {
+        guard isCurrent, let call, call.state == "active", call.queue?.canReplay == true,
+              call.queue?.needsOwner == true, scenePhase == .active, center.waitingCall == nil,
+              !center.changingQueue, !center.switching, !model.isOffline, model.freshStatus,
+              voice.link?.state == .open else { return nil }
+        return ReplayTarget(generation: call.generation, attempt: replayRetry)
+    }
+
+    private func discardReplay() {
+        voice.stopQueueReplay()
+        replay = nil
+        replayFailed = false
+    }
+
+    private func takeBack(_ generation: String) {
+        guard isCurrent, generation == call?.generation else { return }
+        discardReplay()
+        _ = center.beginQueue(false, cardID: cardID, generation: generation)
+    }
+
+    private func loadReplay(_ target: ReplayTarget?) async {
+        discardReplay()
+        guard let target, !Task.isCancelled else { return }
+        do {
+            let result = try await center.queueReplay(cardID: cardID, generation: target.generation)
+            guard target == replayTarget, !Task.isCancelled else { return }
+            replay = result
+        } catch {
+            if target == replayTarget, !Task.isCancelled { replayFailed = true }
+        }
+    }
+
     var body: some View {
         let large = typeSize.isAccessibilitySize
+        let reserveReplay = call?.queue?.needsOwner == true && call?.queue?.canReplay == true
         VStack(spacing: 0) {
             CallMinimizeButton(title: "收起") { model.callPage = nil }
                 .foregroundStyle(.secondary)
@@ -31,7 +209,7 @@ struct InCallView: View {
 
             if let waiting = center.waitingCall {
                 waitingActiveStrip(waiting)
-                CallScroll(alignment: .top) { _ in
+                CallScroll { _ in
                     waitingBody(waiting, large: large)
                 }
                 waitingDock(waiting, large: large)
@@ -40,10 +218,44 @@ struct InCallView: View {
                     .padding(.bottom, large ? 12 : 34)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                CallScroll(alignment: .top) { size in
-                    VStack(spacing: keyboard ? 14 : (large ? 10 : 18)) {
-                        activeHeader(large: large)
+                CallScroll(alignment: keyboard ? .top : .center) { size in
+                    VStack(spacing: keyboard ? 10 : (large ? 12 : 20)) {
+                        activeHeader(large: large, height: size.height)
+                            .frame(minHeight: keyboard || large || reserveReplay ? 0 : size.height * 0.59)
                         AudioStatus(voice: voice)
+                        if !keyboard, let call, !call.incoming, call.state == "active",
+                           call.queue != nil || center.queuePending || suggested {
+                            queueControls(call)
+                        } else if !keyboard, let call, canRetry {
+                            VStack(spacing: 8) {
+                                if center.allowsVoicemailDetection(cardID: cardID, generation: call.generation),
+                                   let detection = voice.queueSuggestion.detection {
+                                    Label(detection == .matchingAudio ? "本机仅比对已知信箱播报" : "本机正在识别语音信箱",
+                                          systemImage: "waveform")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityIdentifier("call.mailbox.checking")
+                                }
+                                Button {
+                                    guard isCurrent else { return }
+                                    model.continueRedial(center, cardID: cardID, generation: call.generation, automatic: false)
+                                } label: {
+                                    Label("挂断并继续重拨", systemImage: "arrow.clockwise")
+                                        .font(.body.weight(.medium))
+                                        .frame(minHeight: 34)
+                                        .padding(.horizontal, 6)
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .accessibilityIdentifier("call.retryConnected")
+                            }
+                        } else if center.continuingRedial {
+                            ProgressView("正在挂断并继续重拨…")
+                        }
+                        if showAssetHint && assetMissing && !suggested && !canRetry {
+                            Text("本机语音资源未就绪。仍可检测等待音乐或从「更多」手动开启。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         if keyboard {
                             let pad = PhoneKeyLayout(size: size, accessibility: large, inCall: true)
                             PhoneKeys(pad: pad) { key in
@@ -51,12 +263,12 @@ struct InCallView: View {
                                 voice.playKey(key)
                                 _ = center.sendDigits(key)
                             }
-                            .disabled(model.isOffline || call == nil || call?.state == "held")
+                            .disabled(model.isOffline || call?.state != "active" || call?.queue != nil || center.queuePending || center.changingQueue)
                             .padding(.top, 4)
                         }
                     }
-                    .padding(.top, keyboard ? 6 : (large ? 10 : 32))
-                    .padding(.bottom, 8)
+                    .padding(.top, keyboard ? 6 : 8)
+                    .padding(.bottom, keyboard || large || reserveReplay ? 8 : min(48, size.height * 0.085))
                 }
                 if keyboard {
                     keypadFooter(large: large)
@@ -65,6 +277,7 @@ struct InCallView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     controlGrid(large: large)
+                        .frame(maxWidth: 362)
                         .padding(.horizontal, 24)
                         .padding(.top, 12)
                         .padding(.bottom, large ? 12 : 34)
@@ -73,18 +286,61 @@ struct InCallView: View {
             }
         }
         .multilineTextAlignment(.center)
+        .onChange(of: call?.queue != nil) {
+            if let call, call.queue != nil {
+                keyboard = false
+                voice.queueSuggestion.dismiss(call.generation)
+            }
+        }
+        .task(id: replayTarget) { await loadReplay(replayTarget) }
+        .task(id: assetMissing) {
+            showAssetHint = assetMissing
+            guard showAssetHint else { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            showAssetHint = false
+        }
+        .onChange(of: hintTarget, initial: true) { old, target in
+            if let old, old != target { center.protectFromVoicemail(generation: old.generation) }
+            updateHints(target)
+        }
+        .onChange(of: call?.generation) { showOptions = false }
+        .onChange(of: center.heldCall?.call.generation) { showOptions = false }
+        .onDisappear {
+            discardReplay()
+            if let call { center.protectFromVoicemail(generation: call.generation) }
+            voice.queueSuggestion.stop(ifCurrent: suggestionSession)
+        }
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
     }
 
     @ViewBuilder
-    private func activeHeader(large: Bool) -> some View {
+    private func activeHeader(large: Bool, height: CGFloat) -> some View {
         let name = model.names.name(number, server: call?.name)
         let phone = phoneText(number)
-        let compact = keyboard || large
-        VStack(spacing: compact ? 4 : 6) {
+        let compact = keyboard || large || (call?.queue?.needsOwner == true && call?.queue?.canReplay == true)
+        let noName = name == phone
+        VStack(spacing: compact ? 6 : 10) {
+            if !compact && height >= 260 {
+                CallPortrait(name: name, number: number, path: call?.avatar, size: min(116, max(74, height * 0.25)))
+                    .padding(.bottom, 10)
+            }
+            Text(verbatim: name)
+                .font(large ? .title2.weight(.semibold) :
+                        .system(size: keyboard ? 26 : (noName ? 36 : 40), weight: noName ? .medium : .semibold))
+                .lineLimit(noName ? 1 : 2)
+                .minimumScaleFactor(0.58)
+                .accessibilityAddTraits(.isHeader)
+            if !noName {
+                Text(verbatim: phone)
+                    .font(keyboard ? .footnote : .body)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
             HStack(spacing: 6) {
                 if let tag = model.cardTag(for: cardID) {
                     CardName(tag: tag, dotSize: large ? 13 : 15)
+                        .fixedSize(horizontal: !large && tag.label.count <= 5, vertical: true)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(Text(verbatim: tag.label))
                         .accessibilityAddTraits(.isStaticText)
@@ -109,6 +365,8 @@ struct InCallView: View {
                             CallDuration(call: call)
                                 .accessibilityIdentifier("call.duration")
                         }
+                    } else if let progress = center.connectingRedial {
+                        RedialStatus(progress: progress, attempt: center.displayedRedialAttempt(progress.attempt))
                     } else {
                         Text("正在接通…")
                             .accessibilityIdentifier("call.connecting")
@@ -117,34 +375,31 @@ struct InCallView: View {
             }
             .font(large ? .subheadline.weight(.medium) : .system(size: 17, weight: .medium))
             .foregroundStyle(.secondary)
-
-            if !compact, let avatar = call?.avatar, !avatar.isEmpty {
-                AvatarView(name: name, path: avatar, size: 84)
-                    .padding(.vertical, 8)
-            }
-
-            Text(verbatim: name)
-                .font(large ? .title2.bold() : (keyboard ? .system(size: 28, weight: .bold) : .system(size: 40, weight: .bold)))
-                .tracking(compact ? -0.3 : -0.5)
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .minimumScaleFactor(0.75)
-                .accessibilityAddTraits(.isHeader)
-
-            if phoneText(name) != phone {
-                Text(verbatim: phone)
-                    .font(keyboard ? .subheadline : .system(size: 17))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .padding(.top, 2)
-            }
-
-            if let call {
-                LiveCallSound(call: call)
-                    .padding(.top, 2)
-            }
+            .frame(maxWidth: .infinity)
+            if let call { LiveCallSound(call: call) }
         }
+        .frame(maxWidth: .infinity)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func queueControls(_ call: LiveCall) -> some View {
+        let cue = voice.queueSuggestion
+        return QueuePromptPanel(queue: call.queue, muted: center.muted || center.requestedMute,
+                                busy: center.changingQueue, pending: center.queuePending, music: cue.musicSuggested,
+                                cloudDetail: cloudDetail, initial: call.queueFeatures == true ? cue.keyOffer : nil,
+                                replay: replayTarget == nil ? nil : replay, replayFailed: replayFailed,
+                                playing: voice.replayPlaying, play: {
+            guard replayTarget?.generation == call.generation else { return }
+            if replayFailed { replayRetry += 1; return }
+            if voice.replayPlaying { voice.stopQueueReplay() }
+            else if let replay, !voice.playQueueReplay(replay) { model.showToast("回听暂不可用，请直接接手") }
+        }) { initial in
+            guard isCurrent else { return }
+            if call.queue != nil || center.queuePending { takeBack(call.generation) }
+            else { startQueue(call.generation, offer: initial) }
+        }
+        .disabled(model.isOffline || !model.freshStatus || center.switching)
+        .padding(.horizontal, 4)
     }
 
     private func waitingActiveStrip(_ waiting: CallCenter.WaitingCall) -> some View {
@@ -155,7 +410,7 @@ struct InCallView: View {
                     .fill(Color(uiColor: .systemGreen))
                     .frame(width: 7, height: 7)
                     .accessibilityHidden(true)
-                Text("正在通话 · \(activeName)")
+                Text(center.redialing ? "自动重拨 · \(activeName)" : "正在通话 · \(activeName)")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -178,6 +433,10 @@ struct InCallView: View {
                         .accessibilityIdentifier("call.card")
                 }
                 Spacer(minLength: 0)
+                if center.redialing {
+                    Button("停止重拨", role: .destructive) { if isCurrent { _ = center.endCall() } }
+                        .frame(minHeight: 44)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
@@ -203,8 +462,8 @@ struct InCallView: View {
             .font(large ? .subheadline.weight(.medium) : .system(size: 17, weight: .medium))
             .foregroundStyle(.secondary)
 
-            if !large, let avatar = waiting.call.avatar, !avatar.isEmpty {
-                AvatarView(name: waitingName, path: avatar, size: 84)
+            if !large {
+                CallPortrait(name: waitingName, number: waiting.call.number, path: waiting.call.avatar, size: 96)
                     .padding(.vertical, 8)
             }
 
@@ -227,90 +486,47 @@ struct InCallView: View {
             AudioStatus(voice: voice)
                 .padding(.top, 8)
         }
-        .padding(.top, large ? 16 : 36)
+        .padding(.vertical, 10)
         .fixedSize(horizontal: false, vertical: true)
     }
 
     private func heldBar(_ held: CallCenter.HeldCall) -> some View {
         let name = model.names.name(held.call.number, server: held.call.name)
-        return VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Button {
-                    model.swapCalls(center)
-                } label: {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("已保持 · \(name)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        if let cardName = model.callCardName(held.cardID) {
-                            Text(verbatim: cardName)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+        return HStack(spacing: 10) {
+            Button {
+                guard center.heldCall?.call.generation == held.call.generation else { return }
+                model.swapCalls(center)
+            } label: {
+                HStack(spacing: 12) {
+                    CallPortrait(name: name, number: held.call.number, path: held.call.avatar, size: 42)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("已保持 · \(name)").font(.body.weight(.medium)).lineLimit(1)
+                        Text(model.callCardName(held.cardID).map { "\($0) · 点按切换" } ?? "点按切换")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(model.isOffline || center.switching)
-
-                heldSwapButton
-                    .disabled(model.isOffline || center.switching)
-
-                Button("挂断") {
-                    model.endHeld(center)
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(Color(uiColor: .systemRed))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color(uiColor: .systemRed).opacity(0.14), in: Capsule())
-                .disabled(model.isOffline || center.switching)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
-            Rectangle()
-                .fill(Color(uiColor: .separator))
-                .frame(height: 0.5)
-        }
-    }
-
-    @ViewBuilder
-    private var heldSwapButton: some View {
-        let label = Group {
-            if center.switching {
-                HStack(spacing: 5) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("切换中")
-                }
-            } else {
-                Text("切换")
-            }
-        }
-        if #available(iOS 26, *) {
+            .accessibilityHint("切换到这通电话")
             Button {
-                model.swapCalls(center)
+                guard center.heldCall?.call.generation == held.call.generation else { return }
+                model.endHeld(center)
             } label: {
-                label
+                Image(systemName: "phone.down.fill").font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(Color(.systemRed), in: Circle())
             }
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.primary)
-            .buttonStyle(.glass)
-            .controlSize(.small)
-        } else {
-            Button {
-                model.swapCalls(center)
-            } label: {
-                label
-            }
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            .accessibilityLabel("挂断已保持的通话")
         }
+        .buttonStyle(.plain)
+        .multilineTextAlignment(.leading)
+        .disabled(model.isOffline || center.switching)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .padding(.horizontal, 20)
     }
 
     @ViewBuilder
@@ -392,6 +608,7 @@ struct InCallView: View {
             }
             .buttonStyle(PhonePressStyle())
             .accessibilityLabel("保持并接听")
+            .disabled(center.redialing)
         }
         .disabled(model.isOffline)
 
@@ -431,17 +648,18 @@ struct InCallView: View {
 
     @ViewBuilder
     private func controlGrid(large: Bool) -> some View {
-        let grid = Grid(horizontalSpacing: large ? 14 : 24, verticalSpacing: large ? 12 : 18) {
+        let grid = Grid(horizontalSpacing: large ? 14 : 20, verticalSpacing: large ? 12 : 22) {
             GridRow {
-                PhoneControlButton(title: "静音", icon: "mic.slash.fill", selected: center.muted) {
+                PhoneControlButton(title: "静音", icon: "mic.slash.fill", selected: center.muted || call?.queue != nil || center.queuePending) {
                     center.setMuted(!center.requestedMute)
                 }
-                .disabled(voice.link == nil || call?.state == "held")
+                .disabled(voice.link == nil || call?.state == "held" || call?.queue != nil || center.queuePending || center.changingQueue)
 
                 PhoneControlButton(title: "拨号键盘", icon: "circle.grid.3x3.fill") {
+                    if let call { center.protectFromVoicemail(generation: call.generation) }
                     keyboard = true
                 }
-                .disabled(call == nil || call?.state == "held")
+                .disabled(call?.state != "active" || call?.queue != nil || center.queuePending || center.changingQueue)
 
                 PhoneControlButton(title: "免提", icon: "speaker.wave.3.fill", selected: voice.speaker) {
                     voice.toggleSpeaker()
@@ -454,15 +672,12 @@ struct InCallView: View {
                 }
                 .disabled(model.isOffline || call == nil || center.switching)
 
-                PhoneControlButton(title: "挂断", icon: "phone.down.fill", color: Color(.systemRed)) {
+                PhoneControlButton(title: (center.redialing || center.continuingRedial) ? "停止重拨" : "挂断", icon: "phone.down.fill", color: Color(.systemRed)) {
                     if isCurrent { _ = center.endCall() }
                 }
-                .disabled(model.isOffline)
+                .disabled(model.isOffline && !center.redialing && !center.continuingRedial)
 
-                PhoneControlButton(title: center.switching ? "切换中…" : "切换", icon: "arrow.left.arrow.right") {
-                    model.swapCalls(center)
-                }
-                .disabled(model.isOffline || center.heldCall == nil || center.switching)
+                moreActions(large: large)
             }
         }
 
@@ -473,6 +688,85 @@ struct InCallView: View {
         } else {
             grid
         }
+    }
+
+    private func moreActions(large: Bool) -> some View {
+        let held = center.heldCall
+        let canTakeBack = (call?.queue != nil || center.queuePending) && call?.state == "active"
+        let available = isCurrent && !model.isOffline && model.freshStatus && !center.switching &&
+            !center.changingQueue && (held != nil || canOfferQueue || canTakeBack)
+        return PhoneControlButton(title: "更多", icon: "ellipsis") {
+            if let call { center.protectFromVoicemail(generation: call.generation) }
+            showOptions = true
+        }
+        .accessibilityIdentifier("call.more")
+        .disabled(!available)
+        .onChange(of: available) { if !available { showOptions = false } }
+        .popover(isPresented: $showOptions, attachmentAnchor: .point(.top), arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 0) {
+                if let held {
+                    option("切换通话", icon: "arrow.left.arrow.right",
+                           detail: model.names.name(held.call.number, server: held.call.name)) {
+                        guard isCurrent, center.heldCall?.call.generation == held.call.generation,
+                              center.heldCall?.cardID == held.cardID else { return }
+                        model.swapCalls(center)
+                    }
+                }
+                if let call, canOfferQueue {
+                    if held != nil { Divider() }
+                    option("AI 帮我等", icon: "waveform", detail: cloudDetail) {
+                        startQueue(call.generation)
+                    }
+                    if suggested && canRetry {
+                        Divider()
+                        option("挂断并继续重拨", icon: "arrow.clockwise") {
+                            guard isCurrent else { return }
+                            model.continueRedial(center, cardID: cardID, generation: call.generation, automatic: false)
+                        }
+                    }
+                    if suggested {
+                        Divider()
+                        option("本次不再提示", icon: "bell.slash") {
+                            voice.queueSuggestion.dismiss(call.generation)
+                        }
+                    }
+                } else if let call, canTakeBack {
+                    if held != nil { Divider() }
+                    option("接手通话", icon: "phone.fill") {
+                        guard isCurrent else { return }
+                        takeBack(call.generation)
+                    }
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 6)
+            .frame(width: large ? 294 : 270)
+            .fixedSize(horizontal: false, vertical: true)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func option(_ title: String, icon: String, detail: String? = nil,
+                        action: @escaping () -> Void) -> some View {
+        Button {
+            showOptions = false
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon).frame(width: 24)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.body.weight(.medium))
+                    if let detail { Text(detail).font(.footnote).foregroundStyle(.secondary) }
+                }
+            }
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityHint(detail ?? "")
     }
 
     private func keypadFooter(large: Bool) -> some View {
@@ -499,6 +793,38 @@ private struct PhonePressStyle: ButtonStyle {
 }
 
 private struct PhoneControlButton: View {
+    let title: String
+    let icon: String
+    var color: Color?
+    var selected = false
+    var showTitle = true
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            PhoneControlLabel(title: title, icon: icon, color: color, selected: selected, showTitle: showTitle)
+        }
+        .buttonStyle(PhonePressStyle())
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct PhoneControlCaption: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.isEnabled) private var isEnabled
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(typeSize.isAccessibilitySize ? .caption : .footnote.weight(.medium))
+            .foregroundStyle(isEnabled ? Color.primary : Color(uiColor: .tertiaryLabel))
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+    }
+}
+
+private struct PhoneControlLabel: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.isEnabled) private var isEnabled
     let title: String
@@ -506,7 +832,6 @@ private struct PhoneControlButton: View {
     var color: Color?
     var selected = false
     var showTitle = true
-    let action: () -> Void
 
     var body: some View {
         let large = typeSize.isAccessibilitySize
@@ -517,23 +842,12 @@ private struct PhoneControlButton: View {
             if selected { return Color(uiColor: .systemBackground) }
             return .primary
         }()
-        Button(action: action) {
-            VStack(spacing: 7) {
-                circle(size: size, large: large, iconColor: iconColor)
-                if showTitle {
-                    Text(title)
-                        .font(large ? .caption : .footnote.weight(.medium))
-                        .foregroundStyle(isEnabled ? Color.primary : Color(uiColor: .tertiaryLabel))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
+        VStack(spacing: 7) {
+            circle(size: size, large: large, iconColor: iconColor)
+            if showTitle { PhoneControlCaption(title: title) }
         }
-        .buttonStyle(PhonePressStyle())
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -593,6 +907,23 @@ struct AudioStatus: View {
         }
         .foregroundStyle(Color.warningOrange)
         .font(.callout)
+    }
+}
+
+struct RedialStatus: View {
+    let progress: RedialProgress
+    let attempt: Int
+
+    var body: some View {
+        Group {
+            if progress.nextAt != nil {
+                Text("第 \(attempt) 次未接通，正在重拨…")
+            } else {
+                Text("自动重拨 · 第 \(attempt) 次")
+            }
+        }
+        .monospacedDigit()
+        .accessibilityIdentifier("call.redial")
     }
 }
 

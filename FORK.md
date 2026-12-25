@@ -119,6 +119,7 @@
 - 掉线与恢复提醒（`internal/agent/service/outage.go`、`internal/agent/notify/outage_note.go`、`cmd/haobot-agent/outage.go`、`NotifyRules.skipOutages`）。
 - 通话中来电呼叫等待 / 保持 / 切换通话（`internal/agent/service/call_waiting.go`、`POST /api/devices/{id}/call/hold`、`CallCenter.swift`、`SystemCalls.swift`、`CallKitBridge.swift`、`InCallView.swift`、`AssistantCallView.swift`、`CallBanner.swift`）；`main` 分支保留免费 Apple 账号架构，来电和等待提醒在 App 内显示与接听，不包含 PushKit/APNs。
 - iOS 设置页重整为「电话 / 通用」（新增 `RecordingSettingsView`、`ConnectionView`、`AdvancedView`、`LogView`），`dev/version.sh` 自动附加提交数版本号。
+- 外呼自动重拨与「AI 帮我等」（`internal/agent/service/{redial,queue,queue_audio}.go`、`internal/agent/assistant/queue*.go`、`ui/src/components/QueueHandoff.tsx`、`ui/src/lib/{outbound,queueReplay}.ts`、`handoff-ios/Handoff/Calling/{CallAppearance,QueueSpeech}.swift`、`handoff-ios/Handoff/Settings/QueueSuggestionSettings.swift`、`handoff-ios/HandoffKit/Sources/HandoffKit/{MailboxAnnouncement,Queue*,VoicemailIntent}.swift`）：支持忙线自动重拨、本机语音信箱检测、排队自动按键、端侧排队话术/音乐提示、人工接通提醒与开场白回听、可选固定普通话「请客服稍等」短句（`please_wait.s16le`），以及 `POST /api/devices/{id}/call/{redial,queue,queue/replay}` 接口。
 - 删除不再使用的 `internal/agent/assistant/resample.go`（改用 `internal/agent/pcm`）。
 
 上游 `TODO.md` 的「更多推送渠道」已列出 Bark。如果上游实现自己的 Bark 渠道，两边的 Bark 文件及 `KindBark` 定义也会冲突。上游「服务端 + iOS App」计划中的远程短信推送、来电上报和 CallKit 接听，与本分支的后续阶段重叠。

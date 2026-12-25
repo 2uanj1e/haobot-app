@@ -51,6 +51,9 @@ func (s *Service) allowed(ctx context.Context, t *trackedCall, state string) boo
 	case "assistant":
 		return t.byAI && t.aiStarted
 	case "owned":
+		if t.info.Redial != nil && t.info.AnsweredAt.IsZero() && !a.sameOwner(t.info.Owner) {
+			return false
+		}
 		return !t.byAI && (!t.info.Incoming || t.pickup || !t.info.AnsweredAt.IsZero()) && (a.Phone == 0 && t.info.Owner.Phone == 0 || a.sameOwner(t.info.Owner))
 	}
 	return false
@@ -88,7 +91,7 @@ func (s *Service) reserveDial(ctx context.Context, number string) (*pendingDial,
 			}
 			s.spent[k] = true
 		}
-		if s.calls.pending != nil || len(s.calls.tracked) != 0 {
+		if s.calls.pending != nil || s.calls.redial != nil || len(s.calls.tracked) != 0 {
 			return ErrCallBusy
 		}
 		s.calls.pending = d
@@ -120,6 +123,13 @@ func (s *Service) bindDial(t *trackedCall) {
 	if t.info.Number != "" && t.info.Number != d.number {
 		return
 	}
+	if p := s.calls.redial; p != nil {
+		t.info.Generation = p.call.Generation
+		t.info.Redial = p.call.Redial
+		if d.cancelOnArrival {
+			s.calls.redial = nil
+		}
+	}
 	t.cancelOnArrival = d.cancelOnArrival
 	t.info.Owner = d.target
 	t.info.Operation = d.target.Operation
@@ -143,6 +153,9 @@ func (s *Service) DialStatus(ctx context.Context) (string, error) {
 		if p := s.calls.pending; p != nil && p.target.Operation == a.Operation && a.sameOwner(p.target) {
 			state = "pending"
 		}
+		if p := s.calls.redial; p != nil && a.matches(p.call) && a.sameOwner(p.call.Owner) {
+			state = "placed"
+		}
 		for _, t := range s.calls.tracked {
 			if a.matches(t.info) && a.sameOwner(t.info.Owner) {
 				state = "placed"
@@ -164,6 +177,9 @@ func (s *Service) endTarget(ctx context.Context, m *modem.Modem) error {
 			s.spent = make(map[dialKey]bool)
 		}
 		s.spent[dialKey{a.Phone, a.Operation}] = true
+	}
+	if s.cancelRedial(ctx) {
+		return nil
 	}
 	if p := s.calls.pending; p != nil && (!scoped || a.Operation != "" && a.Operation == p.target.Operation && a.sameOwner(p.target)) {
 		p.cancel()

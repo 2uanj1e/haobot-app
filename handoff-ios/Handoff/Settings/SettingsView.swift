@@ -2,7 +2,7 @@ import HandoffKit
 import SwiftUI
 
 enum SettingsPage: Hashable {
-    case callRules, assistant, recordings, notifications, connection, advanced, about
+    case callRules, assistant, queueHints, recordings, notifications, connection, advanced, about
     case ringDelay, retention, log
     case text(AssistantTextField), limit(AssistantLimit), barkSound(BarkSoundKind)
 }
@@ -27,6 +27,7 @@ struct SettingsView: View {
                         .disabled(model.callRules == nil || (model.isOffline && model.callRules?.rules == nil))
                     remoteRow("AI 代接", icon: "waveform", color: .indigo, page: .assistant,
                               loaded: store.assistant != nil, value: store.assistant.map { $0.enabled ? "开" : "关" })
+                    link("排队提示", icon: "waveform.circle", color: .teal, page: .queueHints)
                     remoteRow("通话录音", icon: "record.circle", color: .orange, page: .recordings,
                               loaded: store.assistant != nil, value: store.assistant.map { RecordingSettingsView.label($0.record) })
                 } header: {
@@ -96,6 +97,7 @@ struct SettingsView: View {
     @ViewBuilder private func destination(_ page: SettingsPage) -> some View {
         switch page {
         case .assistant: AssistantSettingsView(store: store)
+        case .queueHints: QueueSuggestionSettings()
         case .recordings: RecordingSettingsView(store: store)
         case .retention: RecordingRetentionView(store: store)
         case .callRules:

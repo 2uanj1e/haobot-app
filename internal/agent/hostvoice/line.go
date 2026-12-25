@@ -609,6 +609,11 @@ func (l *line) Calls(context.Context) ([]modem.Call, error) {
 	return out, nil
 }
 
+func (l *line) CanRedial() bool {
+	ua := l.registered()
+	return ua != nil && ua.CanRedial()
+}
+
 func (l *line) Dial(ctx context.Context, number string) error {
 	ua := l.registered()
 	if ua == nil {
@@ -650,11 +655,15 @@ func (l *line) HoldCall(ctx context.Context, id int, held bool) error {
 }
 
 func (l *line) SendDTMF(ctx context.Context, key string) error {
+	return l.SendDTMFFor(ctx, 0, key)
+}
+
+func (l *line) SendDTMFFor(ctx context.Context, id int, key string) error {
 	ua := l.current()
 	if ua == nil {
 		return ims.ErrNoCall
 	}
-	return ua.SendDTMF(ctx, key)
+	return ua.SendDTMFFor(ctx, id, key)
 }
 
 // SendSMS sends one short message, given as its SMS-SUBMIT TPDU.

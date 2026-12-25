@@ -28,7 +28,7 @@ func (s *Server) guardCall(pattern string, next http.HandlerFunc) http.HandlerFu
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		a := callTarget(r)
-		dial := strings.HasSuffix(pattern, "/dial")
+		dial := strings.HasSuffix(pattern, "/dial") || strings.HasSuffix(pattern, "/redial")
 		byOperation := strings.HasSuffix(pattern, "/dial-status") || strings.HasSuffix(pattern, "/hangup") || strings.HasSuffix(pattern, "/audio")
 		if len(a.Operation) > 80 || len(a.Stream) > 80 || len(a.Generation) > 80 ||
 			(dial && a.Phone != 0 && a.Operation == "") ||

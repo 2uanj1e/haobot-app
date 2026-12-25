@@ -391,6 +391,10 @@ func (c *Core) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	logRequest(s, sip.INVITE, esp)
 	s.inviteURI = req.Recipient.String()
 	ok, signed, routed, busy := esp && s.registered, agreed(req, s), c.routed(req, s), len(s.calls) > 0
+	if s.busyInvites > 0 {
+		s.busyInvites--
+		busy = true
+	}
 	c.mu.Unlock()
 	switch {
 	case !ok:
@@ -1101,6 +1105,19 @@ func (c *Core) cancel(call *simCall) {
 }
 
 // The test's side of calls.
+
+// BusyFor makes the next n outgoing calls from a registered device receive
+// Busy Here, before they can start ringing.
+func (c *Core) BusyFor(number string, n int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.byNumber(number)
+	if s == nil {
+		return ErrNoCall
+	}
+	s.busyInvites = n
+	return nil
+}
 
 func (c *Core) currentCall(number string) *simCall {
 	c.mu.Lock()

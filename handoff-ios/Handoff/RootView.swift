@@ -116,6 +116,14 @@ private struct AppShell: View {
             case let .assistant(cardID, call, ai):
                 AssistantCallView(center: center, voice: voice, cardID: cardID, call: call, ai: ai)
                     .id(call.recordId)
+            case .ended where center.continuingRedial, .idle where center.continuingRedial:
+                VStack(spacing: 18) {
+                    ProgressView("正在确认上一通已挂断…")
+                    Button("停止重拨", role: .destructive) { center.cancelContinuedRedial() }
+                        .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
             case let .ended(message) where model.callPage == .assistant:
                 Text(model.endMessage(message))
                     .font(.title2.weight(.semibold))

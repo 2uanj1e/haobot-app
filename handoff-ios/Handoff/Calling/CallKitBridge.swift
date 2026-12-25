@@ -184,6 +184,7 @@ import UIKit
     }
 
     func providerDidReset(_ provider: CXProvider) {
+        center.cancelContinuedRedial()
         let removed = calls
         calls.removeAll()
         latestStartID = nil
@@ -254,6 +255,7 @@ import UIKit
     }
 
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        center.cancelContinuedRedial()
         let id = action.callUUID
         guard owns(id) else { action.fail(); return }
         let result: Task<Bool, Never>

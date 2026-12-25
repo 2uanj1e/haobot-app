@@ -96,6 +96,39 @@ public struct Card: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct RedialProgress: Decodable, Sendable, Equatable {
+    public let attempt: Int
+    public let nextAt: Date?
+
+    private enum CodingKeys: CodingKey { case attempt, nextAt }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        attempt = try fields.required(.attempt)
+        nextAt = try fields.optionalDate(.nextAt)
+    }
+}
+
+public struct CallQueue: Decodable, Sendable, Equatable {
+    public let state: String
+    public let presses: Int
+    public let lastKey: String?
+    public let canReplay: Bool?
+    public let greeting: String?
+
+    public var needsOwner: Bool { state != "starting" && state != "waiting" }
+
+    public var title: String {
+        switch state {
+        case "starting": "正在连接语音识别…"
+        case "waiting": "AI 正在帮你排队"
+        case "human": "可能已接通人工客服，请接手"
+        case "error": "语音识别中断，请接手"
+        default: "需要你接手通话"
+        }
+    }
+}
+
 public struct LiveCall: Decodable, Sendable, Equatable, Identifiable {
     public let id: Int, incoming: Bool, state: String, number: String
     public let generation: String, operation: String?
@@ -103,10 +136,14 @@ public struct LiveCall: Decodable, Sendable, Equatable, Identifiable {
     public let startedAt: Date?, answeredAt: Date?, recordId: Int
     public let name: String?, nameSource: String?, avatar: String?
     public let codec: String?, rate: Int?
+    public let redial: RedialProgress?
+    public let queue: CallQueue?
+    public let queueFeatures: Bool?
+    public let queueRevision: Int
 
     private enum CodingKeys: CodingKey {
         case generation, operation, silent, id, incoming, state, number, startedAt, answeredAt, recordId, name, nameSource, avatar
-        case codec, rate
+        case codec, rate, redial, queue, queueFeatures, queueRevision
     }
 
     public init(from decoder: Decoder) throws {
@@ -126,6 +163,10 @@ public struct LiveCall: Decodable, Sendable, Equatable, Identifiable {
         avatar = try fields.optional(.avatar)
         codec = try fields.optional(.codec)
         rate = try fields.optional(.rate)
+        redial = try fields.optional(.redial)
+        queue = try fields.optional(.queue)
+        queueFeatures = try fields.optional(.queueFeatures)
+        queueRevision = try fields.value(.queueRevision, default: 0)
     }
 
     var connected: Bool { answeredAt != nil || state == "active" || state == "held" }

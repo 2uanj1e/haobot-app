@@ -30,15 +30,24 @@ struct CallBanner: View {
                 case let .elsewhere(id, _):
                     strip { Text("\(model.callCardName(id) ?? "")在网页上通话中") }
                 case .connecting:
-                    reopen { Text("正在接通…") }
-                case let .active(_, call):
                     reopen {
-                        HStack(spacing: 6) {
-                            CallDuration(call: call, prefix: call.state == "held" ? "保持中 " : "通话中 ")
-                            if let held = center.heldCall {
-                                Text("· 保持：\(model.names.name(held.call.number, server: held.call.name))")
-                                    .lineLimit(1)
-                                    .foregroundStyle(.secondary)
+                        if let progress = center.connectingRedial { RedialStatus(progress: progress, attempt: center.displayedRedialAttempt(progress.attempt)) }
+                        else { Text("正在接通…") }
+                    }
+                case let .active(_, call):
+                    if call.state == "held" {
+                        reopen { Text("已保持") }
+                    } else if let queue = call.queue {
+                        reopen { Text(queue.title) }
+                    } else {
+                        reopen {
+                            HStack(spacing: 6) {
+                                CallDuration(call: call, prefix: "通话中 ")
+                                if let held = center.heldCall {
+                                    Text("· 保持：\(model.names.name(held.call.number, server: held.call.name))")
+                                        .lineLimit(1)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }

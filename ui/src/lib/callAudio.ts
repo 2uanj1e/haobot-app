@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { LiveCall } from "./api";
 
 // CallAudio connects the browser's speaker and microphone to a device's call
 // audio over a WebSocket. One instance for the whole app: only one call can
@@ -10,7 +11,9 @@ export interface AudioSnapshot {
   phase: AudioPhase;
   deviceId: string;
   generation: string;
+  operation: string;
   muted: boolean;
+  queueBlocked: boolean;
   micOk: boolean; // false: listening only
   error: string;
   level: number; // 0..1 microphone level, for the meter
@@ -22,13 +25,26 @@ export interface AudioSnapshot {
   micInfo: string;
 }
 
-let state: AudioSnapshot = { phase: "idle", deviceId: "", generation: "", muted: false, micOk: false, error: "", level: 0, rx: 0, micSilent: false, micInfo: "" };
+// A held call can resume on a new socket. Keep the user's own mute choice
+// independent of the temporary queue gate until this generation ends.
+const mutes = new Map<string, { muted: boolean; queueBlocked: boolean }>();
+const openMic = { muted: false, queueBlocked: false };
+let state: AudioSnapshot = { phase: "idle", deviceId: "", generation: "", operation: "", ...openMic, micOk: false, error: "", level: 0, rx: 0, micSilent: false, micInfo: "" };
 let rx = 0;
 const listeners = new Set<() => void>();
 const set = (patch: Partial<AudioSnapshot>) => {
   state = { ...state, ...patch };
   listeners.forEach((l) => l());
 };
+
+function changeMute(generation: string, patch: Partial<typeof openMic>) {
+  if (!generation) return;
+  if (generation !== state.generation && !mutes.has(generation)) return;
+  const previous = mutes.get(generation) ?? { muted: state.muted, queueBlocked: state.queueBlocked };
+  const next = { ...previous, ...patch };
+  mutes.set(generation, next);
+  if (generation === state.generation) set({ ...next, level: 0, micSilent: false });
+}
 
 let ctx: AudioContext | null = null;
 let ws: WebSocket | null = null;
@@ -88,7 +104,8 @@ function speakOpus(socket: WebSocket, pcm: Int16Array<ArrayBuffer>) {
       output: (chunk) => {
         const packet = new Uint8Array(chunk.byteLength);
         chunk.copyTo(packet);
-        if (socket.readyState === WebSocket.OPEN) socket.send(packet);
+        // Encoding may have finished after muting or switching calls.
+        if (ws === socket && !state.muted && !state.queueBlocked && socket.readyState === WebSocket.OPEN) socket.send(packet);
       },
       error: (e) => console.warn("opus encoder", e),
     });
@@ -166,22 +183,28 @@ async function attachMic(socket: WebSocket) {
     sink.gain.value = 0;
     recorder.connect(sink).connect(captureCtx.destination);
     await captureCtx.resume();
+    if (ws !== socket) return;
     set({ micInfo: `${track?.label || "麦克风"} · ${micRate ?? "?"} Hz → ${captureCtx.sampleRate} Hz` });
     let peak = 0;
     let frames = 0;
     let quietFrames = 0;
     recorder.port.onmessage = (e) => {
+      if (ws !== socket) return;
+      if (state.muted || state.queueBlocked) {
+        quietFrames = peak = 0;
+        return;
+      }
       const pcm = new Int16Array(e.data);
       let framePeak = 0;
       for (let i = 0; i < pcm.length; i++) framePeak = Math.max(framePeak, Math.abs(pcm[i]) / 32768);
       peak = Math.max(peak, framePeak);
-      quietFrames = framePeak < silentPeak && !state.muted ? quietFrames + 1 : 0;
+      quietFrames = framePeak < silentPeak ? quietFrames + 1 : 0;
       if (++frames % 5 === 0) {
         // 200 frames = 4 s of nothing but silence.
-        set({ level: state.muted ? 0 : Math.min(1, peak * 2), micSilent: quietFrames >= 200 });
+        set({ level: Math.min(1, peak * 2), micSilent: quietFrames >= 200 });
         peak = 0;
       }
-      if (state.muted || socket.readyState !== WebSocket.OPEN) return;
+      if (socket.readyState !== WebSocket.OPEN) return;
       if (opus) speakOpus(socket, pcm);
       else socket.send(e.data);
     };
@@ -195,15 +218,28 @@ async function attachMic(socket: WebSocket) {
 export const callID = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
 export const pageStream = callID();
 export const callAudio = {
+  // The dial socket opens by operation. Bind it once and keep it through
+  // every retry, even when the gateway assigns a new call record.
+  syncCalls(calls: LiveCall[]) {
+    for (const id of mutes.keys()) {
+      if (!calls.some((c) => c.generation === id)) mutes.delete(id);
+    }
+    if (!state.operation || state.generation || state.phase === "idle") return;
+    const call = calls.find((c) => !c.incoming && c.operation === state.operation);
+    if (call) set({ generation: call.generation });
+  },
+
   // start must run inside a click handler: browsers only allow audio after a
   // user gesture.
   async start(deviceId: string, generation = "", listening = false, operation = "") {
     if (state.phase !== "idle" && state.phase !== "error" && state.deviceId === deviceId && state.generation === generation) return;
     callAudio.stop();
-    set({ phase: "connecting", deviceId, generation, error: "", muted: false, micOk: false, rx: 0, micSilent: false, micInfo: "" });
+    set({ phase: "connecting", deviceId, generation, operation, error: "", ...(mutes.get(generation) ?? openMic), micOk: false, rx: 0, micSilent: false, micInfo: "" });
+    let starting: AudioContext | null = null;
     try {
-      ctx = new AudioContext({ latencyHint: "interactive" });
+      ctx = starting = new AudioContext({ latencyHint: "interactive" });
       const [canOpus] = await Promise.all([opusWorks, ctx.audioWorklet.addModule("/pcm-worklet.js")]);
+      if (ctx !== starting) return;
       player = new AudioWorkletNode(ctx, "pcm-player", { outputChannelCount: [1] });
       player.connect(ctx.destination);
 
@@ -217,6 +253,7 @@ export const callAudio = {
       opus = false;
       spoken = 0;
       socket.onmessage = (e) => {
+        if (ws !== socket) return;
         if (typeof e.data === "string") {
           if (e.data === opusFormat && !opus) {
             opus = true;
@@ -239,10 +276,13 @@ export const callAudio = {
       // The speaker works as soon as the socket is open; the microphone
       // joins when the permission prompt is answered, so an unanswered
       // prompt never blocks hearing the other side.
-      socket.onopen = () => set({ phase: "live", error: state.micOk ? "" : "正在请求麦克风权限…" });
+      socket.onopen = () => {
+        if (ws === socket) set({ phase: "live", error: state.micOk ? "" : "正在请求麦克风权限…" });
+      };
       if (!listening) void attachMic(socket);
       await ctx.resume();
     } catch (e) {
+      if (ctx !== starting) return;
       callAudio.stop();
       set({ phase: "error", deviceId, error: `无法启动通话音频：${(e as Error).message}` });
     }
@@ -252,7 +292,16 @@ export const callAudio = {
     if (ws && !mic) void attachMic(ws);
   },
 
-  stop() {
+  stopRedial(operation?: string, generation?: string) {
+    if (state.generation && generation) {
+      if (state.generation === generation) callAudio.stop();
+    } else if (operation) {
+      callAudio.stop(operation);
+    }
+  },
+
+  stop(operation?: string) {
+    if (operation && operation !== state.operation) return;
     if (ws) {
       ws.onclose = null;
       ws.close();
@@ -270,11 +319,20 @@ export const callAudio = {
     micSource = null;
     player = null;
     recorder = null;
-    if (state.phase !== "idle") set({ phase: "idle", generation: "", level: 0, error: "" });
+    if (state.phase !== "idle") set({ phase: "idle", generation: "", operation: "", level: 0, error: "" });
   },
 
   setMuted(muted: boolean) {
-    set({ muted, level: muted ? 0 : state.level });
+    if (state.generation) changeMute(state.generation, { muted });
+    else set({ muted, level: 0, micSilent: false });
+  },
+
+  canReplay(generation: string) {
+    return !!generation && state.phase === "live" && state.generation === generation && state.queueBlocked;
+  },
+
+  setQueueBlocked(generation: string, queueBlocked: boolean) {
+    changeMute(generation, { queueBlocked });
   },
 };
 

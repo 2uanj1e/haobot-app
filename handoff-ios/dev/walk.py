@@ -430,8 +430,9 @@ def controls(part, sim, launcher, gateway_pid, appearance, variant=None):
 
     audio_record = None
     assistant_record = None
+    key_log_start = 0
     def call_check(path):
-        nonlocal assistant_record, audio_record
+        nonlocal assistant_record, audio_record, key_log_start
         signal_gateway(0)
         single = variant == "single-light"
         card_id = "866000000001001" if single else "866000000001002"
@@ -440,6 +441,8 @@ def controls(part, sim, launcher, gateway_pid, appearance, variant=None):
         if path == "/call-reset":
             reset_simulated_calls(single)
             assistant_record = None
+            # The owner's keypad and the simulated queue both press 1.
+            key_log_start = (ROOT / ".cache/sim-app/log").stat().st_size
         elif path == "/call-ready":
             expected = ["866000000001001"] if single else ["866000000001001", "866000000001002"]
             if sorted(c["id"] for c in admin("/api/status")["devices"]) != expected or len(admin("/api/app/devices")["items"]) != 1:
@@ -485,18 +488,29 @@ def controls(part, sim, launcher, gateway_pid, appearance, variant=None):
                     raise Problem("Media recovery replaced or ended the original call.")
                 return live["audio"]["listeners"] == wanted
             until("Audio listener count did not recover as expected.", 10, same_leg)
+        elif path == "/call-queue-initial":
+            until("No explicit first key or fixed greeting not armed.", 2.5, lambda: any(
+                (q := x.get("queue")) and q.get("lastKey") == "7" and q.get("presses") == 1 and q.get("greeting") == "armed"
+                for x in card()["calls"]))
+        elif path in ("/call-queue-silent", "/call-queue-speaking"):
+            expected = ("playing", "played") if path.endswith("speaking") else ("off", None)
+            until("Greeting state did not match the caller's choice.", 4, lambda: any(
+                (q := x.get("queue")) and q.get("greeting") in expected and q.get("canReplay")
+                for x in card()["calls"]))
         elif path == "/call-dtmf":
             log = ROOT / ".cache/sim-app/log"
+            def keys():
+                return log.read_bytes()[key_log_start:].decode(errors="replace").splitlines()
             module = ("sim0" if single else "sim1") + " AT+VTS=1"
             if HOST_VOICE:
                 expected = ("13800001001" if single else "13800001002") + " DTMF 1"
                 until("Missing key 1 at the simulated IMS core.", 6,
-                      lambda: log.read_text(errors="replace").splitlines().count(expected) == 1)
-                if module in log.read_text(errors="replace").splitlines():
+                      lambda: keys().count(expected) == 1)
+                if module in keys():
                     raise Problem("The key went to the module, not over host IMS.")
             else:
                 until("Missing AT+VTS=1 at the simulated modem.", 6,
-                      lambda: log.read_text(errors="replace").splitlines().count(module) == 1)
+                      lambda: keys().count(module) == 1)
         elif path == "/call-declined":
             until("The simulated assistant did not answer the declined call.", 20, lambda: card()["assistant"]["active"])
         elif path == "/call-automatic":
@@ -844,6 +858,10 @@ def main(parts):
 def test_selection(part):
     included = [PARTS[part]]
     skipped = set()
+    if part == "calls" and os.getenv("TEST_RUNNER_WALK_LIVE_MUSIC") != "1":
+        # Only an explicit local replay includes downlink music. No private
+        # recording is bundled with the app, tests, or default simulated line.
+        skipped.add("CallWalk/test19ReceivedMusic")
     if part == "single":
         included += ["SingleWalk", "BehaviourWalk/test14ForwardingOnAndOff"]
         skipped = {"PageWalk/" + name for name in SECONDARY_CASES}

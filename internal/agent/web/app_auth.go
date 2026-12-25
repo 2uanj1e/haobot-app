@@ -58,6 +58,9 @@ func bearerToken(r *http.Request) (string, bool) {
 
 var appRoutes = map[string]bool{
 	"POST /api/devices/{id}/call/dial-status":    true,
+	"POST /api/devices/{id}/call/queue/replay":   true,
+	"POST /api/devices/{id}/call/queue":          true,
+	"POST /api/devices/{id}/call/redial":         true,
 	"POST /api/devices/{id}/call/dial":           true,
 	"POST /api/devices/{id}/call/answer":         true,
 	"POST /api/devices/{id}/call/hold":           true,

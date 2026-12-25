@@ -10,8 +10,9 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const init: RequestInit = { method, headers: {}, credentials: "same-origin" };
+  if (signal) Object.assign(init, { signal, cache: "no-store", redirect: "error" });
   if (body !== undefined) {
     init.body = JSON.stringify(body);
     (init.headers as Record<string, string>)["Content-Type"] = "application/json";
@@ -36,6 +37,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
   get: <T>(path: string) => request<T>("GET", path),
   post: <T = { ok: boolean }>(path: string, body: unknown = {}) => request<T>("POST", path, body),
+  privatePost: <T>(path: string, signal: AbortSignal) => request<T>("POST", path, {}, signal),
   put: <T = { ok: boolean }>(path: string, body: unknown) => request<T>("PUT", path, body),
   patch: <T>(path: string, body: unknown) => request<T>("PATCH", path, body),
   del: <T = { ok: boolean }>(path: string) => request<T>("DELETE", path),
@@ -199,6 +201,17 @@ export interface CallSound {
 
 export interface LiveCall extends Named, CallSound {
   generation: string;
+  operation?: string;
+  redial?: { attempt: number; nextAt?: string };
+  queueFeatures?: boolean;
+  queueRevision?: number;
+  queue?: {
+    state: "starting" | "waiting" | "human" | "attention" | "error";
+    presses: number;
+    lastKey?: string;
+    canReplay?: boolean;
+    greeting?: "off" | "armed" | "playing" | "played" | "interrupted";
+  };
   silent: boolean;
   id: number;
   incoming: boolean;

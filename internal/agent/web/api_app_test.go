@@ -264,6 +264,9 @@ func TestPhoneRoutesExist(t *testing.T) {
 	want := []string{
 		"POST /api/devices/{id}/call/dial-status",
 		"POST /api/devices/{id}/call/dial",
+		"POST /api/devices/{id}/call/redial",
+		"POST /api/devices/{id}/call/queue",
+		"POST /api/devices/{id}/call/queue/replay",
 		"POST /api/devices/{id}/call/answer",
 		"POST /api/devices/{id}/call/hold",
 		"POST /api/devices/{id}/call/hangup",

@@ -1,7 +1,9 @@
+import AudioToolbox
 import HandoffKit
 import Observation
 import SwiftUI
 import UIKit
+import UserNotifications
 
 struct MessageRoute: Hashable {
     let conversation: Conversation.ID
@@ -30,6 +32,8 @@ struct MessageRoute: Hashable {
     @ObservationIgnored private var callKit: CallKitBridge?
     let recording = RecordingPlayback()
     private let ringer = Ringer()
+    @ObservationIgnored private var queueReminder: Task<Void, Never>?
+    @ObservationIgnored private var remindedGeneration: String?
     enum CallPage: Equatable {
         case dial(number: String = "", cardID: String? = nil)
         case phone, assistant
@@ -79,7 +83,10 @@ struct MessageRoute: Hashable {
 
     func updateLive(scenePhase: ScenePhase) {
         if scenePhase == .active { inBackground = false }
-        if scenePhase == .background { inBackground = true }
+        if scenePhase == .background {
+            inBackground = true
+            callCenter?.cancelContinuedRedial()
+        }
         if liveLibrary !== session.library {
             messageFilter = MessageFilter()
             messagesPath = []
@@ -90,7 +97,9 @@ struct MessageRoute: Hashable {
             showsComposer = false
             live?.stop()
             ringer.stop()
+            clearQueueReminder()
             recording.close()
+            callCenter?.cancelContinuedRedial()
             callKit?.invalidate()
             callKit = nil
             voice?.invalidate()
@@ -205,6 +214,62 @@ struct MessageRoute: Hashable {
         callKit?.apply(center.systemCalls.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall, switching: center.switching))
     }
 
+    private static let queueAlertID = "call-queue"
+
+    private static func postQueueAlert(_ title: String?) {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [queueAlertID])
+        center.removeDeliveredNotifications(withIdentifiers: [queueAlertID])
+        guard let title else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = "打开通话页并点「接手」。麦克风仍已关闭。"
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: queueAlertID, content: content, trigger: nil)) { @Sendable _ in }
+    }
+
+    private func clearQueueReminder() {
+        guard remindedGeneration != nil else { return }
+        remindedGeneration = nil
+        queueReminder?.cancel()
+        queueReminder = nil
+        voice?.stopQueueReplay()
+        Self.postQueueAlert(nil)
+    }
+
+    // This observer also runs with the sheet tucked away or the phone locked.
+    // A repeated status must not retrigger the alert.
+    private func updateQueueReminder(_ center: CallCenter) {
+        guard case let .active(_, call) = center.phase, call.state == "active",
+              let queue = call.queue, queue.needsOwner else {
+            clearQueueReminder()
+            return
+        }
+        guard remindedGeneration != call.generation else { return }
+        clearQueueReminder()
+        remindedGeneration = call.generation
+        callPage = .phone
+        guard !VoiceEngine.simulatedIO else { return }
+        queueReminder = Task { [weak center, weak voice] in
+            var lastNote: ContinuousClock.Instant?
+            while !Task.isCancelled {
+                guard case let .active(_, live) = center?.phase, live.generation == call.generation,
+                      live.state == "active", let alert = live.queue, alert.needsOwner else { return }
+                if center?.changingQueue == false && voice?.replayPlaying != true {
+                    voice?.playQueueAlert()
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                    if UIApplication.shared.applicationState != .active,
+                       lastNote.map({ $0.duration(to: .now) >= .seconds(15) }) ?? true {
+                        // Only the fixed status label may leave the call view.
+                        Self.postQueueAlert(alert.title)
+                        lastNote = .now
+                    }
+                }
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            }
+        }
+    }
+
     private func observeCall(_ center: CallCenter, previous: CallCenter.Phase) {
         let phase = center.phase
         withObservationTracking {
@@ -215,6 +280,7 @@ struct MessageRoute: Hashable {
             _ = center.phase
             _ = center.heldCall
             _ = center.waitingCall
+            _ = center.continuingRedial
             _ = center.switching
         } onChange: { [weak self, weak center] in
             Task { @MainActor in
@@ -224,6 +290,7 @@ struct MessageRoute: Hashable {
         }
         updateBackground()
         updateRinger()
+        updateQueueReminder(center)
         switch phase {
         case .active, .assistant: voice?.expectsMedia = true
         default: voice?.expectsMedia = false
@@ -247,10 +314,12 @@ struct MessageRoute: Hashable {
             if case .connecting = previous, center.notice != nil { callPage = .assistant }
             else if callPage != .assistant { callPage = nil }
         case .ended:
+            if center.continuingRedial { return }
             if case .ringing = previous { endedWhileHidden = callPage == nil }
             if case let .assistant(_, call, _) = previous { endedAssistantID = call.recordId }
             if callPage == .phone { callPage = nil }
         case .idle:
+            if center.continuingRedial { return }
             if case .dial = callPage { return }
             if case let .connecting(cardID, number) = previous, callPage == .phone, center.notice != nil {
                 // A rejected dial has no live record. Retain the original
@@ -285,10 +354,48 @@ struct MessageRoute: Hashable {
         }
     }
 
-    func dial(_ number: String, cardID: String) {
+    private func canResume(_ center: CallCenter, cardID: String) -> Bool {
+        guard center === callCenter, freshStatus, live?.link == .online,
+              !inBackground, callPage == .phone, !isPairing, !takingOver,
+              let card = session.library?.cards.first(where: { $0.id == cardID }),
+              card.state.tone == .good else { return false }
+        return !VoiceEngine.simulatedIO || session.serverAddress == "127.0.0.1:9191"
+    }
+
+    /// The running gateway already exposes both operations. Do not place a
+    /// new call until the original one has ended and CallKit has retired it.
+    func continueRedial(_ center: CallCenter, cardID: String, generation: String, automatic: Bool) {
+        guard canResume(center, cardID: cardID),
+              center.canContinueRedial(cardID: cardID, generation: generation),
+              !automatic || center.allowsVoicemailDetection(cardID: cardID, generation: generation) else { return }
+        Task { [weak self, weak center] in
+            guard let self, let center, canResume(center, cardID: cardID),
+                  case let .active(card, call) = center.phase, card == cardID, call.generation == generation,
+                  voice?.link?.state == .open, voice?.connectedScope?.ownsQueueAudio(for: call) == true else { return }
+            if automatic {
+                guard center.allowsVoicemailDetection(cardID: cardID, generation: generation),
+                      VoicemailCheck.withinWindow(call.answeredAt) else { return }
+            }
+            voice?.queueSuggestion.stop()
+            let started = await center.continueRedial(cardID: cardID, generation: generation, ready: {
+                self.canResume(center, cardID: cardID)
+            }, restart: { number, card in
+                self.feedSystemCalls(center)
+                self.dial(number, cardID: card, redial: true, continuation: true)
+            })
+            if !started, center === callCenter, let message = center.notice { showToast(message) }
+        }
+    }
+
+    func dial(_ number: String, cardID: String, redial: Bool = false, continuation: Bool = false) {
         guard canDial, !inBackground, let center = callCenter else { return }
-        let request = center.beginDial(number, cardID: cardID) {
+        let request = center.beginDial(number, cardID: cardID, redial: redial) {
             try await self.prepareCall(center)
+            if continuation {
+                guard self.canResume(center, cardID: cardID),
+                      self.session.library?.cards.allSatisfy({ $0.calls.isEmpty }) == true
+                else { throw CancellationError() }
+            }
             guard let card = self.session.library?.cards.first(where: { $0.id == cardID }) else {
                 throw APIError.rejected("没找到 SIM 卡")
             }
@@ -402,6 +509,7 @@ struct MessageRoute: Hashable {
                 self.observeLink(source)
             }
         }
+        if current != .online { callCenter?.cancelContinuedRedial() }
         offlineDelay?.cancel()
         guard case .offline(let since) = current else {
             link = current

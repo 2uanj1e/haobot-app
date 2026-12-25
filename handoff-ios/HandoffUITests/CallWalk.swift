@@ -6,12 +6,30 @@ nonisolated final class CallWalk: WalkCase {
     var modemName: String { single ? "sim0" : "sim1" }
 
     @MainActor override func prepare() throws {
+        try prepareCall(suggest: false)
+    }
+
+    @MainActor private func prepareCall(suggest: Bool, voicemail: Bool = false, initialKey: Bool = false, music: Bool = false) throws {
         guard environment("WALK_PART") == "calls",
               ["single-light", "dual-light", "dual-dark", "dual-large"].contains(variant) else {
             throw WalkIssue("This test requires the calls walk and its simulated gateway.")
         }
         try super.prepare()
         app.launchEnvironment["HANDOFF_CALL_WALK"] = "1"
+        if music {
+            let live = environment("WALK_LIVE_MUSIC") == "1"
+            app.launchEnvironment[live ? "HANDOFF_WALK_LIVE_MUSIC" : "HANDOFF_WALK_MUSIC"] = "1"
+        }
+        if initialKey {
+            app.launchEnvironment["HANDOFF_WALK_QUEUE_KEY"] = "1"
+        }
+        if voicemail {
+            let raw = environment("WALK_AUDIO_MAILBOX") == "1"
+            app.launchEnvironment[raw ? "HANDOFF_WALK_AUDIO_MAILBOX" : "HANDOFF_WALK_VOICEMAIL"] = "1"
+        }
+        if suggest {
+            app.launchEnvironment["HANDOFF_WALK_QUEUE_CUE"] = "1"
+        }
         if variant == "dual-large" { useLargestText() }
         // A still-ringing call can cover Home before connected() finds the
         // fixture. Clean up through the original host before launching.
@@ -403,7 +421,10 @@ nonisolated final class CallWalk: WalkCase {
         try control("call-waiting-held")
 
         // Swap back to 张师傅.
-        try openRow(button("切换"), "swap back to first call")
+        try tap("call.more")
+        try shot("more-swap-" + variant)
+        // iOS includes the held caller's name in the menu item's label.
+        try openRow(row("切换通话"), "swap from the call menu")
         try see(label("已保持 · 老王"), "held bar for second call", seconds: 12)
         try see(label("张师傅"), "active first caller")
         try control("call-waiting-swapped")
@@ -418,5 +439,210 @@ nonisolated final class CallWalk: WalkCase {
 
         try openRow(button("挂断"), "end auto-resumed call")
         try endsQuietly("local hangup after auto-resume")
+    }
+
+    func test12RedialAndWaitForHuman() throws {
+        try prepareCall(suggest: true)
+        try tab("通话")
+        try tap("拨号盘")
+        if !single { try selectSecondary() }
+        XCTAssertFalse(button("自动重拨").isEnabled)
+        for digit in "13900000000" { try openRow(button("key." + String(digit)), "on-screen digit") }
+        try openRow(button("自动重拨"), "start continuous redial")
+        try control("call-dialing")
+        try see(button("停止重拨"), "redial cancellation")
+        if environment("HOST_VOICE") == "1" {
+            // The IMS simulator's remote hangup sends 603 Decline, which
+            // must end the operation. Busy (486) is tested at the line level.
+            try modem("hangup", card: modemName)
+            try endsQuietly("remote rejection of an IMS redial")
+            try control("call-ready")
+            try tap("拨号盘")
+            try tap("拨号") // recall the previous number
+            try openRow(button("自动重拨"), "start again after explicit rejection")
+            try control("call-dialing")
+            try see(button("停止重拨"), "new redial cancellation")
+        } else {
+            // Module NO CARRIER does not identify a rejection.
+            try modem("hangup", card: modemName)
+            try see(label("第 2 次"), "next attempt without an extra tap", seconds: 18)
+        }
+        try shot("redial-" + variant)
+        try control("call-dialing")
+        try modem("answer", card: modemName)
+        try activeCall()
+        try see(button("call.more"), "more actions for a connected redial")
+        try see(button("AI 帮我等"), "local queue suggestion", seconds: 12)
+        try shot("queue-suggestion-" + variant)
+        try openRow(button("AI 帮我等"), "wait in the queue")
+        try see(button("接手"), "resume talking at any time")
+        try shot("queue-running-" + variant)
+        XCTAssertFalse(button("拨号键盘").isEnabled)
+        try control("call-dtmf")
+        try see(label("可能已接通人工客服"), "human detected", seconds: 14)
+        try see(label("这里是人工客服"), "the opening transcript")
+        try control("call-queue-silent")
+        try see(button("call.queue.replay"), "local audio replay")
+        try shot("queue-" + variant)
+        try openRow(button("call.queue.replay"), "play opening")
+        try see(label("停止回听"), "start replay playback")
+        try openRow(button("接手"), "take over once the human answers")
+        try wait("Taking over must restore the keypad.") { button("拨号键盘").isEnabled }
+        try control("call-connected")
+        try openRow(button("挂断"), "end an answered redial")
+        try endsQuietly("hangup after queue")
+    }
+
+    func test13ManualQueueInMore() throws {
+        try prepare()
+        try tab("通话")
+        try tap("拨号盘")
+        if !single { try selectSecondary() }
+        for digit in "13900000000" { try openRow(button("key." + String(digit)), "on-screen digit") }
+        try tap("拨号")
+        try control("call-dialing")
+        try modem("answer", card: modemName)
+        try activeCall()
+        try see(button("call.more"), "outgoing call actions")
+        XCTAssertFalse(button("call.retryConnected").exists)
+        XCTAssertFalse(button("AI 帮我等").exists)
+        try shot("ordinary-call-" + variant)
+        try tap("call.more")
+        try see(button("AI 帮我等"), "manual fallback")
+        try shot("more-queue-" + variant)
+        try tap("AI 帮我等")
+        try see(button("接手"), "manual wait started")
+        try tap("接手")
+        try wait("Manual takeover restores the keypad.") { button("拨号键盘").isEnabled }
+        XCTAssertFalse(button("AI 帮我等").exists)
+        try tap("挂断")
+        try endsQuietly("manual queue ended")
+    }
+
+    func test14QueueSuggestionSettings() throws {
+        try prepare()
+        try tab("设置")
+        try openRow(row("排队提示"), "local queue settings")
+        let toggle = app.switches["settings.localQueue"].firstMatch
+        try see(toggle, "local suggestions switch")
+        let language = label("语音识别语言")
+        try see(language, "language picker")
+        try shot("queue-settings-" + variant)
+        try tapSwitch(toggle, "本机识别排队提示")
+        try wait("Disabling local suggestions hides language setup.") { !language.exists }
+        try tapSwitch(toggle, "本机识别排队提示")
+        try see(language, "language picker after re-enabling")
+    }
+
+    private func connectRedial(voicemail: Bool) throws {
+        try prepareCall(suggest: false, voicemail: voicemail)
+        try tab("通话")
+        try tap("拨号盘")
+        if !single { try selectSecondary() }
+        for digit in "13900000000" { try openRow(button("key." + String(digit)), "dial redial fixture") }
+        try tap("自动重拨")
+        try control("call-dialing")
+        try modem("answer", card: modemName)
+        try activeCall()
+        try see(button("call.retryConnected"), "retry a connected redial")
+    }
+
+    func test15MailboxContinuesOnlyAutomaticDial() throws {
+        try connectRedial(voicemail: true)
+        try shot("voicemail-action-" + variant)
+        try control("call-dialing")
+        try see(label("第 2 次"), "the second attempt after a mailbox")
+        try shot("voicemail-retry-" + variant)
+        try tap("停止重拨")
+        try endsQuietly("Stop on the second attempt")
+        try control("call-ready")
+    }
+
+    func test16ManualContinueAfterAnswer() throws {
+        try connectRedial(voicemail: false)
+        try tap("call.retryConnected")
+        try control("call-dialing")
+        try see(label("第 2 次"), "manually restarted call")
+        try modem("answer", card: modemName)
+        try activeCall()
+        try openRow(button("拨号键盘"), "keypad protects this call")
+        try tap("收起键盘")
+        try tap("挂断")
+        try endsQuietly("End never restarts the call")
+        try control("call-ready")
+    }
+
+    func test17ConfirmQueueKeyAndGreeting() throws {
+        try prepareCall(suggest: false, initialKey: true)
+        try tab("设置")
+        try openRow(row("排队提示"), "local queue settings")
+        let toggle = app.switches["settings.queueGreeting"].firstMatch
+        try reveal(toggle, "greeting preference")
+        if (toggle.value as? String) != "1" { try tapSwitch(toggle, "接通后请客服稍等") }
+        try see(label("我是机主的电话助手"), "fixed greeting")
+        try reveal(label("不会代办业务"), "when the greeting is played")
+        try shot("queue-greeting-settings-" + variant)
+        try back()
+        try tab("通话")
+        try tap("拨号盘")
+        if !single { try selectSecondary() }
+        for digit in "13900000000" { try openRow(button("key." + String(digit)), "on-screen digit") }
+        try tap("拨号")
+        try control("call-dialing")
+        try modem("answer", card: modemName)
+        try activeCall()
+        try see(button("call.queue.firstKey"), "explicit offer for a single key")
+        try see(button("只等候"), "start without a first key")
+        try shot("queue-initial-" + variant)
+        try tap("call.queue.firstKey")
+        try control("call-queue-initial")
+        try see(label("这里是人工客服"), "local handoff transcript", seconds: 14)
+        try control("call-queue-speaking")
+        if !variant.hasSuffix("-large") { XCTAssertTrue(button("call.queue.replay").isHittable) }
+        try shot("queue-greeting-" + variant)
+        try openRow(button("接手"), "interrupt greeting")
+        try wait("The keypad did not return after greeting.") { button("拨号键盘").isEnabled }
+        try tap("挂断")
+        try endsQuietly("after interrupting the greeting")
+        try tab("设置")
+        try openRow(row("排队提示"), "settings after test")
+        try reveal(toggle, "greeting preference")
+        if (toggle.value as? String) == "1" { try tapSwitch(toggle, "restore greeting off") }
+    }
+
+    func test18LocalMusicOnlyOffersWaiting() throws {
+        try musicOffer(live: false)
+    }
+
+    func test19ReceivedMusic() throws {
+        try XCTSkipUnless(environment("WALK_LIVE_MUSIC") == "1", "Requires a local replay on a simulated line")
+        try musicOffer(live: true)
+    }
+
+    private func musicOffer(live: Bool) throws {
+        try prepareCall(suggest: false, music: true)
+        try tab("通话")
+        try tap("拨号盘")
+        if !single { try selectSecondary() }
+        for digit in "13900000000" { try openRow(button("key." + String(digit)), "dial local fixture") }
+        try tap("拨号")
+        try control("call-dialing")
+        try modem("answer", card: modemName)
+        try activeCall()
+        XCTAssertFalse(button("AI 帮我等").exists)
+        if live {
+            let menu = Date()
+            while Date().timeIntervalSince(menu) < 6 {
+                XCTAssertFalse(button("AI 帮我等").exists)
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+        }
+        try see(label("听到等候音乐"), "offer after several music windows", seconds: 26)
+        try see(button("AI 帮我等"), "local suggestion")
+        XCTAssertTrue(button("拨号键盘").isEnabled)
+        XCTAssertFalse(button("接手").exists)
+        try shot("queue-music-" + variant)
+        try tap("挂断")
+        try endsQuietly("never started cloud queue")
     }
 }

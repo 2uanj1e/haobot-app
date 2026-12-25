@@ -108,6 +108,8 @@ private nonisolated final class Capture: Sendable {
     private var route = SpeakerRoute()
     var speaker: Bool { route.speaker }
     private var scope: CallScope?
+    let queueSuggestion = QueueSuggestion()
+    private(set) var connectedScope: CallScope?
     var expectsMedia = false {
         didSet { link?.expectsMedia = expectsMedia }
     }
@@ -169,6 +171,9 @@ private nonisolated final class Capture: Sendable {
     private var engineID: Int { engine.map { ObjectIdentifier($0).hashValue } ?? 0 }
     @ObservationIgnored private var source: AVAudioSourceNode?
     @ObservationIgnored private var tones: AVAudioPlayerNode?
+    @ObservationIgnored private var replayPlayer: AVAudioPlayerNode?
+    @ObservationIgnored private var replayID = UUID()
+    private(set) var replayPlaying = false
     @ObservationIgnored private var playout: Playout?
     @ObservationIgnored private var capture: Capture?
     // We speak at the rate the gateway last spoke to us.
@@ -192,15 +197,24 @@ private nonisolated final class Capture: Sendable {
     }
 
     func start(cardID: String, mic: Bool) async throws {
+        try await start(cardID: cardID, mic: mic, initiallyMuted: false)
+    }
+
+    func startMuted(cardID: String) async throws {
+        try await start(cardID: cardID, mic: true, initiallyMuted: true)
+    }
+
+    private func start(cardID: String, mic: Bool, initiallyMuted: Bool) async throws {
         guard !invalidated else { throw CancellationError() }
         let keepSystem = systemSessionActive && !appSessionActive
         if link != nil { stop() }
         if keepSystem { systemSessionActive = true }
         try Task.checkCancellation()
-        microphone = mic ? .enabled : .listening
+        microphone = mic ? (initiallyMuted ? .muted : .enabled) : .listening
         guard let scope else { throw APIError.badData }
         let link = AudioLink(connect: AudioLink.live(api: api, cardID: cardID, call: scope), watchNetwork: true)
         self.link = link
+        connectedScope = scope
         link.expectsMedia = expectsMedia
         if !Self.simulatedIO {
             if !mic { try prepareAppCall() }
@@ -258,6 +272,7 @@ private nonisolated final class Capture: Sendable {
             capture?.encoder.use(rate)
         }
         playout?.receive(packet)
+        queueSuggestion.receive(packet)
     }
 
     private func configureSession() throws {
@@ -369,15 +384,17 @@ private nonisolated final class Capture: Sendable {
         let playout = Playout(rate: format.sampleRate)
         let source = AVAudioSourceNode(format: format, renderBlock: playout.render)
         let tones = AVAudioPlayerNode()
+        let replay = AVAudioPlayerNode()
         // Leave mainMixer -> output implicit so AVFAudio tracks the new route
         // on start. Only the upstream mono nodes and converters are rate-bound.
-        for node in [source, tones] as [AVAudioNode] {
+        for node in [source, tones, replay] as [AVAudioNode] {
             audio.attach(node)
             audio.connect(node, to: audio.mainMixerNode, format: format)
         }
         self.source = source
         self.playout = playout
         self.tones = tones
+        replayPlayer = replay
         if microphone == .enabled { try installTap() }
         audio.prepare()
         try audio.start()
@@ -473,6 +490,7 @@ private nonisolated final class Capture: Sendable {
     }
 
     func setMic(_ on: Bool) {
+        if on { stopQueueReplay() }
         let next: Microphone = on ? .enabled : .muted
         guard next != microphone, link != nil else { return }
         // Keep VP through mute and route changes. Only a confirmed takeover
@@ -491,14 +509,56 @@ private nonisolated final class Capture: Sendable {
         }
     }
 
+    /// Mix into the current receiver/headset path only. The uplink remains
+    /// blocked in the app and at the gateway throughout playback.
+    @discardableResult func playQueueReplay(_ replay: QueueReplay) -> Bool {
+        guard let audio = replay.audio, microphone == .muted, link?.state == .open else { return false }
+        stopQueueReplay()
+        if Self.simulatedIO { replayPlaying = true; return true }
+        guard let player = replayPlayer, engine?.isRunning == true else { return false }
+        let format = player.outputFormat(forBus: 0)
+        guard format.channelCount == 1, format.available else { return false }
+        let converter = Resampler(from: replay.rate, to: format.sampleRate)
+        let decoded = converter.convert(PCM.floats(audio))
+        guard !decoded.isEmpty, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(decoded.count)),
+              let output = buffer.floatChannelData?[0] else { return false }
+        decoded.withUnsafeBufferPointer { output.update(from: $0.baseAddress!, count: $0.count) }
+        buffer.frameLength = buffer.frameCapacity
+        let id = replayID
+        replayPlaying = true
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { @Sendable [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.replayID == id else { return }
+                self.replayPlaying = false
+            }
+        }
+        player.play()
+        return true
+    }
+
+    func stopQueueReplay() {
+        replayID = UUID()
+        replayPlaying = false
+        if replayPlayer?.isPlaying == true { replayPlayer?.stop() }
+    }
+
     func playKey(_ key: String) {
-        guard let tones, engine?.isRunning == true,
-              let index = ["1","2","3","4","5","6","7","8","9","*","0","#"].firstIndex(of: key) else { return }
+        guard let index = ["1","2","3","4","5","6","7","8","9","*","0","#"].firstIndex(of: key) else { return }
+        playTone(low: [697.0, 770, 852, 941][index / 3], high: [1209.0, 1336, 1477][index % 3], seconds: 0.10)
+    }
+
+    // Through the current call output (including a headset), never sent to
+    // the far end. Don't change the audio session under CallKit.
+    func playQueueAlert() {
+        playTone(low: 880, high: 1100, seconds: 0.18)
+    }
+
+    private func playTone(low: Double, high: Double, seconds: Double) {
+        guard let tones, engine?.isRunning == true else { return }
         let format = tones.outputFormat(forBus: 0)
-        let count = Int(format.sampleRate * 0.10)
+        let count = Int(format.sampleRate * seconds)
         guard let tone = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
               let samples = tone.floatChannelData?[0] else { return }
-        let low = [697.0, 770, 852, 941][index / 3], high = [1209.0, 1336, 1477][index % 3]
         for i in 0..<count {
             let angle = 2 * Double.pi * Double(i) / format.sampleRate
             let fade = min(1, Double(min(i, count - i)) / (format.sampleRate * 0.005))
@@ -581,10 +641,13 @@ private nonisolated final class Capture: Sendable {
             Self.log.notice("engine stop rebuilding=\(rebuilding) interrupted=\(self.interrupted) id=\(self.engineID)")
         }
         removeTap()
+        stopQueueReplay()
         tones?.stop()
         engine?.stop()
         if let source { engine?.detach(source) }
         if let tones { engine?.detach(tones) }
+        if let replayPlayer { engine?.detach(replayPlayer) }
+        replayPlayer = nil
         source = nil
         tones = nil
         playout = nil
@@ -594,6 +657,8 @@ private nonisolated final class Capture: Sendable {
     }
 
     func stop() {
+        queueSuggestion.stop()
+        connectedScope = nil
         audioWatchdog?.cancel()
         audioWatchdog = nil
         for token in observers { NotificationCenter.default.removeObserver(token) }

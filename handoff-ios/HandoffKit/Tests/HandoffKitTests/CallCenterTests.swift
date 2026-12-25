@@ -1,5 +1,5 @@
 import Foundation
-import HandoffKit
+@testable import HandoffKit
 import Testing
 
 @MainActor private final class RecordingAudio: CallAudio {
@@ -21,11 +21,24 @@ import Testing
 }
 
 private func card(_ state: String, id: String = "sim", record: Int = 31, incoming: Bool = true,
-                  ai: Bool = false, delay: Int? = nil, operation: String? = nil, silent: Bool? = nil) throws -> Card {
+                  ai: Bool = false, delay: Int? = nil, operation: String? = nil, silent: Bool? = nil,
+                  attempt: Int? = nil, retrying: Bool = false, queue: String? = nil, features: Bool = false) throws -> Card {
     let start = "2026-12-13T12:00:00Z"
     var call: [String: Any] = ["id": 1, "state": state, "recordId": record, "startedAt": start,
                                "incoming": incoming, "name": "张师傅", "number": "13900000002"]
     call["generation"] = "call-\(record)"
+    if let attempt {
+        call["generation"] = "redial"
+        var progress: [String: Any] = ["attempt": attempt]
+        if retrying { progress["nextAt"] = "2026-12-13T12:00:05.500Z" }
+        call["redial"] = progress
+    }
+    if let queue { call["queue"] = ["state": queue, "presses": 2, "lastKey": "#"] }
+    if features {
+        call["queueFeatures"] = true
+        call["queueRevision"] = 4
+        if let queue { call["queue"] = ["state": queue, "presses": 1, "lastKey": "7", "canReplay":true, "greeting":"playing"] }
+    }
     call["operation"] = operation
     call["silent"] = silent
     if state == "active" { call["answeredAt"] = "2026-12-13T12:00:05Z" }
@@ -271,6 +284,167 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
             #expect(center.notice == "已经有一通电话在进行中")
             #expect(audio.events.isEmpty)
         }
+    }
+
+    @Test func repeatedDialKeepsOneSystemCallAndAudio() async throws {
+        defer { server.close() }
+        let center = center, system = center.systemCalls
+        server.reply()
+        let dial = try #require(center.beginDial("13900000002", cardID: "sim", redial: true))
+        #expect(center.redialing)
+        _ = system.update(center.phase)
+        let id = try #require(system.currentID)
+        await dial.value
+        let request = try #require(server.requests.first)
+        #expect(try callRequestBody(request) == ["to": "13900000002"])
+        #expect(request.value(forHTTPHeaderField: "X-Call-State") == "dial")
+        let operation = try #require(request.value(forHTTPHeaderField: "X-Call-Operation"))
+        for attempt in 1...8 {
+            for retrying in [false, true] {
+                center.update([try card(retrying ? "dialing" : "alerting", record: retrying ? 0 : attempt,
+                                        incoming: false, operation: operation, attempt: attempt, retrying: retrying)])
+                #expect(center.redialing)
+                #expect(center.connectingRedial?.attempt == attempt)
+                #expect((center.connectingRedial?.nextAt != nil) == retrying)
+                #expect(system.update(center.phase).isEmpty)
+                #expect(system.currentID == id)
+            }
+        }
+        let active = try card("active", record: 9, incoming: false, operation: operation, attempt: 9)
+        center.update([active])
+        #expect(!center.redialing)
+        #expect(center.connectingRedial == nil)
+        #expect(system.update(center.phase) == [.connected(id)])
+        #expect(system.systemID(cardID: "sim", recordID: 9) == id)
+        #expect(audio.events == [.start("sim", mic: true)])
+        center.update([])
+        #expect(center.phase == .ended("通话结束"))
+        expectPosts(["redial"])
+    }
+
+    @Test(arguments: [true, false]) func stopRedialBetweenAttempts(acknowledged: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.beginDial("13900000002", cardID: "sim", redial: true)?.value
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        center.update([try card("dialing", incoming: false, operation: operation, attempt: 6, retrying: true)])
+        if acknowledged { server.reply() } else { server.fail(.networkConnectionLost) }
+        let ended = await center.hangup()
+        #expect(ended == acknowledged)
+        #expect(audio.events.last == .stop)
+        expectPosts(["redial", "hangup"])
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-Generation") == "redial")
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-Operation") == operation)
+        center.update([])
+        #expect(!center.redialing)
+    }
+
+    @Test func answerOtherCardCancelsRedialFirst() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.beginDial("13900000002", cardID: "sim", redial: true)?.value
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        center.update([try card("alerting", incoming: false, operation: operation, attempt: 2),
+                       try card("incoming", id: "other")])
+        #expect(center.beginAnswerWaiting(holdCurrent: true) == nil)
+        server.reply()
+        server.reply()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: false))
+        await task.value
+        #expect(server.requests.compactMap { $0.url?.path } == ["/api/devices/sim/call/redial",
+                "/api/devices/sim/call/hangup", "/api/devices/other/call/answer"])
+        #expect(server.requests[1].value(forHTTPHeaderField: "X-Call-Generation") == "redial")
+    }
+
+    @Test func redialCannotFallBackToOrdinaryDial() async throws {
+        defer { server.close() }
+        let center = center
+        #expect(center.beginDial("1234", cardID: "sim", redial: true) == nil)
+        server.reply(404)
+        await center.beginDial("12368", cardID: "sim", redial: true)?.value
+        expectPosts(["redial"])
+        #expect(center.phase == .idle)
+        #expect(center.notice?.contains("更新服务端") == true)
+    }
+
+    @Test(arguments: [true, false]) func queueWaitsForExplicitTakeover(muted: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID: "sim")
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        let active = try card("active", incoming: false, operation: operation)
+        center.update([active])
+        if muted { center.setMuted(true) }
+        #expect(await !center.setQueue(true, cardID: "sim", generation: "other"))
+        server.reply()
+        #expect(await center.setQueue(true, cardID: "sim", generation: "call-31"))
+        let post = try #require(server.requests.last)
+        #expect(try callRequestBody(post) == ["enabled": true])
+        #expect(post.value(forHTTPHeaderField: "X-Call-Generation") == "call-31")
+        #expect(post.value(forHTTPHeaderField: "X-Call-State") == "owned")
+        #expect(post.value(forHTTPHeaderField: "X-Call-Stream") == server.requests.first?.value(forHTTPHeaderField: "X-Call-Stream"))
+        for state in ["starting", "waiting", "human", "attention", "error", "unknown"] {
+            let snapshot = try card("active", incoming: false, operation: operation, queue: state)
+            center.update([snapshot])
+            let queue = try #require(snapshot.calls.first?.queue)
+            #expect(queue.needsOwner == !["starting", "waiting"].contains(state))
+            #expect(queue.presses == 2)
+            #expect(queue.lastKey == "#")
+            #expect(audio.events.last == .mic(false))
+            #expect(await !center.dtmf("3"))
+            center.confirmSystemMute(false, external: true)
+            #expect(center.muted == muted)
+        }
+        server.reply()
+        #expect(await center.setQueue(false, cardID: "sim", generation: "call-31"))
+        #expect(try callRequestBody(#require(server.requests.last)) == ["enabled": false])
+        #expect(!audio.events.contains(.mic(true)))
+        center.update([active])
+        #expect(audio.events.last == .mic(!muted))
+        server.reply()
+        #expect(await center.dtmf("3"))
+        expectPosts(["dial", "queue", "queue", "dtmf"])
+    }
+
+    @Test func queueDoesNotControlAnIncomingCall() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try card("incoming")])
+        server.reply()
+        await center.answer()
+        center.update([try card("active")])
+        #expect(await !center.setQueue(true, cardID: "sim", generation: "call-31"))
+        expectPosts(["answer"])
+    }
+
+    @Test func queueRemembersMuteAcrossHoldAndFailedTakeover() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID: "sim")
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        let active = try card("active", incoming: false, operation: operation)
+        center.update([active])
+        center.setMuted(true)
+        center.update([try card("active", incoming: false, operation: operation, queue: "waiting")])
+        center.update([try card("held", incoming: false, operation: operation, queue: "attention")])
+        #expect(audio.events.last == .stop)
+        center.update([try card("active", incoming: false, operation: operation, queue: "attention")])
+        try await waitUntil { audio.events.last == .mic(false) }
+        #expect(center.muted)
+        server.fail(.networkConnectionLost)
+        #expect(await !center.setQueue(false, cardID: "sim", generation: "call-31"))
+        #expect(center.muted)
+        #expect(await !center.dtmf("1"))
+        server.reply()
+        #expect(await center.setQueue(false, cardID: "sim", generation: "call-31"))
+        center.update([active])
+        #expect(center.muted)
+        #expect(audio.events.last == .mic(false))
+        expectPosts(["dial", "queue", "queue"])
     }
 
     @Test func permissionBeforePost() async throws {
@@ -1300,5 +1474,94 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         answerExchange.finish()
         await answerTask.value
         #expect(server.requests.last?.url?.path == "/api/devices/sim2/call/hangup")
+    }
+}
+
+extension CallCenterTests {
+    @Test func queueStartClosesCaptureImmediatelyAndRejectsLateAction() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID: "sim")
+        let op = try #require(server.requests[0].value(forHTTPHeaderField: "X-Call-Operation"))
+        let active = try card("active", incoming:false, operation:op, features:true)
+        center.update([active])
+        let stale = QueueKeyOffer(generation:"call-31", key:"5", deadline:.now - .seconds(1))
+        #expect(center.beginQueue(true, cardID:"sim", generation:"call-31", initialKey:stale) == nil)
+        let pending = server.exchange()
+        let first = QueueKeyOffer(generation:"call-31", key:"7", deadline:.now + .seconds(4))
+        let task = try #require(center.beginQueue(true, cardID:"sim", generation:"call-31", speakOnHuman:true, initialKey:first))
+        #expect(audio.events.last == .mic(false))
+        #expect(center.queuePending)
+        center.confirmSystemMute(false, external:true)
+        #expect(!audio.events.contains(.mic(true)))
+        try await waitUntil { server.requests.count == 2 }
+        let body = try callRequestBody(server.requests[1])
+        #expect(body["enabled"] as? Bool == true)
+        #expect(body["speakOnHuman"] as? Bool == true)
+        #expect(body["initialKey"] as? String == "7")
+        #expect(body["queueRevision"] as? Int == 4)
+        let expires = try #require(body["initialKeyExpiresAt"] as? Int64)
+        let remaining = expires - Int64(Date.now.timeIntervalSince1970 * 1000)
+        #expect(remaining > 0 && remaining <= 4000)
+        pending.yield(.failure(.networkConnectionLost)); pending.finish()
+        #expect(await !task.value)
+        #expect(center.queuePending)
+        #expect(await !center.dtmf("2"))
+        server.reply()
+        #expect(await center.setQueue(false, cardID:"sim", generation:"call-31"))
+        #expect(!center.queuePending)
+        #expect(audio.events.last == .mic(true))
+        expectPosts(["dial","queue","queue"])
+    }
+
+    @Test func queueReplayIsOwnerScopedAndTakeoverStopsNewRequests() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID:"sim")
+        let op = try #require(server.requests[0].value(forHTTPHeaderField: "X-Call-Operation"))
+        let active = try card("active", incoming:false, operation:op, features:true)
+        center.update([active])
+        server.reply()
+        #expect(await center.setQueue(true, cardID:"sim", generation:"call-31"))
+        let start = try callRequestBody(server.requests[1])
+        #expect(start["speakOnHuman"] as? Bool == false)
+        #expect(start["queueRevision"] as? Int == 4)
+        #expect(start["initialKeyExpiresAt"] == nil)
+        #expect(start["initialKey"] == nil)
+        center.update([try card("active", incoming:false, operation:op, queue:"human", features:true)])
+        server.reply(200,#"{"text":"您好","audio":""}"#)
+        let reply = try await center.queueReplay(cardID:"sim",generation:"call-31")
+        #expect(reply.text == "您好")
+        #expect(server.requests.last?.url?.path.hasSuffix("queue/replay") == true)
+        #expect(server.requests.last?.value(forHTTPHeaderField:"X-Call-Generation") == "call-31")
+        #expect(server.requests.last?.value(forHTTPHeaderField:"X-Call-State") == "owned")
+        #expect(server.requests.last?.value(forHTTPHeaderField:"X-Call-Stream") == server.requests.first?.value(forHTTPHeaderField:"X-Call-Stream"))
+        server.reply()
+        #expect(await center.setQueue(false, cardID:"sim", generation:"call-31"))
+        center.update([active])
+        let stop = try callRequestBody(server.requests[3])
+        #expect(stop["queueRevision"] as? Int == 4)
+        #expect(stop["initialKeyExpiresAt"] == nil)
+        let attempt = try? await center.queueReplay(cardID:"sim", generation:"call-31")
+        #expect(attempt == nil)
+        expectPosts(["dial","queue","queue/replay","queue"])
+    }
+
+    @Test func queueFailureRestoresOnlyAnOriginallyOpenMic() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID:"sim")
+        let op = try #require(server.requests[0].value(forHTTPHeaderField:"X-Call-Operation"))
+        center.update([try card("active", incoming:false, operation:op)])
+        for muted in [false,true] {
+            center.setMuted(muted)
+            server.reply(422, #"{"error":"未配置"}"#)
+            #expect(await !center.setQueue(true, cardID:"sim", generation:"call-31"))
+            #expect(!center.queuePending)
+            #expect(audio.events.last == .mic(!muted))
+        }
     }
 }

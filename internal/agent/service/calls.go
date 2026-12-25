@@ -79,6 +79,9 @@ var ErrCallBusy = errors.New("已经有一通电话在进行中")
 
 // CallInfo is a call in progress, as shown in the UI.
 type CallInfo struct {
+	QueueRevision         int // incremented when the owner takes over; fences delayed starts
+	Queue                 *QueueInfo
+	Redial                *RedialInfo
 	PickingUp             bool
 	Generation, Operation string
 	Owner                 CallTarget
@@ -110,6 +113,9 @@ type AudioState struct {
 
 // trackedCall follows one AT+CLCC call id between polls.
 type trackedCall struct {
+	handoff            *queueHandoff // private, transient, never included in a snapshot
+	greeted            bool          // at most once per actual call, even after re-entering the queue
+	queue              *queueSession
 	cancelOnArrival    bool
 	identified, pickup bool
 	info               CallInfo
@@ -124,6 +130,7 @@ type trackedCall struct {
 
 // callState is owned by the goroutine running serve.
 type callState struct {
+	redial  *redialPlan
 	pending *pendingDial
 	tracked map[int]*trackedCall
 	check   bool // poll AT+CLCC at the next chance
@@ -174,6 +181,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 			status = store.CallMissed
 		}
 		s.store.EndCall(ctx, t.info.RecordID, status, now)
+		s.stopQueue(t)
 		delete(cs.tracked, id)
 		s.audioMu.Lock()
 		onThisCall := s.audio != nil && s.audio.generation == t.info.Generation
@@ -188,7 +196,9 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		if t.rec != nil && t.info.RecordID != 0 {
 			go s.saveCallRecording(context.WithoutCancel(ctx), t.rec, t.info.RecordID, t.byAI)
 		}
-		s.closeGeneration(t.info.Generation)
+		if !s.retryAfter(t.info, len(calls) == 0, now) {
+			s.closeGeneration(t.info.Generation)
+		}
 		if status == store.CallMissed {
 			s.callEvent(ctx, CallEventMissed, t.info.RecordID)
 		}
@@ -243,6 +253,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		}
 	}
 
+	gap := s.redialGap(ctx, now)
 	active := false
 	var forAI *trackedCall
 	infos := make([]CallInfo, 0, len(cs.tracked))
@@ -250,6 +261,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		if t.info.Incoming && !t.identified {
 			continue
 		}
+		s.checkQueue(t)
 		t.info.PickingUp = t.pickup && t.info.AnsweredAt.IsZero()
 		infos = append(infos, t.info)
 		if t.info.State == modem.CallActive {
@@ -265,6 +277,16 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		}
 		return a.ID - b.ID
 	})
+	if gap != nil {
+		infos = append(infos, *gap)
+		s.audioMu.Lock()
+		prev := s.media.Redial
+		s.audioMu.Unlock()
+		s.publishMedia(*gap)
+		if prev != gap.Redial && gap.Redial.NextAt != nil {
+			go s.redialSilence(gap.Generation, gap.Redial.NextAt, s.audioRate())
+		}
+	}
 	mediaCall := s.mediaTarget()
 	if mediaCall != nil && (!mediaCall.info.Incoming || mediaCall.identified) {
 		s.publishMedia(mediaCall.info)
@@ -279,6 +301,10 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		s.startAudioFor(ctx, m, mediaCall)
 		if forAI != nil && s.audioRunning() {
 			s.startAssistant(ctx, forAI)
+		}
+	} else if gap != nil {
+		if gap.Redial.NextAt != nil {
+			s.stopAudio(ctx, m)
 		}
 	} else if len(infos) == 0 {
 		s.stopAudio(ctx, m)
@@ -323,9 +349,16 @@ func (s *Service) canCall() error {
 
 // Dial places a call.
 func (s *Service) Dial(ctx context.Context, number string) error {
+	return s.dial(ctx, number, false)
+}
+
+func (s *Service) dial(ctx context.Context, number string, repeat bool) error {
 	number, err := modem.CleanNumber(number)
 	if err != nil {
 		return err
+	}
+	if repeat && len(strings.TrimPrefix(number, "+")) < 5 {
+		return errors.New("短号码请使用普通拨号")
 	}
 	if err := s.canCall(); err != nil {
 		return err
@@ -355,6 +388,9 @@ func (s *Service) Dial(ctx context.Context, number string) error {
 			return friendly(err)
 		}
 		d.accepted = true
+		if repeat {
+			s.calls.redial = newRedial(d)
+		}
 		s.startAudioFor(ctx, m, nil) // handoff: service the voice pipe from dial time, see dial_audio.go
 		// After ATD succeeded the operation is live even if the immediate poll failed.
 		if err := s.updateCalls(ctx, m); err != nil {
@@ -383,7 +419,10 @@ func (s *Service) SendDTMF(ctx context.Context, key string) error {
 			}
 			valid := false
 			for _, t := range s.calls.tracked {
-				if s.allowed(ctx, t, "owned") && !t.info.AnsweredAt.IsZero() {
+				if s.allowed(ctx, t, "owned") && t.info.State == modem.CallActive && !t.info.AnsweredAt.IsZero() {
+					if t.info.Queue != nil {
+						return errQueueBusy
+					}
 					valid = true
 					break
 				}
@@ -462,7 +501,9 @@ type audioStats struct {
 // the modem, microphone audio when there is some and silence otherwise:
 // AT+QPCMV expects a steady uplink and its downlink falters without one.
 type audioBridge struct {
-	port       io.ReadWriteCloser
+	greeting   *queueGreeting // guarded by audioMu, separate from microphone frames
+	queue      *queueSession  // guarded by audioMu
+	port       *pacedPort
 	generation string // handoff: call owning this bridge ("" while dialing before CLCC)
 	// rate is that of everything here, 8 kHz from a module and 16 or 48 kHz
 	// from the host line; a frame is 20 ms of it. It never changes during a
@@ -510,7 +551,7 @@ func (a *AudioStream) Write(voice []byte) error {
 	defer a.svc.audioMu.Unlock()
 	b := a.svc.audio
 	speaker := a.svc.speaker == a && a.svc.ai == nil
-	if b == nil || !speaker {
+	if b == nil || !speaker || b.queue != nil || a.svc.media.Queue != nil {
 		return nil // no call audio yet, another browser holds the mic, or the assistant talks
 	}
 	b.echo.from(a) // handoff: see echo_gate.go
@@ -575,6 +616,7 @@ func (s *Service) startAudio(ctx context.Context, m *modem.Modem) {
 // a slow browser drops frames rather than delaying the others.
 func (s *Service) pumpAudio(b *audioBridge) {
 	buf := make([]byte, 4096)
+	silence := make([]byte, b.frame)
 	var pending []byte
 	var align aligner
 	for {
@@ -624,6 +666,13 @@ func (s *Service) pumpAudio(b *audioBridge) {
 					select {
 					case s.ai.in <- b.toAI.convert(b.rate, s.ai.Rates().Hears, frame):
 					default:
+					}
+				}
+				if q := b.queue; q != nil {
+					// Preserve the live downlink until the recognizer is ready.
+					// Never replay minutes of an old queue over the call itself.
+					if q.hear(b.toAI.convert(b.rate, plainRate(b.rate), frame), now) {
+						frame = silence
 					}
 				}
 				if len(s.listeners) > 0 {
@@ -721,9 +770,19 @@ func (s *Service) paceUplink(b *audioBridge) {
 			return
 		case <-tick.C:
 		}
+		if !b.port.waitToWrite() {
+			return
+		}
 		frame, mic, speech := silence, false, false
 		s.audioMu.Lock()
+		if s.audio != b {
+			s.audioMu.Unlock()
+			return
+		}
 		ai := s.ai
+		blocked := b.queue != nil || s.media.Queue != nil
+		g := b.greeting
+		greeting := s.greetingFrameLocked(b)
 		s.audioMu.Unlock()
 		if ai != nil {
 			if f := ai.next(); f != nil {
@@ -734,7 +793,9 @@ func (s *Service) paceUplink(b *audioBridge) {
 				default:
 				}
 			}
-		} else {
+		} else if greeting != nil {
+			frame, speech = greeting, true
+		} else if !blocked {
 			select {
 			case f := <-b.up:
 				frame, mic = b.echo.pass(f), true // handoff: see echo_gate.go
@@ -744,7 +805,10 @@ func (s *Service) paceUplink(b *audioBridge) {
 		// A frame the modem does not take in time is skipped; the pacing
 		// must go on, since the downlink stalls without an uplink. Only the
 		// end of the call stops it.
-		_, err := b.port.Write(frame)
+		written, err := b.port.port.Write(frame)
+		if greeting != nil {
+			s.greetingWritten(b, g, err == nil && written == len(frame))
+		}
 		if err != nil && errors.Is(err, io.ErrClosedPipe) {
 			return
 		}

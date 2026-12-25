@@ -158,6 +158,8 @@ func callPath(_ cardID: String) -> String {
     }
 
     private let stream = UUID().uuidString
+    private let recoveryLibrary: Library?
+    public private(set) var endingPrevious = false
     private let api: API
     private let audio: any CallAudio
     private let rules: @MainActor () -> CallRules?
@@ -181,8 +183,10 @@ func callPath(_ cardID: String) -> String {
     @ObservationIgnored private var actionRevision = 0
     @ObservationIgnored private var switchingOps = 0
 
-    public init(api: API, audio: any CallAudio, rules: @escaping @MainActor () -> CallRules?,
+    public init(api: API, audio: any CallAudio, recoveryLibrary: Library? = nil,
+                rules: @escaping @MainActor () -> CallRules?,
                 now: @escaping () -> Date = Date.init) {
+        self.recoveryLibrary = recoveryLibrary
         self.api = api
         self.audio = audio
         self.rules = rules
@@ -303,6 +307,10 @@ func callPath(_ cardID: String) -> String {
 
     public func update(_ cards: [Card]) {
         self.cards = cards
+        if let handle = recoveryLibrary?.lastOutgoing,
+           !cards.contains(where: { card in card.calls.contains { handle.matches(card.id, $0) } }) {
+            recoveryLibrary?.rememberOutgoing(nil)
+        }
         let liveIDs = Set(cards.flatMap { card in card.calls.map { CallID(card.id, $0) } })
         owned.formIntersection(liveIDs)
         endingCalls.formIntersection(liveIDs)
@@ -329,6 +337,11 @@ func callPath(_ cardID: String) -> String {
            let matched = cards.first(where: { $0.id == id.card })?.calls.first(where: { CallID(id.card, $0) == id }),
            local?.matches(id, matched) == true {
             local?.call = id
+            if let local, local.action == .dial, local.submitted, !matched.incoming,
+               !matched.generation.isEmpty, matched.operation == local.request.uuidString {
+                recoveryLibrary?.rememberOutgoing(OutgoingHandle(cardID: id.card, operation: local.request.uuidString,
+                                                               generation: matched.generation, stream: stream))
+            }
             if local?.audioStarted == true && activeAudioCall == nil { activeAudioCall = id }
             if local?.confirmed == true { owned.insert(id) }
         }
@@ -850,6 +863,28 @@ func callPath(_ cardID: String) -> String {
     }
 
     @discardableResult public func hangup() async -> Bool { await endCall().value }
+
+    // A relaunch does not resume audio, adopt the old call, or restart redial.
+    // The only action offered is an explicit hangup, with the original scope.
+    public func canEndPrevious(cardID: String, call: LiveCall) -> Bool {
+        guard case let .elsewhere(id, current) = phase, id == cardID,
+              let handle = recoveryLibrary?.lastOutgoing, handle.stream != stream,
+              handle.matches(cardID, call), handle.matches(id, current) else { return false }
+        return current.state == "dialing" || current.state == "alerting" ||
+               current.state == "active" || current.state == "held"
+    }
+
+    @discardableResult public func endPrevious(cardID: String, call: LiveCall) async -> Bool {
+        guard !endingPrevious, canEndPrevious(cardID: cardID, call: call),
+              let handle = recoveryLibrary?.lastOutgoing else { return false }
+        endingPrevious = true
+        defer { endingPrevious = false }
+        let identity = CallScope(generation: handle.generation, operation: handle.operation,
+                                 state: "owned", stream: handle.stream)
+        let ok = await post("hangup", cardID: cardID, identity: identity)
+        if ok, recoveryLibrary?.lastOutgoing == handle { recoveryLibrary?.rememberOutgoing(nil) }
+        return ok
+    }
 
     public func endCall(cardID targetCard: String?, generation targetGen: String?) -> Task<Bool, Never> {
         cancelContinuedRedial()

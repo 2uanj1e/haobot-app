@@ -26,6 +26,20 @@ private struct Manifest: Decodable {
     let blocks: [Block]
 }
 
+// Only enough to stop a confirmed outgoing operation after a relaunch.
+// Kept with this pairing's protected, non-backed-up cache. No phone number.
+struct OutgoingHandle: Codable, Equatable {
+    let cardID: String
+    let operation: String
+    let generation: String
+    let stream: String
+
+    func matches(_ card: String, _ call: LiveCall) -> Bool {
+        !call.incoming && cardID == card && !generation.isEmpty && generation == call.generation &&
+            !operation.isEmpty && operation == call.operation && !stream.isEmpty
+    }
+}
+
 private struct CacheFolder {
     let url: URL
 
@@ -126,6 +140,19 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
 
     public private(set) var resending: Set<Int> = []
     public private(set) var downloadingMMS: Set<Int> = []
+    private(set) var lastOutgoing: OutgoingHandle?
+    private static let outgoingFile = "outgoing-control.json"
+
+    func rememberOutgoing(_ handle: OutgoingHandle?) {
+        guard !erased, lastOutgoing != handle else { return }
+        if let handle {
+            guard let data = try? JSONEncoder().encode(handle),
+                  folder.write(data, named: Self.outgoingFile) else { return }
+        } else {
+            try? FileManager.default.removeItem(at: folder.url.appendingPathComponent(Self.outgoingFile))
+        }
+        lastOutgoing = handle
+    }
 
     private let api: API
     private let folder: CacheFolder
@@ -142,6 +169,7 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
         self.api = api
         self.folder = CacheFolder(url: folder)
         mmsFolder = CacheFolder(url: folder.appending(path: "MMS"))
+        lastOutgoing = self.folder.read(Self.outgoingFile)
         // Try the most recently written file of each block first.
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
         let contents = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
@@ -248,6 +276,7 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
 
     func discardContents() {
         erased = true
+        lastOutgoing = nil
         messageBlocks.clear()
         callBlocks.clear()
         messages = []

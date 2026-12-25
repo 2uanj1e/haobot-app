@@ -27,8 +27,8 @@ struct CallBanner: View {
                 switch center.phase {
                 case let .ringing(cardID, call, _, _):
                     incoming(cardID, call)
-                case let .elsewhere(id, _):
-                    strip { Text("\(model.callCardName(id) ?? "")在网页上通话中") }
+                case let .elsewhere(id, call):
+                    otherCall(id, call)
                 case .connecting:
                     reopen {
                         if let progress = center.connectingRedial { RedialStatus(progress: progress, attempt: center.displayedRedialAttempt(progress.attempt)) }
@@ -158,6 +158,39 @@ struct CallBanner: View {
             .foregroundStyle(.white)
             .frame(width: 44, height: 44)
             .background(color, in: Circle())
+    }
+
+    private func otherCall(_ id: String, _ call: LiveCall) -> some View {
+        let recoverable = center.canEndPrevious(cardID: id, call: call)
+        let prefix = model.callCardName(id).map { $0 + " · " } ?? ""
+        let connected = call.answeredAt != nil || call.state == "active" || call.state == "held"
+        let status = call.state == "held" ? "已保持" : connected ? "已接通" :
+            call.redial?.nextAt != nil ? "等待重拨" : "仍在呼叫"
+        return strip {
+            HStack(spacing: 12) {
+                Text(prefix + (recoverable ? "本机上次外呼" : "此线路通话") + status)
+                    .frame(maxWidth: .infinity, alignment: recoverable ? .leading : .center)
+                if recoverable && model.freshStatus && model.link == .online {
+                    Button(role: .destructive) {
+                        Task { @MainActor in
+                            guard center === model.callCenter, model.freshStatus, model.link == .online,
+                                  center.canEndPrevious(cardID: id, call: call) else { return }
+                            if !(await center.endPrevious(cardID: id, call: call)),
+                               center.canEndPrevious(cardID: id, call: call) {
+                                model.showToast(center.notice ?? "结束失败，请重试")
+                            }
+                        }
+                    } label: {
+                        Label(call.redial != nil && !connected ? "停止重拨" : "挂断", systemImage: "phone.down.fill")
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(center.endingPrevious)
+                    .accessibilityIdentifier("call.recover.end")
+                }
+            }
+        }
     }
 
     private func reopen<Label: View>(_ page: AppModel.CallPage = .phone, @ViewBuilder _ label: () -> Label) -> some View {

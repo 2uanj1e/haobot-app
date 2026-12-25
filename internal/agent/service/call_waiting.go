@@ -157,6 +157,11 @@ func (s *Service) openCallAudio(t *trackedCall) (io.ReadWriteCloser, error) {
 // startAudioFor opens or switches the audio bridge to call t, reusing t.rec
 // when resuming a held call.
 func (s *Service) startAudioFor(ctx context.Context, m *modem.Modem, t *trackedCall) {
+	if _, early := s.host.(progressLine); early && t == nil {
+		// Even if SDP won the race with Dial, wait for an answered call
+		// before opening a two-way bridge. Progress is receive-only.
+		return
+	}
 	s.audioMu.Lock()
 	b := s.audio
 	s.audioMu.Unlock()

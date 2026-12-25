@@ -200,10 +200,20 @@ nonisolated final class CallWalk: WalkCase {
         } else {
             try checkCard("副号", in: app.scrollViews.containing(.button, identifier: "key.1").firstMatch)
         }
-        try tap("key.1")
+        try openRow(button("key.*"), "invalid dial character")
+        let formatWarning = app.staticTexts["请输入 3 到 20 位数字，国际号码以 + 开头"].firstMatch
+        try see(formatWarning, "invalid number warning")
+        XCTAssertFalse(button("自动重拨").isEnabled)
         try openRow(button("删除"), "delete a digit")
-        for digit in "13900000000" {
+        for (index, digit) in "13900000000".enumerated() {
             try openRow(button("key." + String(digit)), "on-screen digit")
+            if index == 4 || index == 10 {
+                XCTAssertFalse(formatWarning.exists)
+                XCTAssertTrue(button("拨号").isEnabled)
+                XCTAssertTrue(button("自动重拨").isEnabled)
+                XCTAssertFalse(app.staticTexts["未接通或识别到语音信箱时继续重拨"].firstMatch.exists)
+                XCTAssertFalse(app.staticTexts["自动重拨会一直拨到接通或手动停止"].firstMatch.exists)
+            }
         }
         try reveal(label("139 0000 0000"), "the formatted destination", up: false)
         try shot("dial-" + variant)

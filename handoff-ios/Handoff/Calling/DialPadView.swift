@@ -13,8 +13,6 @@ struct DialPadView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .largeTitle) private var displaySize: CGFloat = 44
-    @AppStorage(QueuePreferences.enabled) private var localHints = true
-    @AppStorage(QueuePreferences.voicemail) private var checkVoicemail = true
     @AppStorage("lastCallCardID") private var lastID = ""
     @AppStorage("lastDialedNumber") private var lastNumber = ""
     @State private var selection: String?
@@ -95,15 +93,6 @@ struct DialPadView: View {
                 Text("粘贴的号码格式不正确").font(.callout).foregroundStyle(.secondary)
             } else if number.contains("*") || number.contains("#") || number.count(where: \.isNumber) > 20 {
                 Text("请输入 3 到 20 位数字，国际号码以 + 开头").font(.callout).foregroundStyle(.secondary)
-            } else if canRedial {
-                Group {
-                    if #available(iOS 26, *), localHints && checkVoicemail {
-                        Text("未接通或识别到语音信箱时继续重拨")
-                    } else {
-                        Text("自动重拨会一直拨到接通或手动停止")
-                    }
-                }
-                .font(.footnote).foregroundStyle(.secondary)
             }
         }
     }

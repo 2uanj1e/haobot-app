@@ -713,6 +713,47 @@ func (l *line) Changes() <-chan struct{} { return l.changes }
 
 func (l *line) AudioRate() int { return l.rate }
 
+// PlayProgress never opens an uplink. The call may ring before SDP arrives,
+// or receive announcements well before the other party answers.
+func (l *line) PlayProgress(id int, stop <-chan struct{}, play func([]byte, bool)) {
+	ua := l.current()
+	if ua == nil {
+		return
+	}
+	for {
+		stream, _, live := ua.ProgressFor(id)
+		if !live {
+			return
+		}
+		var frame []byte
+		if stream == nil {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		} else {
+			var err error
+			frame, err = stream.ReadFrame(stop)
+			if err != nil {
+				return
+			}
+		}
+		current, ring, live := ua.ProgressFor(id)
+		if !live {
+			return
+		}
+		if current != stream {
+			continue
+		}
+		if ring && stream != nil {
+			counts := stream.Counts()
+			ring = counts.Voice == counts.Quiet
+		}
+		play(frame, ring)
+	}
+}
+
 func (l *line) OpenAudio() (io.ReadWriteCloser, error) {
 	return l.OpenCallAudio(0)
 }

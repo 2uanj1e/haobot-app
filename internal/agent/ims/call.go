@@ -86,6 +86,7 @@ type call struct {
 	heard     chan struct{} // closed at the first provisional response
 	heardOnce sync.Once
 	cancelled bool
+	ringing   bool // last progress was a 180, not just a 183 with SDP
 	lastRSeq  uint32
 	acked     bool
 
@@ -373,6 +374,18 @@ func (u *UA) takeSDP(c *call, m sip.Message) {
 	u.startMedia(c, s.RemoteRTP(), f)
 }
 
+// ProgressFor is the receive-only path before answer. A 183 may provide
+// announcements but must never, by itself, be presented as ringing (RFC 3960).
+func (u *UA) ProgressFor(id int) (stream *media.Stream, ring, live bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	c := u.callByID(id)
+	if c == nil || c.Incoming || c.State != Alerting || c.acked || c.cancelled || u.stopping {
+		return nil, false, false
+	}
+	return c.stream, c.ringing, true
+}
+
 // AudioFor returns the media stream for call id (or the active/first call when
 // id is 0). The caller must not close it unless ending the call.
 func (u *UA) AudioFor(id int) (*media.Stream, error) {
@@ -607,6 +620,7 @@ func (u *UA) inviteResponse(c *call, res *sip.Response) {
 		if code == 180 || code == 183 {
 			u.mu.Lock()
 			dialing := c.State == Dialing
+			c.ringing = code == 180 && sipnet.Value(res, "Reason") == ""
 			u.mu.Unlock()
 			if dialing {
 				u.setState(c, Alerting)

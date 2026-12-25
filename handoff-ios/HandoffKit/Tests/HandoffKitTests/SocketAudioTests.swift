@@ -73,6 +73,26 @@ struct SocketAudioTests {
         #expect(audio.messages(for: frame).compactMap(data) == [Data([3])])
     }
 
+    @Test func longOpusStreamKeepsOneEncoderAndOneFormatMarker() throws {
+        let phone = SocketAudio()
+        phone.told(SocketAudio.opus)
+        let frame = PCM.int16(Array(twoTones(48000, seconds: 0.02)))
+        // Three minutes on the same socket, past the device crash at 5,258 frames.
+        for index in 0..<9000 {
+            let messages = phone.messages(for: frame)
+            if index == 0 {
+                try #require(messages.count == 2 && text(messages.first) == SocketAudio.opus)
+            } else if messages.count != 1 {
+                Issue.record("Unexpected format switch at frame \(index)")
+                return
+            }
+            guard let packet = data(messages.last), (1...1275).contains(packet.count) else {
+                Issue.record("Missing Opus data at frame \(index)")
+                return
+            }
+        }
+    }
+
     @Test func whatIsNoPacketIsSilence() throws {
         let phone = SocketAudio(), gateway = SocketAudio()
         phone.told(SocketAudio.opus)

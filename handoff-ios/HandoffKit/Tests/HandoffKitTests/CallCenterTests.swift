@@ -322,6 +322,81 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         expectPosts(["redial"])
     }
 
+    @Test(arguments: [true, false]) func relaunchCanOnlyEndConfirmedOutgoing(redial: Bool) async throws {
+        defer { server.close() }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? Library.removeFolder(folder) }
+        let saved = Library(api: server.api, folder: folder)
+        let first = CallCenter(api: server.api, audio: audio, recoveryLibrary: saved, rules: { nil })
+        server.reply()
+        await first.beginDial("13900000002", cardID: "sim", redial: redial)?.value
+        let dial = try #require(server.requests.first)
+        let operation = try #require(dial.value(forHTTPHeaderField: "X-Call-Operation"))
+        let initial = try card("alerting", incoming: false, operation: operation, attempt: redial ? 1 : nil)
+        first.update([initial])
+        #expect(!first.canEndPrevious(cardID: "sim", call: initial.calls[0]))
+        let savedStream = try #require(dial.value(forHTTPHeaderField: "X-Call-Stream"))
+        #expect(saved.lastOutgoing?.stream == savedStream)
+        let restored = Library(api: server.api, folder: folder)
+        let freshAudio = RecordingAudio()
+        let reopened = CallCenter(api: server.api, audio: freshAudio, recoveryLibrary: restored, rules: { nil })
+        let latest = try card(redial ? "dialing" : "active", record: redial ? 42 : 31, incoming: false,
+                              operation: operation, attempt: redial ? 3 : nil, retrying: redial)
+        let live = latest.calls[0]
+        #expect(!reopened.canEndPrevious(cardID: "sim", call: live))
+        reopened.update([latest])
+        #expect(reopened.canEndPrevious(cardID: "sim", call: live))
+        #expect(!reopened.canEndPrevious(cardID: "other", call: live))
+        #expect(freshAudio.events.isEmpty)
+        let stale = try card("alerting", record: 32, incoming: false, operation: operation).calls[0]
+        #expect(!(await reopened.endPrevious(cardID: "sim", call: stale)))
+        let foreign = try card("alerting", incoming: false, operation: UUID().uuidString, attempt: redial ? 1 : nil)
+        #expect(!(await reopened.endPrevious(cardID: "sim", call: foreign.calls[0])))
+        #expect(server.requests.count == 1)
+        server.fail(.networkConnectionLost)
+        #expect(!(await reopened.endPrevious(cardID: "sim", call: live)))
+        #expect(reopened.canEndPrevious(cardID: "sim", call: live))
+        server.reply()
+        #expect(await reopened.endPrevious(cardID: "sim", call: live))
+        #expect(!(await reopened.endPrevious(cardID: "sim", call: live)))
+        expectPosts([redial ? "redial" : "dial", "hangup", "hangup"])
+        let req = try #require(server.requests.last)
+        #expect(req.value(forHTTPHeaderField: "X-Call-Stream") == savedStream)
+        #expect(req.value(forHTTPHeaderField: "X-Call-Generation") == live.generation)
+        #expect(req.value(forHTTPHeaderField: "X-Call-Operation") == operation)
+        #expect(req.value(forHTTPHeaderField: "X-Call-State") == "owned")
+        #expect(freshAudio.events.isEmpty)
+        #expect(Library(api: server.api, folder: folder).lastOutgoing == nil)
+        first.update([])
+    }
+
+    @Test func endedOrReplacedOutgoingCannotBeRecovered() async throws {
+        defer { server.close() }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? Library.removeFolder(folder) }
+        let library = Library(api: server.api, folder: folder)
+        let handle = OutgoingHandle(cardID: "sim", operation: "old", generation: "call-31", stream: "old-stream")
+        let old = try card("alerting", incoming: false, operation: "old")
+        let previous = old.calls[0]
+        let new = try card("alerting", incoming: false, operation: "new")
+        let incoming = try card("active", incoming: true, operation: "old")
+        let other = try card("active", id: "other", incoming: false, operation: "old")
+        for snapshot in [[], [new], [incoming], [other]] {
+            library.rememberOutgoing(handle)
+            let center = CallCenter(api: server.api, audio: audio, recoveryLibrary: library, rules: { nil })
+            center.update([old])
+            #expect(center.canEndPrevious(cardID: "sim", call: previous))
+            center.update(snapshot)
+            #expect(!(await center.endPrevious(cardID: "sim", call: previous)))
+            #expect(library.lastOutgoing == nil)
+        }
+        library.rememberOutgoing(handle)
+        library.erase()
+        #expect(Library(api: server.api, folder: folder).lastOutgoing == nil)
+        #expect(server.requests.isEmpty)
+        #expect(audio.events.isEmpty)
+    }
+
     @Test(arguments: [true, false]) func stopRedialBetweenAttempts(acknowledged: Bool) async throws {
         defer { server.close() }
         let center = center

@@ -26,6 +26,20 @@ private struct Manifest: Decodable {
     let blocks: [Block]
 }
 
+// Only enough to stop a confirmed outgoing operation after a relaunch.
+// Kept with this pairing's protected, non-backed-up cache. No phone number.
+struct OutgoingHandle: Codable, Equatable {
+    let cardID: String
+    let operation: String
+    let generation: String
+    let stream: String
+
+    func matches(_ card: String, _ call: LiveCall) -> Bool {
+        !call.incoming && cardID == card && !generation.isEmpty && generation == call.generation &&
+            !operation.isEmpty && operation == call.operation && !stream.isEmpty
+    }
+}
+
 private struct CacheFolder {
     let url: URL
 
@@ -134,6 +148,19 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
     /// can't be opened: the library then reads, writes and deletes nothing,
     /// and syncs only the status, which calls need.
     public private(set) var persistent: Bool
+    private(set) var lastOutgoing: OutgoingHandle?
+    private static let outgoingFile = "outgoing-control.json"
+
+    func rememberOutgoing(_ handle: OutgoingHandle?) {
+        guard !erased, persistent, lastOutgoing != handle else { return }
+        if let handle {
+            guard let data = try? JSONEncoder().encode(handle),
+                  folder.write(data, named: Self.outgoingFile) else { return }
+        } else {
+            try? FileManager.default.removeItem(at: folder.url.appendingPathComponent(Self.outgoingFile))
+        }
+        lastOutgoing = handle
+    }
 
     private let api: API
     private let folder: CacheFolder
@@ -166,6 +193,7 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
 
     private func loadCopy() {
         folder.prepare()
+        lastOutgoing = folder.read(Self.outgoingFile)
         mmsFolder.prepare()
         // Try the most recently written file of each block first.
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
@@ -274,6 +302,7 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
 
     func discardContents() {
         erased = true
+        lastOutgoing = nil
         messageBlocks.clear()
         callBlocks.clear()
         messages = []

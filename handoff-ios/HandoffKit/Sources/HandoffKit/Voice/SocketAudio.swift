@@ -41,12 +41,18 @@ final class SocketAudio: Sendable {
             // again, when it is not known yet what this one takes.
             guard PCM.Rate(frame: frame) == .full else { return state.pack == nil ? [.data(frame)] : [] }
             guard state.unpacker != nil else { return [] }
-            // Without a packet nothing is said either: the text must come right
-            // before the first one, or the gateway takes the packets for PCM.
-            guard let pack = state.pack ?? makePack(), let packet = pack(frame) else { return [] }
-            let first = state.pack == nil
+            // Invoke the saved encoder in place. Assigning it back on every
+            // frame can wrap the previous closure in Swift reabstraction
+            // thunks, growing the call stack for the life of the socket.
+            if let pack = state.pack {
+                guard let packet = pack(frame) else { return [] }
+                return [.data(packet)]
+            }
+            // Commit only after a successful packet. The format marker must
+            // immediately precede the first packet on each new connection.
+            guard let pack = makePack(), let packet = pack(frame) else { return [] }
             state.pack = pack
-            return first ? [.string(Self.opus), .data(packet)] : [.data(packet)]
+            return [.string(Self.opus), .data(packet)]
         }
     }
 }

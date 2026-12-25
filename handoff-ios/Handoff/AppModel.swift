@@ -174,7 +174,7 @@ struct MessageRoute: Hashable {
             if let library = session.library, let api = session.api {
                 let rules = CallRulesStore(api: api)
                 let audio = VoiceEngine(api: api)
-                let center = CallCenter(api: api, audio: audio, rules: { rules.rules })
+                let center = CallCenter(api: api, audio: audio, recoveryLibrary: library, rules: { rules.rules })
                 center.onDialConfirmed = { number in
                     UserDefaults.standard.set(number, forKey: "lastDialedNumber")
                 }

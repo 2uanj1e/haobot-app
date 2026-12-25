@@ -130,11 +130,12 @@ type trackedCall struct {
 
 // callState is owned by the goroutine running serve.
 type callState struct {
-	redial  *redialPlan
-	pending *pendingDial
-	tracked map[int]*trackedCall
-	check   bool // poll AT+CLCC at the next chance
-	voiceOn bool // AT+QPCMV is enabled
+	progress *callProgress
+	redial   *redialPlan
+	pending  *pendingDial
+	tracked  map[int]*trackedCall
+	check    bool // poll AT+CLCC at the next chance
+	voiceOn  bool // AT+QPCMV is enabled
 	// handoff: no dialing or answering before this time, see voice_ready.go
 	quietUntil time.Time
 }
@@ -288,6 +289,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		}
 	}
 	mediaCall := s.mediaTarget()
+	s.updateProgress(mediaCall)
 	if mediaCall != nil && (!mediaCall.info.Incoming || mediaCall.identified) {
 		s.publishMedia(mediaCall.info)
 	}
@@ -843,6 +845,7 @@ func (s *Service) paceUplink(b *audioBridge) {
 }
 
 func (s *Service) stopAudio(ctx context.Context, m *modem.Modem) {
+	s.stopProgress()
 	s.audioMu.Lock()
 	b, ai := s.audio, s.ai
 	s.audio = nil

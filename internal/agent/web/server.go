@@ -115,6 +115,7 @@ func (s *Server) Handler() http.Handler {
 	authed("POST /api/devices/{id}/adopt", s.adoptOrphans)
 	authed("POST /api/devices/{id}/selftest", s.selfTest)
 	authed("PUT /api/devices/{id}/recovery", s.setRecovery)
+	authed("PUT /api/devices/{id}/voice-line", s.putVoiceLine) // handoff: see api_voice_line.go
 	authed("POST /api/devices/{id}/refresh", s.deviceRefresh)
 	authed("POST /api/devices/{id}/reboot", s.deviceReboot)
 	authed("POST /api/devices/{id}/radio", s.deviceRadio)

@@ -7,14 +7,14 @@ import (
 	"io"
 	"math"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
+	"github.com/f0rmatting/haobot/internal/agent/pcm"
 	"github.com/f0rmatting/haobot/internal/agent/store"
-	"github.com/f0rmatting/haobot/internal/agent/transport"
 )
 
 // TopicCalls is published when the call log changes.
@@ -26,7 +26,8 @@ const (
 	// idleCallPoll reads the call list every that many callPolls while no
 	// call is up.
 	idleCallPoll = 3
-	// audioFrame is 20 ms of 8 kHz 16-bit mono PCM, the AT+QPCMV format.
+	// audioFrame is 20 ms of 8 kHz 16-bit mono PCM, the AT+QPCMV format. The
+	// frames of a host line are twice that, see audioBridge.
 	audioFrame = 320
 )
 
@@ -43,10 +44,21 @@ type CallEvent struct {
 	Record     store.CallRecord
 	DeviceName string
 	Quiet      bool // quiet mode when the ringing notification was screened
+	// AnswerAt is when the assistant picks up a ringing call; zero when it
+	// will not. Set on ringing events only.
+	AnswerAt time.Time
 }
 
 // callEvent passes the current record of a call to Options.OnCall.
 func (s *Service) callEvent(ctx context.Context, kind string, id int64) {
+	var answerAt time.Time
+	if kind == CallEventRinging {
+		answerAt = s.Snapshot().Assistant.AnswerAt
+	}
+	s.callEventAt(ctx, kind, id, answerAt)
+}
+
+func (s *Service) callEventAt(ctx context.Context, kind string, id int64, answerAt time.Time) {
 	if s.opts.OnCall == nil || id == 0 {
 		return
 	}
@@ -54,7 +66,12 @@ func (s *Service) callEvent(ctx context.Context, kind string, id int64) {
 	if err != nil {
 		return
 	}
-	s.opts.OnCall(CallEvent{Kind: kind, Record: rec, DeviceName: s.Snapshot().Device.Name})
+	snap := s.Snapshot()
+	e := CallEvent{Kind: kind, Record: rec, DeviceName: snap.Device.Name}
+	if kind == CallEventRinging {
+		e.AnswerAt = answerAt
+	}
+	s.opts.OnCall(e)
 }
 
 // ErrCallBusy is returned when a call is already in progress.
@@ -72,6 +89,8 @@ type CallInfo struct {
 	StartedAt             time.Time
 	AnsweredAt            time.Time
 	RecordID              int64
+	Codec                 string // handoff: see keepSound
+	Rate                  int
 }
 
 // AudioState tells the UI whether call audio reaches the browser.
@@ -80,8 +99,10 @@ type AudioState struct {
 	Listeners int    // browsers attached
 	Error     string // why audio could not start
 
+	Rate int // samples a second: 8000 from a module, 16000 or 48000 from the host line
+
 	// Stream statistics, refreshed once a second during a call.
-	RxPerSecond int // bytes from the modem in the last second; ~16000 is right
+	RxPerSecond int // bytes from the modem in the last second; twice Rate is right
 	MaxGapMs    int
 	MicFrames   int64
 	FillFrames  int64
@@ -92,11 +113,13 @@ type trackedCall struct {
 	cancelOnArrival    bool
 	identified, pickup bool
 	info               CallInfo
+	superWideband      bool // handoff: what the line last said, see assistantRates
 	rejected           bool // hung up here while ringing
 
 	aiAt      time.Time // when the assistant answers; zero: it will not
 	byAI      bool      // the assistant answered
 	aiStarted bool      // the assistant was handed the call
+	rec       *recorder // handoff: kept across hold/resume until the call ends
 }
 
 // callState is owned by the goroutine running serve.
@@ -111,7 +134,7 @@ type callState struct {
 
 // isCallURC reports result codes that mean a call changed.
 func isCallURC(urc string) bool {
-	for _, prefix := range []string{"RING", "+CRING:", "+CLIP:", "NO CARRIER", "BUSY", "NO ANSWER", "+CLCC:", `+QIND: "ccinfo"`} {
+	for _, prefix := range []string{"RING", "+CRING:", "+CLIP:", "+CCWA:", "NO CARRIER", "BUSY", "NO ANSWER", "+CLCC:", `+QIND: "ccinfo"`} {
 		if strings.HasPrefix(urc, prefix) {
 			return true
 		}
@@ -122,7 +145,7 @@ func isCallURC(urc string) bool {
 // updateCalls reads AT+CLCC and turns changes into call log entries and
 // audio starts and stops.
 func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
-	calls, err := m.Calls(ctx)
+	calls, err := s.line(m).Calls(ctx) // handoff: host voice, see host_voice.go
 	if err != nil {
 		return err
 	}
@@ -152,10 +175,20 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		}
 		s.store.EndCall(ctx, t.info.RecordID, status, now)
 		delete(cs.tracked, id)
-		s.closeGeneration(t.info.Generation)
-		if s.audioRunning() && (!t.info.Incoming || !t.info.AnsweredAt.IsZero()) {
+		s.audioMu.Lock()
+		onThisCall := s.audio != nil && s.audio.generation == t.info.Generation
+		wasAudio := s.audio != nil
+		s.audioMu.Unlock()
+		if wasAudio && (onThisCall || len(cs.tracked) == 0) && (!t.info.Incoming || !t.info.AnsweredAt.IsZero()) {
 			s.markVoiceUsed(!t.info.AnsweredAt.IsZero()) // handoff: a call with audio ended, see voice_ready.go
 		}
+		if onThisCall {
+			s.detachAudio(ctx)
+		}
+		if t.rec != nil && t.info.RecordID != 0 {
+			go s.saveCallRecording(context.WithoutCancel(ctx), t.rec, t.info.RecordID, t.byAI)
+		}
+		s.closeGeneration(t.info.Generation)
 		if status == store.CallMissed {
 			s.callEvent(ctx, CallEventMissed, t.info.RecordID)
 		}
@@ -184,6 +217,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 				s.hub.Publish(TopicCalls)
 			}
 		}
+		t.superWideband = c.SuperWideband
 		if c.Incoming {
 			if s.identifyCaller(ctx, m, t, c, now, len(calls) == 1) {
 				return s.updateCalls(ctx, m)
@@ -193,7 +227,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		}
 		if t.cancelOnArrival && len(calls) == 1 {
 			t.cancelOnArrival = false
-			if err := m.Hangup(ctx); err != nil {
+			if err := s.line(m).Hangup(ctx); err != nil { // handoff: host voice, see host_voice.go
 				return friendly(err)
 			}
 			return s.updateCalls(ctx, m)
@@ -204,6 +238,9 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 			s.store.AnswerCall(ctx, t.info.RecordID, now)
 			s.hub.Publish(TopicCalls)
 		}
+		if c.State == modem.CallActive {
+			s.keepSound(ctx, t, c) // handoff: see audio_rate.go
+		}
 	}
 
 	active := false
@@ -212,9 +249,6 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 	for _, t := range cs.tracked {
 		if t.info.Incoming && !t.identified {
 			continue
-		}
-		if len(cs.tracked) == 1 {
-			s.publishMedia(t.info)
 		}
 		t.info.PickingUp = t.pickup && t.info.AnsweredAt.IsZero()
 		infos = append(infos, t.info)
@@ -225,19 +259,34 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 			}
 		}
 	}
+	slices.SortFunc(infos, func(a, b CallInfo) int {
+		if c := a.StartedAt.Compare(b.StartedAt); c != 0 {
+			return c
+		}
+		return a.ID - b.ID
+	})
+	mediaCall := s.mediaTarget()
+	if mediaCall != nil && (!mediaCall.info.Incoming || mediaCall.identified) {
+		s.publishMedia(mediaCall.info)
+	}
 	s.update(func(snap *Snapshot) {
 		snap.Calls = infos
 		if s.ringingCall() == nil {
 			snap.Assistant.AnswerAt = time.Time{}
 		}
 	})
-	if active {
-		s.startAudio(ctx, m)
+	if active && mediaCall != nil {
+		s.startAudioFor(ctx, m, mediaCall)
 		if forAI != nil && s.audioRunning() {
 			s.startAssistant(ctx, forAI)
 		}
 	} else if len(infos) == 0 {
 		s.stopAudio(ctx, m)
+	} else if mediaCall == nil {
+		s.detachAudio(ctx)
+		s.disconnectMedia()
+	} else if s.audioRunning() {
+		s.claimRecordingFor(mediaCall)
 	}
 	s.autoAnswer(ctx, m)
 	return nil
@@ -302,11 +351,11 @@ func (s *Service) Dial(ctx context.Context, number string) error {
 			return context.Canceled
 		}
 		ctx = context.WithoutCancel(ctx)
-		if err := m.Dial(ctx, number); err != nil {
+		if err := s.line(m).Dial(ctx, number); err != nil { // handoff: host voice, see host_voice.go
 			return friendly(err)
 		}
 		d.accepted = true
-		s.startAudio(ctx, m) // handoff: service the voice pipe from dial time, see dial_audio.go
+		s.startAudioFor(ctx, m, nil) // handoff: service the voice pipe from dial time, see dial_audio.go
 		// After ATD succeeded the operation is live even if the immediate poll failed.
 		if err := s.updateCalls(ctx, m); err != nil {
 			s.calls.check = true
@@ -315,23 +364,9 @@ func (s *Service) Dial(ctx context.Context, number string) error {
 	})
 }
 
-// Answer picks up the ringing call.
+// Answer picks up the ringing call, holding any other active call.
 func (s *Service) Answer(ctx context.Context) error {
-	// handoff: doPickup is Do after the pause the modem needs, see voice_ready.go
-	return s.doPickup(ctx, func(ctx context.Context, m *modem.Modem) error {
-		t := s.ringingCall()
-		if t == nil {
-			return errors.New("没有正在响铃的来电")
-		}
-		t.aiAt = time.Time{}
-		s.enableVoice(ctx, m)
-		if err := m.Answer(ctx); err != nil {
-			return friendly(err)
-		}
-		t.pickup = true
-		t.info.Owner = target(ctx)
-		return s.updateCalls(ctx, m)
-	})
+	return s.AnswerCall(ctx, true)
 }
 
 // Hangup ends the call, or rejects it while it rings.
@@ -348,30 +383,38 @@ func (s *Service) SendDTMF(ctx context.Context, key string) error {
 			}
 			valid := false
 			for _, t := range s.calls.tracked {
-				valid = s.allowed(ctx, t, "owned") && !t.info.AnsweredAt.IsZero()
+				if s.allowed(ctx, t, "owned") && !t.info.AnsweredAt.IsZero() {
+					valid = true
+					break
+				}
 			}
 			if !valid {
 				return errStaleCall
 			}
 		}
-		return friendly(m.SendDTMF(ctx, key))
+		return friendly(s.line(m).SendDTMF(ctx, key)) // handoff: host voice, see host_voice.go
 	})
 }
 
 // Forwarding reads every forwarding reason from the network.
 func (s *Service) Forwarding(ctx context.Context) ([]modem.Forwarding, error) {
 	var out []modem.Forwarding
-	err := s.Do(ctx, func(ctx context.Context, m *modem.Modem) error {
-		for _, reason := range []int{modem.ForwardAlways, modem.ForwardBusy, modem.ForwardNoReply, modem.ForwardUnreachable} {
-			f, err := m.QueryForwarding(ctx, reason)
-			if err != nil {
+	for _, reason := range []int{modem.ForwardAlways, modem.ForwardBusy, modem.ForwardNoReply, modem.ForwardUnreachable} {
+		// handoff: one at a time, as the network can be slow and calls through
+		// the host wait for each.
+		var f modem.Forwarding
+		err := s.Do(ctx, func(ctx context.Context, m *modem.Modem) (err error) {
+			if f, err = m.QueryForwarding(ctx, reason); err != nil {
 				return fmt.Errorf("查询%s失败：%w", modem.ForwardReasons[reason], friendly(err))
 			}
-			out = append(out, f)
+			return nil
+		})
+		if err != nil {
+			return out, err
 		}
-		return nil
-	})
-	return out, err
+		out = append(out, f)
+	}
+	return out, nil
 }
 
 // SetForwarding changes one forwarding reason.
@@ -395,8 +438,6 @@ const (
 	// uplinkQueue holds up to 200 ms of microphone audio for the pacer.
 	uplinkQueue = 10
 	frameTime   = 20 * time.Millisecond
-	// bytesPerSecond is what 8 kHz 16-bit mono audio should deliver.
-	bytesPerSecond = 16000
 )
 
 // audioStats measure the audio stream, to tell a starved or misaligned
@@ -421,12 +462,21 @@ type audioStats struct {
 // the modem, microphone audio when there is some and silence otherwise:
 // AT+QPCMV expects a steady uplink and its downlink falters without one.
 type audioBridge struct {
-	port io.ReadWriteCloser
-	done chan struct{}
-	up   chan []byte
+	port       io.ReadWriteCloser
+	generation string // handoff: call owning this bridge ("" while dialing before CLCC)
+	// rate is that of everything here, 8 kHz from a module and 16 or 48 kHz
+	// from the host line; a frame is 20 ms of it. It never changes during a
+	// call. handoff: whoever is at another rate is converted, see audio_rate.go
+	rate, frame int
+	toAI        rateChange // used by pumpAudio
+	fromAI      rateChange // used by paceUplink
+	done        chan struct{}
+	up          chan []byte
 	// monitor carries the assistant's speech to the browsers, mixed into
 	// the caller's audio so the owner hears both sides.
 	monitor chan []byte
+
+	echo echoGate // handoff: see echo_gate.go
 
 	mu    sync.Mutex
 	stats audioStats
@@ -446,13 +496,16 @@ type AudioStream struct {
 	done   chan struct{}
 	svc    *Service
 	frames chan []byte
+	rates  streamRates // handoff: see audio_rate.go
 }
 
-// Frames delivers 20 ms PCM frames (8 kHz, 16-bit little-endian, mono).
+// Frames delivers 20 ms PCM frames, 16-bit little-endian mono, at the call's
+// own rate or the best the client was attached with, whichever is lower.
 func (a *AudioStream) Frames() <-chan []byte { return a.frames }
 
-// Write queues microphone PCM in the same format for the call.
-func (a *AudioStream) Write(pcm []byte) error {
+// Write queues a frame of microphone PCM for the call, at 8 kHz or any rate up
+// to the client's best.
+func (a *AudioStream) Write(voice []byte) error {
 	a.svc.audioMu.Lock()
 	defer a.svc.audioMu.Unlock()
 	b := a.svc.audio
@@ -460,7 +513,8 @@ func (a *AudioStream) Write(pcm []byte) error {
 	if b == nil || !speaker {
 		return nil // no call audio yet, another browser holds the mic, or the assistant talks
 	}
-	frame := append([]byte(nil), pcm...)
+	b.echo.from(a) // handoff: see echo_gate.go
+	frame := a.rates.toCall(b.rate, voice)
 	select {
 	case b.up <- frame:
 	default:
@@ -497,11 +551,11 @@ func (s *Service) AttachAudio() *AudioStream {
 	if s.ai != nil {
 		a.Generation = s.media.Generation
 	}
-	return s.attachLocked(a, s.ai == nil && s.media.Owner.Phone == 0)
+	return s.attachLocked(a, s.ai == nil && s.media.Owner.Phone == 0, pcm.Narrow)
 }
 
 func (s *Service) enableVoice(ctx context.Context, m *modem.Modem) {
-	if s.calls.voiceOn {
+	if s.calls.voiceOn || s.host != nil { // handoff: host voice, see host_voice.go
 		return
 	}
 	if err := m.SetVoiceOverUSB(ctx, true); err != nil {
@@ -514,48 +568,7 @@ func (s *Service) enableVoice(ctx context.Context, m *modem.Modem) {
 }
 
 func (s *Service) startAudio(ctx context.Context, m *modem.Modem) {
-	s.audioMu.Lock()
-	running := s.audio != nil
-	s.audioMu.Unlock()
-	if running {
-		s.claimRecording() // handoff: a bridge opened at dial time adopts the answered call's record
-		return
-	}
-	s.enableVoice(ctx, m)
-	open := s.opts.OpenAudio
-	if open == nil {
-		open = func() (io.ReadWriteCloser, error) { return transport.OpenAudio(s.opts.Transport, s.port) }
-	}
-	port, err := open()
-	if err != nil {
-		s.update(func(snap *Snapshot) {
-			snap.Audio = AudioState{Error: "无法打开通话音频口：" + err.Error(), Listeners: snap.Audio.Listeners}
-		})
-		s.note(ctx, "warn", "无法打开通话音频口："+err.Error())
-		return
-	}
-	b := &audioBridge{port: newPacedPort(port), done: make(chan struct{}), up: make(chan []byte, uplinkQueue), monitor: make(chan []byte, uplinkQueue)} // handoff: see uplink_pace.go
-	b.stats.Started = time.Now()
-	if s.opts.RecordingDir != "" && s.opts.KeepRecording != nil {
-		b.rec = newRecorder()
-		for _, t := range s.calls.tracked {
-			if t.info.State == modem.CallActive {
-				b.recordID, b.byAI = t.info.RecordID, t.byAI
-			}
-		}
-	}
-	if dir := s.opts.AudioDebugDir; dir != "" {
-		stamp := time.Now().Format("20060102-150405")
-		b.rxFile, _ = os.Create(filepath.Join(dir, "call-"+stamp+"-rx.pcm"))
-		b.txFile, _ = os.Create(filepath.Join(dir, "call-"+stamp+"-tx.pcm"))
-		s.note(ctx, "info", "正在录制通话音频诊断文件："+filepath.Join(dir, "call-"+stamp+"-*.pcm"))
-	}
-	s.audioMu.Lock()
-	s.audio = b
-	s.audioMu.Unlock()
-	s.update(func(snap *Snapshot) { snap.Audio.Active, snap.Audio.Error = true, "" })
-	go s.pumpAudio(b)
-	go s.paceUplink(b)
+	s.startAudioFor(ctx, m, s.mediaTarget())
 }
 
 // pumpAudio reads the audio port and hands whole frames to every listener;
@@ -585,18 +598,20 @@ func (s *Service) pumpAudio(b *audioBridge) {
 			}
 
 			pending = append(pending, buf[:n]...)
-			for len(pending) >= audioFrame {
-				// The check looks one byte ahead when that byte is here.
-				if len(pending) > audioFrame && align.check(pending) {
+			for len(pending) >= b.frame {
+				// The check looks one byte ahead when that byte is here. Only a
+				// module loses bytes.
+				if b.frame == audioFrame && len(pending) > audioFrame && align.check(pending) {
 					pending = pending[1:]
 					b.mu.Lock()
 					b.stats.Realigned++
 					b.mu.Unlock()
 					continue
 				}
-				frame := make([]byte, audioFrame)
+				frame := make([]byte, b.frame)
 				copy(frame, pending)
-				pending = pending[audioFrame:]
+				pending = pending[b.frame:]
+				b.echo.heard(frame) // handoff: see echo_gate.go
 				if b.rec != nil {
 					b.rec.add(trackDown, frame)
 				}
@@ -607,7 +622,7 @@ func (s *Service) pumpAudio(b *audioBridge) {
 				}
 				if s.ai != nil {
 					select {
-					case s.ai.in <- frame:
+					case s.ai.in <- b.toAI.convert(b.rate, s.ai.Rates().Hears, frame):
 					default:
 					}
 				}
@@ -621,7 +636,7 @@ func (s *Service) pumpAudio(b *audioBridge) {
 					}
 					for l := range s.listeners {
 						select {
-						case l.frames <- heard:
+						case l.frames <- l.rates.fromCall(b.rate, heard):
 						default:
 						}
 					}
@@ -697,7 +712,7 @@ func roughness(frame []byte) (ratio, rms float64) {
 func (s *Service) paceUplink(b *audioBridge) {
 	tick := time.NewTicker(frameTime)
 	defer tick.Stop()
-	silence := make([]byte, audioFrame)
+	silence := make([]byte, b.frame)
 	var lastRx int64
 	n := 0
 	for {
@@ -712,6 +727,7 @@ func (s *Service) paceUplink(b *audioBridge) {
 		s.audioMu.Unlock()
 		if ai != nil {
 			if f := ai.next(); f != nil {
+				f = b.fromAI.convert(ai.Rates().Speaks, b.rate, f)
 				frame, speech = f, true
 				select {
 				case b.monitor <- f:
@@ -721,7 +737,7 @@ func (s *Service) paceUplink(b *audioBridge) {
 		} else {
 			select {
 			case f := <-b.up:
-				frame, mic = f, true
+				frame, mic = b.echo.pass(f), true // handoff: see echo_gate.go
 			default:
 			}
 		}
@@ -797,11 +813,11 @@ func (s *Service) noteAudioStats(ctx context.Context, b *audioBridge) {
 	if secs < 1 {
 		return
 	}
-	rate := float64(st.RxBytes) / secs
+	rate, right := float64(st.RxBytes)/secs, float64(2*b.rate)
 	text := fmt.Sprintf("通话音频统计：时长 %.0f 秒；下行平均 %.0f 字节/秒（正常约 %d），共读取 %d 次，奇数长度 %d 次，最长中断 %d 毫秒；上行麦克风 %d 帧，AI 语音 %d 帧，补静音 %d 帧，丢弃 %d 帧，写入超时 %d 帧；字节对齐修正 %d 次",
-		secs, rate, bytesPerSecond, st.Reads, st.OddReads, st.MaxGap.Milliseconds(), st.MicFrames, st.AIFrames, st.FillFrames, st.Dropped, st.WriteFails, st.Realigned)
+		secs, rate, 2*b.rate, st.Reads, st.OddReads, st.MaxGap.Milliseconds(), st.MicFrames, st.AIFrames, st.FillFrames, st.Dropped, st.WriteFails, st.Realigned)
 	level := "info"
-	if rate < bytesPerSecond*0.8 || rate > bytesPerSecond*1.2 || st.MaxGap > 200*time.Millisecond || st.WriteFails > 0 {
+	if rate < right*0.8 || rate > right*1.2 || st.MaxGap > 200*time.Millisecond || st.WriteFails > 0 {
 		level = "warn"
 	}
 	s.note(ctx, level, text)

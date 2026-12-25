@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
+	"github.com/f0rmatting/haobot/internal/agent/pcm"
 )
 
 func TestRecoveryHangup(t *testing.T) {
@@ -152,7 +153,7 @@ func TestBoundMediaAndWinner(t *testing.T) {
 		phone := CallTarget{Generation: gen, Phone: 1, State: "assistant"}
 		web := CallTarget{Generation: gen, Stream: "tab", State: "assistant"}
 		attach := func(a CallTarget) *AudioStream {
-			v, err := s.AttachCallAudio(a)
+			v, err := s.AttachCallAudio(a, pcm.Narrow)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -205,7 +206,7 @@ func TestBoundMediaAndWinner(t *testing.T) {
 		default:
 			t.Fatal("revoked stream alive")
 		}
-		if _, err := s.AttachCallAudio(phone); err == nil {
+		if _, err := s.AttachCallAudio(phone, pcm.Narrow); err == nil {
 			t.Fatal("revoked phone reconnected")
 		}
 		if err := s.Hangup(t.Context()); err != nil {
@@ -216,7 +217,7 @@ func TestBoundMediaAndWinner(t *testing.T) {
 		}
 		waitFor(t, "second call", func() bool { return len(s.Snapshot().Calls) == 1 })
 		phone.Phone = 2
-		if _, err := s.AttachCallAudio(phone); err == nil {
+		if _, err := s.AttachCallAudio(phone, pcm.Narrow); err == nil {
 			t.Fatal("old generation attached")
 		}
 	}
@@ -297,15 +298,15 @@ func TestListenerReplacementAndBrowserWinner(t *testing.T) {
 	g := s.Snapshot().Calls[0].Generation
 	phone := CallTarget{Generation: g, Phone: 1, Stream: "session", State: "assistant"}
 	tab := CallTarget{Generation: g, Stream: "tab", State: "assistant"}
-	a, err := s.AttachCallAudio(phone)
+	a, err := s.AttachCallAudio(phone, pcm.Narrow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := s.AttachCallAudio(tab)
+	b, err := s.AttachCallAudio(tab, pcm.Narrow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := s.AttachCallAudio(phone)
+	c, err := s.AttachCallAudio(phone, pcm.Narrow)
 	if err != nil {
 		t.Fatal(err)
 	}

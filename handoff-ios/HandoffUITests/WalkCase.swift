@@ -156,6 +156,10 @@ nonisolated class WalkCase: XCTestCase {
         return list.cells.count - legend
     }
 
+    var firstConversation: XCUIElement {
+        list.cells.element(boundBy: list.cells.containing(.any, identifier: "card.legend").count)
+    }
+
     func onScreen(_ e: XCUIElement) -> Bool {
         guard let frame = e.current?.frame else { return false }
         return !frame.isEmpty && frame.intersects(app.frame)

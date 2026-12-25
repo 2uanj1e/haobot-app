@@ -4,93 +4,145 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/f0rmatting/haobot/internal/agent/pcm"
 )
 
 const (
-	// maxRecording caps a recording at one hour.
-	maxRecording = 3600 * 8000
+	// maxRecording caps a recording.
+	maxRecording = time.Hour
 	// recordSlack is how far a stream may fall behind the clock before
 	// the gap is filled with silence: bursts within it are kept in order.
-	recordSlack = 800 // 100 ms
+	recordSlack = 100 * time.Millisecond
+	// recordChunk is how much of a recording is allocated at a time.
+	recordChunk = 10 * time.Second
 )
 
-// recorder keeps both directions of a call, each placed by wall-clock time
-// so they stay aligned when one of them stalls.
+// recorder keeps both directions of a call mixed into one, each placed by
+// wall-clock time so they stay aligned when one of them stalls. handoff: it
+// mixes as they come and in pieces, so that an hour at 16 kHz takes 115 MB and
+// not three times that.
 type recorder struct {
 	start time.Time
+	from  int           // the rate of what comes
+	rate  int           // and of the recording
+	plain [2]rateChange // from one to the other; each direction comes on a goroutine of its own
 
 	mu     sync.Mutex
-	tracks [2]track // 0: the other side, 1: this side
-}
-
-type track struct {
-	samples []int16
-	pos     int
+	chunks [][]int16 // of recordChunk each; nil is silence
+	pos    [2]int    // where each direction goes on, in samples
+	saved  bool
 }
 
 const (
-	trackDown = 0
-	trackUp   = 1
+	trackDown = 0 // the other side
+	trackUp   = 1 // this side
 )
 
-func newRecorder() *recorder { return &recorder{start: time.Now()} }
-
-// add places a frame of 8 kHz 16-bit PCM that just arrived (downlink) or
-// was just sent (uplink).
-func (r *recorder) add(which int, frame []byte) {
-	n := len(frame) / 2
-	at := int(time.Since(r.start).Seconds()*8000) - n
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	t := &r.tracks[which]
-	if t.pos < at-recordSlack {
-		t.pos = at
-	}
-	if t.pos+n > maxRecording {
-		return
-	}
-	if need := t.pos + n - len(t.samples); need > 0 {
-		t.samples = append(t.samples, make([]int16, need)...)
-	}
-	for i := 0; i < n; i++ {
-		t.samples[t.pos+i] = int16(uint16(frame[2*i]) | uint16(frame[2*i+1])<<8)
-	}
-	t.pos += n
+func newRecorder(rate int) *recorder {
+	return &recorder{start: time.Now(), from: rate, rate: plainRate(rate)}
 }
 
-// wav mixes both directions into a mono 8 kHz WAV file.
-func (r *recorder) wav() ([]byte, time.Duration) {
+// samples is how many the recording has in d.
+func (r *recorder) samples(d time.Duration) int {
+	return int(d * time.Duration(r.rate) / time.Second)
+}
+
+// add places a frame of 16-bit PCM that just arrived (downlink) or was just
+// sent (uplink).
+func (r *recorder) add(which int, frame []byte) {
+	frame = r.plain[which].convert(r.from, r.rate, frame)
+	n := len(frame) / 2
+	if n == 0 {
+		return
+	}
+	at := r.samples(time.Since(r.start)) - n
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	n := max(len(r.tracks[0].samples), len(r.tracks[1].samples))
-	out := make([]byte, 44+2*n)
-	copy(out, "RIFF")
-	binary.LittleEndian.PutUint32(out[4:], uint32(36+2*n))
-	copy(out[8:], "WAVEfmt ")
-	binary.LittleEndian.PutUint32(out[16:], 16)
-	binary.LittleEndian.PutUint16(out[20:], 1) // PCM
-	binary.LittleEndian.PutUint16(out[22:], 1) // mono
-	binary.LittleEndian.PutUint32(out[24:], 8000)
-	binary.LittleEndian.PutUint32(out[28:], 16000)
-	binary.LittleEndian.PutUint16(out[32:], 2)
-	binary.LittleEndian.PutUint16(out[34:], 16)
-	copy(out[36:], "data")
-	binary.LittleEndian.PutUint32(out[40:], uint32(2*n))
-	for i := 0; i < n; i++ {
-		v := int32(0)
-		for _, t := range r.tracks {
-			if i < len(t.samples) {
-				v += int32(t.samples[i])
-			}
-		}
-		x := int16(max(-32768, min(32767, v)))
-		binary.LittleEndian.PutUint16(out[44+2*i:], uint16(x))
+	pos := r.pos[which]
+	if pos < at-r.samples(recordSlack) {
+		pos = at
 	}
-	return out, time.Duration(n) * time.Second / 8000
+	if pos+n > r.samples(maxRecording) {
+		return // pos never passes what is kept
+	}
+	r.pos[which] = pos + n
+	size := r.samples(recordChunk)
+	for i, v := range pcm.Decode(frame) {
+		at := pos + i
+		for len(r.chunks) <= at/size {
+			r.chunks = append(r.chunks, nil)
+		}
+		if r.chunks[at/size] == nil {
+			r.chunks[at/size] = make([]int16, size)
+		}
+		s := &r.chunks[at/size][at%size]
+		*s = int16(max(-32768, min(32767, int32(*s)+int32(v))))
+	}
+}
+
+// length is how long the recording is so far.
+func (r *recorder) length() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return time.Duration(max(r.pos[0], r.pos[1])) * time.Second / time.Duration(r.rate)
+}
+
+// writeWAV writes the recording as a mono WAV file.
+func (r *recorder) writeWAV(w io.Writer) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := max(r.pos[0], r.pos[1])
+	head := make([]byte, 44)
+	copy(head, "RIFF")
+	binary.LittleEndian.PutUint32(head[4:], uint32(36+2*n))
+	copy(head[8:], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(head[16:], 16)
+	binary.LittleEndian.PutUint16(head[20:], 1) // PCM
+	binary.LittleEndian.PutUint16(head[22:], 1) // mono
+	binary.LittleEndian.PutUint32(head[24:], uint32(r.rate))
+	binary.LittleEndian.PutUint32(head[28:], uint32(2*r.rate))
+	binary.LittleEndian.PutUint16(head[32:], 2)
+	binary.LittleEndian.PutUint16(head[34:], 16)
+	copy(head[36:], "data")
+	binary.LittleEndian.PutUint32(head[40:], uint32(2*n))
+	if _, err := w.Write(head); err != nil {
+		return err
+	}
+	size := r.samples(recordChunk)
+	silence, buf := make([]int16, size), make([]byte, 0, 2*size)
+	for i := 0; i*size < n; i++ {
+		chunk := r.chunks[i]
+		if chunk == nil {
+			chunk = silence
+		}
+		buf, _ = binary.Append(buf[:0], binary.LittleEndian, chunk[:min(size, n-i*size)])
+		if _, err := w.Write(buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// save writes the recording to a new file, or leaves none.
+func (r *recorder) save(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	err = r.writeWAV(f)
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		os.Remove(path)
+	}
+	return err
 }
 
 // saveRecording writes a finished call's recording when the policy wants
@@ -99,25 +151,38 @@ func (s *Service) saveRecording(ctx context.Context, b *audioBridge) {
 	if b.rec == nil || b.recordID == 0 {
 		return
 	}
+	s.saveCallRecording(ctx, b.rec, b.recordID, b.byAI)
+}
+
+func (s *Service) saveCallRecording(ctx context.Context, rec *recorder, recordID int64, byAI bool) {
+	if rec == nil || recordID == 0 {
+		return
+	}
+	rec.mu.Lock()
+	if rec.saved {
+		rec.mu.Unlock()
+		return
+	}
+	rec.saved = true
+	rec.mu.Unlock()
 	keep := s.opts.KeepRecording
-	if keep == nil || !keep(ctx, s.DeviceID(), b.byAI) {
+	if keep == nil || !keep(ctx, s.DeviceID(), byAI) {
 		return
 	}
-	data, length := b.rec.wav()
-	if length < time.Second {
+	if rec.length() < time.Second {
 		return
 	}
-	rel := filepath.Join(safeName(s.DeviceID()), fmt.Sprintf("call-%d-%s.wav", b.recordID, b.rec.start.Format("20060102-150405")))
+	rel := filepath.Join(safeName(s.DeviceID()), fmt.Sprintf("call-%d-%s.wav", recordID, rec.start.Format("20060102-150405")))
 	path := filepath.Join(s.opts.RecordingDir, rel)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		s.note(ctx, "warn", "保存通话录音失败："+err.Error())
 		return
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := rec.save(path); err != nil {
 		s.note(ctx, "warn", "保存通话录音失败："+err.Error())
 		return
 	}
-	if err := s.store.SetCallRecording(ctx, b.recordID, rel); err != nil {
+	if err := s.store.SetCallRecording(ctx, recordID, rel); err != nil {
 		s.note(ctx, "warn", "保存通话录音失败："+err.Error())
 		return
 	}

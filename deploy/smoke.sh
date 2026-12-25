@@ -48,7 +48,8 @@ fi
 
 check=4
 script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P) || fail "无法定位脚本目录"
-TAG=x DATA_DIR=/tmp/x docker compose -f "$script_dir/compose.yaml" config -q || fail "compose 配置无效"
+config=$(TAG=x DATA_DIR=/tmp/x HOST_VOICE= docker compose -f "$script_dir/compose.yaml" config) || fail "compose 配置无效"
+printf '%s\n' "$config" | grep -q 'HAOBOT_HOST_VOICE: ""' || fail "HOST_VOICE 为空时 compose 没有把主机通话关掉"
 
 check=5
 if ! result=$(run -d --cap-drop ALL --security-opt no-new-privileges:true \

@@ -84,7 +84,8 @@ func (s *Server) openCallAudio(w http.ResponseWriter, r *http.Request, svc *serv
 			return nil, nil
 		}
 	}
-	stream, err := svc.AttachCallAudio(a)
+	best, _ := audioFormat(r.URL.Query())
+	stream, err := svc.AttachCallAudio(a, best)
 	if err != nil {
 		var code service.AudioRejection
 		if !errors.As(err, &code) {

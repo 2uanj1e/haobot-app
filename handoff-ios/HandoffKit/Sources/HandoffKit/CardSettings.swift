@@ -21,6 +21,7 @@ public func forwardingNumber(_ text: String) -> String? {
     public enum Forward: Equatable, Sendable { case notAsked, asking, loaded([Forwarding]), failed(String) }
 
     private struct CardAssistant: Codable { let enabled: Bool }
+    private struct LineChange: Encodable { let line: VoiceLine }
     private struct ForwardChange: Encodable { let reason: Int, enabled: Bool, number: String }
 
     private let api: API
@@ -40,6 +41,7 @@ public func forwardingNumber(_ text: String) -> String? {
     public private(set) var savingSwitch = false
     public private(set) var savingDelay = false
     public private(set) var renaming = false
+    public private(set) var switchingLine = false
     // A GET already in flight must not undo a later edit or refresh.
     @ObservationIgnored private var switchRevision = 0
     @ObservationIgnored private var settingsRevision = 0
@@ -114,6 +116,21 @@ public func forwardingNumber(_ text: String) -> String? {
         } catch {
             assistant = previous
             notice = operationErrorText(error)
+        }
+    }
+
+    /// Moves the card's calls to the host or the module, or tries the same line again.
+    /// True once the server is at it; the card's status tells the rest.
+    public func setLine(_ line: VoiceLine) async -> Bool {
+        guard !switchingLine else { return false }
+        switchingLine = true
+        defer { switchingLine = false }
+        do {
+            let _: OK = try await api.send("PUT", cardPath + "/voice-line", LineChange(line: line), timeout: 30)
+            return true
+        } catch {
+            notice = operationErrorText(error)
+            return false
         }
     }
 

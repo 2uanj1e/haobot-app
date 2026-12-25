@@ -90,6 +90,20 @@ nonisolated final class CallWalk: WalkCase {
         try checkCard("副号", in: app.scrollViews.containing(.staticText, identifier: "call.duration").firstMatch)
     }
 
+    // Answering shows 正在接通… and swaps it for the timer as soon as the line
+    // connects, which can land between two separate XCUI queries: the vanished
+    // text then costs seconds of XCTest retries or a hittability failure. Read
+    // both from one snapshot. activeCall() later checks the timer is hittable.
+    private func presentsCall() -> Bool {
+        guard let screen = try? app.snapshot() else { return false }
+        func found(_ node: any XCUIElementSnapshot) -> Bool {
+            if ["call.connecting", "call.duration"].contains(node.identifier),
+               !node.frame.isEmpty, node.frame.intersects(screen.frame) { return true }
+            return node.children.contains(where: found)
+        }
+        return found(screen)
+    }
+
     // A call that ends goes straight to 通话结束. Its audio closes a moment
     // before the status changes, which must not flash an audio problem.
     private func endsQuietly(_ what: String) throws {
@@ -113,9 +127,7 @@ nonisolated final class CallWalk: WalkCase {
         try tap("这次不用 AI")
         try wait("The AI countdown did not disappear.") { !label("AI 将在").exists && !button("这次不用 AI").exists }
         try tap("接听")
-        try wait("Answer did not present the call immediately.", seconds: 2) {
-            visible(app.staticTexts["call.connecting"].firstMatch) || visible(app.staticTexts["call.duration"].firstMatch)
-        }
+        try wait("Answer did not present the call immediately.", seconds: 2) { presentsCall() }
         try activeCall()
         try shot("in-call-" + variant)
         try openRow(button("静音"), "mute")
@@ -367,5 +379,44 @@ nonisolated final class CallWalk: WalkCase {
         try wait("The international number should be dialable.") {
             number.current?.label == "+100" && button("拨号").isEnabled
         }
+    }
+
+    func test11CallWaitingHoldSwapResume() throws {
+        try XCTSkipUnless(environment("HOST_VOICE") == "1", "Requires HOST_VOICE=1")
+        try prepare()
+        try incoming()
+        try tap("接听")
+        try activeCall()
+
+        // Second incoming call arrives as waiting (老王, 13900000004).
+        try modem("call", card: modemName, ["from": "13900000004"])
+        try see(label("新来电"), "waiting call header", seconds: 12)
+        try see(label("老王"), "waiting caller name")
+        try see(button("保持并接听"), "hold and accept button")
+
+        try tap("保持并接听")
+        try wait("Waiting dock did not dismiss after tapping hold and accept.", seconds: 4) {
+            !button("保持并接听").exists && presentsCall()
+        }
+        try see(label("已保持 · 张师傅"), "held bar for first call", seconds: 12)
+        try see(label("老王"), "active second caller")
+        try control("call-waiting-held")
+
+        // Swap back to 张师傅.
+        try openRow(button("切换"), "swap back to first call")
+        try see(label("已保持 · 老王"), "held bar for second call", seconds: 12)
+        try see(label("张师傅"), "active first caller")
+        try control("call-waiting-swapped")
+
+        // Remote hangup of 张师傅 auto-resumes 老王.
+        try modem("hangup", card: modemName, ["from": "13900000003"])
+        try wait("Held bar did not disappear after first call ended.", seconds: 12) {
+            !label("已保持 · 老王").exists && button("挂断").exists
+        }
+        try see(label("老王"), "auto-resumed second caller")
+        try control("call-connected")
+
+        try openRow(button("挂断"), "end auto-resumed call")
+        try endsQuietly("local hangup after auto-resume")
     }
 }

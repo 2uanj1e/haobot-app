@@ -18,6 +18,7 @@ func (s *Server) decline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	useAssistant := cfg.Decline == "assistant" && s.AssistantUsable != nil && s.AssistantUsable(ctx, svc.DeviceID())
+	s.logCallControl(r, "decline", "toAssistant", useAssistant)
 	handled, err := svc.Decline(ctx, useAssistant)
 	if err != nil {
 		s.opError(w, err)

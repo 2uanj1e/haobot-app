@@ -103,8 +103,22 @@ export interface DeviceStatus {
   identity: { imei: string; imsi: string; iccid: string; number: string; smsc: string };
   health: DeviceHealth;
   calls: LiveCall[];
-  audio: { active: boolean; listeners: number; error?: string; rxPerSecond: number; maxGapMs: number; micFrames: number; fillFrames: number };
+  audio: { active: boolean; listeners: number; error?: string; rate: number; rxPerSecond: number; maxGapMs: number; micFrames: number; fillFrames: number };
   assistant: AssistantLive;
+  voice: DeviceVoice;
+}
+
+export type VoiceLine = "host" | "module";
+
+// DeviceVoice is which way a device's calls go and whether they can come in.
+export interface DeviceVoice {
+  line: VoiceLine | ""; // chosen; empty before the module has come up once
+  using: VoiceLine | ""; // differs from line while the host line could not start
+  state: "ok" | "starting" | "switching" | "down" | "off";
+  detail: string;
+  since: string | null; // calls cannot come in since
+  retry: boolean; // choosing line again may help
+  blocked: string; // why it cannot be switched now, empty when it can
 }
 
 export interface TranscriptLine {
@@ -176,7 +190,14 @@ export interface Named {
   avatar?: string;
 }
 
-export interface LiveCall extends Named {
+// CallSound is what a call's voice came in: no codec on a module's call, and
+// nothing on one that was not answered or is from before this was kept.
+export interface CallSound {
+  codec?: string; // "EVS", "AMR-WB" or "AMR"
+  rate?: number; // Hz
+}
+
+export interface LiveCall extends Named, CallSound {
   generation: string;
   silent: boolean;
   id: number;
@@ -188,7 +209,7 @@ export interface LiveCall extends Named {
   recordId: number;
 }
 
-export interface CallRecord extends Named {
+export interface CallRecord extends Named, CallSound {
   id: number;
   deviceId: string;
   peer: string;
@@ -394,6 +415,7 @@ export interface NotifyRules {
   summaries: boolean;
   skipCallCategories: string[];
   skipUrgentToo: boolean;
+  skipOutages: boolean; // cards that calls cannot reach
 }
 
 export interface TelegramConfig {

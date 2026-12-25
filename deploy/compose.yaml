@@ -3,6 +3,20 @@ services:
     image: phone-handoff-backend:${TAG:?}
     container_name: phone-handoff
     restart: unless-stopped
+    # Host voice lines get up to 20 s to deregister and stop their ims
+    # connection on the way out; Docker's default is 10 s.
+    stop_grace_period: 30s
+    environment:
+      # USB ports of the modules whose calls go through the host unless
+      # chosen otherwise in the web UI or the App. See README, 主机通话.
+      HAOBOT_HOST_VOICE: "${HOST_VOICE:-}"
+      # "standard" sends our voice at no more than 12.65 kbit/s; otherwise it
+      # goes up to 23.85. "evs" uses EVS with phones that have it, in an image
+      # built with it.
+      HAOBOT_HOST_VOICE_QUALITY: "${HOST_VOICE_QUALITY:-}"
+      # Collect garbage before mem_limit below is reached: an hour's recording
+      # of a host line takes 115 MB, and Go would let twice that build up.
+      GOMEMLIMIT: 400MiB
     ports:
       - "${HOST_PORT:-9081}:9081"
     volumes:

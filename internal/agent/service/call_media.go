@@ -11,7 +11,7 @@ func (a *AudioStream) Done() <-chan struct{} { return a.done }
 
 // All stream selection, ownership transfers and revocations happen under
 // audioMu, the same lock used by both PCM directions.
-func (s *Service) attachLocked(a CallTarget, speak bool) *AudioStream {
+func (s *Service) attachLocked(a CallTarget, speak bool, best int) *AudioStream {
 	// A path handoff can open a new socket before the old TCP connection
 	// observes its close. Keep exactly one registration for this stream.
 	if a.Phone != 0 || a.Stream != "" {
@@ -21,7 +21,7 @@ func (s *Service) attachLocked(a CallTarget, speak bool) *AudioStream {
 			}
 		}
 	}
-	l := &AudioStream{svc: s, target: a, frames: make(chan []byte, 50), done: make(chan struct{})}
+	l := &AudioStream{svc: s, target: a, frames: make(chan []byte, 50), done: make(chan struct{}), rates: streamRates{best: best}}
 	if s.listeners == nil {
 		s.listeners = map[*AudioStream]bool{}
 	}
@@ -84,6 +84,9 @@ func (s *Service) publishMedia(c CallInfo) {
 				continue
 			}
 			l.target.Generation = c.Generation
+		} else if l.target.Generation != "" && l.target.Generation != c.Generation {
+			s.dropLocked(l)
+			continue
 		}
 		if c.Owner.Phone != 0 || c.Owner.Stream != "" {
 			if !c.Owner.sameOwner(l.target) {
@@ -145,7 +148,9 @@ type AudioRejection string
 func (AudioRejection) Error() string { return errStaleCall.Error() }
 func (AudioRejection) Unwrap() error { return errStaleCall }
 
-func (s *Service) AttachCallAudio(a CallTarget) (*AudioStream, error) {
+// AttachCallAudio connects a client to the call it means. best is the highest
+// sample rate it knows, 8 kHz at least, see audio_rate.go.
+func (s *Service) AttachCallAudio(a CallTarget, best int) (*AudioStream, error) {
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
 	c := s.media
@@ -156,7 +161,7 @@ func (s *Service) AttachCallAudio(a CallTarget) (*AudioStream, error) {
 		return nil, AudioRejection("revoked")
 	}
 	if a.Phone == 0 && a.Stream != "" && a.Operation != "" && a.Generation == "" && c.Generation == "" {
-		return s.attachLocked(a, true), nil
+		return s.attachLocked(a, true, best), nil
 	}
 	if c.Generation == "" {
 		if a.Generation != "" {
@@ -175,7 +180,7 @@ func (s *Service) AttachCallAudio(a CallTarget) (*AudioStream, error) {
 		if a.State != "assistant" {
 			return nil, AudioRejection("assistant")
 		}
-		return s.attachLocked(a, false), nil
+		return s.attachLocked(a, false, best), nil
 	}
 	if (a.State == "assistant" || a.Phone != 0 || c.Owner.Phone != 0 || c.Owner.Stream != "") && !a.sameOwner(c.Owner) {
 		if a.Phone != c.Owner.Phone {
@@ -183,7 +188,7 @@ func (s *Service) AttachCallAudio(a CallTarget) (*AudioStream, error) {
 		}
 		return nil, AudioRejection("stream")
 	}
-	return s.attachLocked(a, true), nil
+	return s.attachLocked(a, true, best), nil
 }
 
 func (s *Service) takeover(ctx context.Context) error {

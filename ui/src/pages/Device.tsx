@@ -13,6 +13,7 @@ import { SignalBars } from "../components/Visuals";
 import { SimDialogs, type SimDialog } from "../components/SimDialogs";
 import { HealthCard } from "../components/HealthCard";
 import { ForwardingCard } from "../components/ForwardingCard";
+import { VoiceLineCard } from "../components/VoiceLineCard";
 import { DeviceAvatar, DeviceIdentity } from "../components/DeviceIdentity";
 import { AutoUnlock, PinProtectionNote } from "../components/AutoUnlock";
 
@@ -123,13 +124,14 @@ export function Device() {
             )}
             {tab === "calls" &&
               (d.online ? (
-                <div className="grid gap-5 lg:grid-cols-2">
+                <div className="grid gap-5 lg:grid-cols-2 lg:items-start">
+                  <VoiceLineCard d={d} />
                   <ForwardingCard d={d} />
                 </div>
               ) : (
                 <Card>
                   <Empty icon={PhoneForwarded} title="设备离线">
-                    呼叫转移需要从模组读取，设备连接后再来设置。
+                    通话线路和呼叫转移都在模组上设置，设备连接后再来。
                   </Empty>
                 </Card>
               ))}

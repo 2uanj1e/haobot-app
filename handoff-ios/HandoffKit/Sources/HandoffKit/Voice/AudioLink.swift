@@ -54,6 +54,7 @@ private final class Opening: NSObject, URLSessionWebSocketDelegate {
 
 private final class LiveAudioSocket: AudioSocket {
     private let task: URLSessionWebSocketTask
+    private let audio = SocketAudio()
 
     init(_ task: URLSessionWebSocketTask) { self.task = task }
     deinit { task.cancel() }
@@ -77,15 +78,18 @@ private final class LiveAudioSocket: AudioSocket {
         }
     }
 
-    func send(_ data: Data) async throws { try await task.send(.data(data)) }
+    func send(_ data: Data) async throws {
+        for message in audio.messages(for: data) { try await task.send(message) }
+    }
 
     func receive() async throws -> Data {
         while true {
             try Task.checkCancellation()
             switch try await task.receive() {
-            case let .data(data): return data
+            case let .data(data): return audio.frame(from: data)
             case let .string(text) where text.hasPrefix("audio-error:"):
                 throw audioRejection(String(text.dropFirst("audio-error:".count))) ?? APIError.lost
+            case let .string(text): audio.told(text)
             default: continue
             }
         }
@@ -225,7 +229,7 @@ private final class LiveAudioSocket: AudioSocket {
                         let frame = try await socket.receive()
                         guard !Task.isCancelled else { return }
                         // A completed handshake followed by an immediate failure still spends one attempt.
-                        if frame.count == PCM.frameBytes {
+                        if PCM.Rate(frame: frame) != nil {
                             if self?.recovering == true { self?.recovering = false }
                             self?.lastPacket = .now
                             failures = 0

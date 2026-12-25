@@ -5,3 +5,4 @@ dist
 ui/node_modules
 .superpowers
 handoff-ios
+phone-handoff-backend-*.tar.gz*

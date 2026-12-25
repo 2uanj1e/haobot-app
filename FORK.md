@@ -109,6 +109,18 @@
 
 ## 合并时留意
 
+`go.mod` 的 `go` 行（本分支 1.27.4）和 gVisor 依赖会冲突，`deploy/Dockerfile` 的构建镜像要跟着 `go` 行走。
+
+### 主机 IMS、语音线路、掉线提醒与呼叫等待/保持（同期与 `callkit` 分支共享）
+
+- Go 版本升至 1.27.4（配合 `gvisor.dev/gvisor` 用户态网络栈）；新增 `internal/agent/{qmi,imsnet,sipnet,ims,aka,media,opus,pcm,hostvoice,simims}/`，AMR 编解码经 cgo 链接 `opencore-amr` / `vo-amrwbenc`，Opus 经 cgo 链接 `libopus`，`CGO_ENABLED=0` 时可正常回退。仓库不含任何 3GPP EVS 源码或二进制，仅保留可选的 `evsshim` 构建接口（`libevsshim.*` 已在 `.gitignore` 中忽略）。
+- 命令行新增 `ims-probe`、`ims-mode` 子命令和 `-host-voice` / `-host-voice-quality` 参数（`cmd/haobot-agent/{imsprobe,imsmode,hostvoice}.go`）。
+- 按卡切换主机/模组语音线路与通话编码/采样率显示（`internal/agent/service/{voice_line,audio_rate,host_voice}.go`、`internal/agent/settings/voice_line.go`、`internal/agent/web/{api_voice_line,call_audio_format}.go`、`ui/src/components/VoiceLineCard.tsx`、`handoff-ios/Handoff/Cards/VoiceLineSection.swift`）。
+- 掉线与恢复提醒（`internal/agent/service/outage.go`、`internal/agent/notify/outage_note.go`、`cmd/haobot-agent/outage.go`、`NotifyRules.skipOutages`）。
+- 通话中来电呼叫等待 / 保持 / 切换通话（`internal/agent/service/call_waiting.go`、`POST /api/devices/{id}/call/hold`、`CallCenter.swift`、`SystemCalls.swift`、`CallKitBridge.swift`、`InCallView.swift`、`AssistantCallView.swift`、`CallBanner.swift`）；`main` 分支保留免费 Apple 账号架构，来电和等待提醒在 App 内显示与接听，不包含 PushKit/APNs。
+- iOS 设置页重整为「电话 / 通用」（新增 `RecordingSettingsView`、`ConnectionView`、`AdvancedView`、`LogView`），`dev/version.sh` 自动附加提交数版本号。
+- 删除不再使用的 `internal/agent/assistant/resample.go`（改用 `internal/agent/pcm`）。
+
 上游 `TODO.md` 的「更多推送渠道」已列出 Bark。如果上游实现自己的 Bark 渠道，两边的 Bark 文件及 `KindBark` 定义也会冲突。上游「服务端 + iOS App」计划中的远程短信推送、来电上报和 CallKit 接听，与本分支的后续阶段重叠。
 
 每次合并时，`internal/agent/web/dist` 的冲突直接取任一方的完整目录，切勿手工合并生成文件。界面源码合并好后运行 `make ui`，提交重新生成的整个 `internal/agent/web/dist` 目录，再运行 `scripts/check.sh`。

@@ -36,6 +36,8 @@ type Manager struct {
 	services  map[string]*Service           // by endpoint key
 	selfTests map[string]chan store.Message // by token
 	lastErr   string
+
+	outages outages // handoff: see outage.go
 }
 
 // NewManager prepares a manager. With fixed ports it never discovers.

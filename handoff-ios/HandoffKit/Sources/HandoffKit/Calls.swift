@@ -29,7 +29,19 @@ public func durationText(_ seconds: Int) -> String {
     return minutes % 60 == 0 ? "\(hours) 小时" : "\(hours) 小时 \(minutes % 60) 分"
 }
 
+/// "EVS · 32 kHz"; nil when neither is known.
+private func soundText(_ codec: String?, _ rate: Int?) -> String? {
+    let parts = [codec ?? "", rate.map { $0 > 0 ? "\($0 / 1000) kHz" : "" } ?? ""].filter { !$0.isEmpty }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+}
+
+extension LiveCall {
+    public var sound: String? { soundText(codec, rate) }
+}
+
 extension CallRecord {
+    public var sound: String? { soundText(codec, rate) }
+
     public var isUnseenMissedCall: Bool { direction == "in" && status == "missed" && !seen }
 
     public var line: String {

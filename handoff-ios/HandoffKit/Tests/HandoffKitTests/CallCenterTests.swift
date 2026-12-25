@@ -959,3 +959,346 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         expectPosts(["answer"])
     }
 }
+
+@MainActor extension CallCenterTests {
+    private func cardWithCalls(_ calls: [[String: Any]], id: String = "sim", ai: Bool = false, aiRecord: Int = 0) throws -> Card {
+        let assistant: [String: Any] = ["active": ai, "recordId": aiRecord, "phase": ai ? "talking" : "", "error": "", "lines": []]
+        return try API.decode(JSONSerialization.data(withJSONObject: ["id": id, "calls": calls, "assistant": assistant]))
+    }
+
+    private func leg(_ state: String, record: Int, name: String = "张师傅", number: String = "13900000002") -> [String: Any] {
+        var c: [String: Any] = [
+            "id": record,
+            "state": state,
+            "recordId": record,
+            "startedAt": "2026-12-13T12:00:00Z",
+            "incoming": true,
+            "name": name,
+            "number": number,
+            "generation": "call-\(record)",
+        ]
+        if state == "active" || state == "held" {
+            c["answeredAt"] = "2026-12-13T12:00:05Z"
+        }
+        return c
+    }
+
+    @Test func sameCardWaitingHoldAndAcceptSwapAndAutoResume() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("incoming", record: 1)])])
+        server.reply()
+        await center.answer()
+        let active1 = try cardWithCalls([leg("active", record: 1)])
+        center.update([active1])
+        #expect(center.phase == .active(cardID: "sim", call: active1.calls[0]))
+
+        // Second incoming call arrives as waiting on the same card
+        let withWaiting = try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2, name: "李四")])
+        center.update([withWaiting])
+        #expect(center.phase == .active(cardID: "sim", call: withWaiting.calls[0]))
+        #expect(center.waitingCall?.call.recordId == 2)
+        #expect(center.waitingCall?.aiAt == nil)
+
+        // Hold & Accept
+        server.reply()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        await task.value
+        #expect(try callRequestBody(#require(server.requests.last)) == ["hold": true])
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-Generation") == "call-2")
+
+        let swappedIn = try cardWithCalls([leg("held", record: 1), leg("active", record: 2, name: "李四")])
+        center.update([swappedIn])
+        #expect(center.phase == .active(cardID: "sim", call: swappedIn.calls[1]))
+        #expect(center.heldCall?.call.recordId == 1)
+
+        // Swap back to call 1
+        server.reply()
+        #expect(await center.swapCalls().value)
+        #expect(server.requests.last?.url?.path == "/api/devices/sim/call/hold")
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-Generation") == "call-1")
+        let backTo1 = try cardWithCalls([leg("active", record: 1), leg("held", record: 2, name: "李四")])
+        center.update([backTo1])
+        #expect(center.phase == .active(cardID: "sim", call: backTo1.calls[0]))
+        #expect(center.heldCall?.call.recordId == 2)
+
+        // Remote hangup of call 1 leaves call 2 owned and active
+        let only2 = try cardWithCalls([leg("active", record: 2, name: "李四")])
+        center.update([only2])
+        #expect(center.phase == .active(cardID: "sim", call: only2.calls[0]))
+        #expect(center.heldCall == nil)
+    }
+
+    @Test func sameCardWaitingDeclineAndEndAndAccept() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("incoming", record: 1)])])
+        server.reply()
+        await center.answer()
+        let active1 = try cardWithCalls([leg("active", record: 1)])
+        center.update([active1])
+
+        // Decline waiting
+        center.update([try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2, name: "李四")])])
+        server.reply()
+        await center.declineWaiting()
+        #expect(server.requests.last?.url?.path == "/api/devices/sim/call/decline")
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-Generation") == "call-2")
+
+        // End & Accept
+        center.update([try cardWithCalls([leg("active", record: 1), leg("waiting", record: 3, name: "王五")])])
+        server.reply()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: false))
+        await task.value
+        #expect(try callRequestBody(#require(server.requests.last)) == ["hold": false])
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-Generation") == "call-3")
+    }
+
+    @Test func crossCardHoldAndAcceptSwapAndAutoResume() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("incoming", record: 1)], id: "sim1")])
+        server.reply()
+        await center.answer()
+        center.update([try cardWithCalls([leg("active", record: 1)], id: "sim1")])
+
+        // Second call arrives on sim2
+        let sim1Active = try cardWithCalls([leg("active", record: 1)], id: "sim1")
+        let sim2Ring = try cardWithCalls([leg("incoming", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1Active, sim2Ring])
+        #expect(center.waitingCall?.cardID == "sim2")
+        #expect(center.waitingCall?.call.recordId == 2)
+
+        // Hold & Accept across cards: holds sim1 first, then answers sim2
+        server.reply() // hold sim1
+        server.reply() // answer sim2
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        await task.value
+        let paths = server.requests.suffix(2).compactMap { $0.url?.path }
+        #expect(paths == ["/api/devices/sim1/call/hold", "/api/devices/sim2/call/answer"])
+
+        let sim1Held = try cardWithCalls([leg("held", record: 1)], id: "sim1")
+        let sim2Active = try cardWithCalls([leg("active", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1Held, sim2Active])
+        #expect(center.phase == .active(cardID: "sim2", call: sim2Active.calls[0]))
+        #expect(center.heldCall?.cardID == "sim1")
+
+        // Cross-card swap: holds sim2, resumes sim1
+        server.reply() // hold sim2
+        server.reply() // unhold sim1
+        #expect(await center.swapCalls().value)
+        let swapPaths = server.requests.suffix(2).compactMap { $0.url?.path }
+        #expect(swapPaths == ["/api/devices/sim2/call/hold", "/api/devices/sim1/call/hold"])
+
+        // When sim2 ends while sim1 is held, auto-resume triggers unhold on sim1
+        server.reply() // auto-resume unhold sim1
+        center.update([sim1Held])
+        try await waitUntil { server.requests.last?.url?.path == "/api/devices/sim1/call/hold" }
+        #expect(try callRequestBody(#require(server.requests.last)) == ["held": false])
+    }
+
+    @Test func loneHoldAndResumePreservesOwnership() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("incoming", record: 1)])])
+        server.reply()
+        await center.answer()
+        let active = try cardWithCalls([leg("active", record: 1)])
+        center.update([active])
+
+        server.reply()
+        #expect(await center.setHeld(true).value)
+        let held = try cardWithCalls([leg("held", record: 1)])
+        center.update([held])
+        #expect(center.phase == .active(cardID: "sim", call: held.calls[0]))
+        #expect(audio.events.last == .stop)
+
+        server.reply()
+        #expect(await center.setHeld(false).value)
+        center.update([active])
+        #expect(center.phase == .active(cardID: "sim", call: active.calls[0]))
+    }
+
+    @Test func switchingFlagDuringSwap() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("incoming", record: 1)])])
+        server.reply()
+        await center.answer()
+        let active1 = try cardWithCalls([leg("active", record: 1)])
+        center.update([active1])
+
+        let withHeld = try cardWithCalls([leg("held", record: 1), leg("active", record: 2, name: "李四")])
+        center.update([withHeld])
+        #expect(!center.switching)
+
+        let swapExchange = server.exchange()
+        let swapTask = center.swapCalls()
+        #expect(center.switching)
+        try await waitUntil { server.requests.last?.url?.path == "/api/devices/sim/call/hold" }
+        #expect(center.switching)
+        finishReply(swapExchange, "{}")
+        #expect(await swapTask.value)
+        #expect(!center.switching)
+    }
+
+    @Test func crossCardAnswerWaitingKeepsAssistantRunning() async throws {
+        defer { server.close() }
+        let center = center
+        let sim1AI = try cardWithCalls([leg("active", record: 1)], id: "sim1", ai: true, aiRecord: 1)
+        let sim2Ring = try cardWithCalls([leg("incoming", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1AI, sim2Ring])
+        #expect(center.phase == .assistant(cardID: "sim1", call: sim1AI.calls[0], ai: sim1AI.assistant))
+        #expect(center.waitingCall?.cardID == "sim2")
+        #expect(center.waitingCall?.call.recordId == 2)
+
+        // Cross-card answer during AI must NOT hold or hang up sim1.
+        server.reply() // answer sim2 only
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        await task.value
+        let paths = server.requests.compactMap { $0.url?.path }
+        #expect(paths == ["/api/devices/sim2/call/answer"])
+
+        let sim2Active = try cardWithCalls([leg("active", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1AI, sim2Active])
+        #expect(center.phase == .active(cardID: "sim2", call: sim2Active.calls[0]))
+        #expect(center.heldCall == nil)
+
+        // When sim2 ends, focus returns cleanly to sim1's ongoing AI call.
+        center.update([sim1AI])
+        #expect(center.phase == .assistant(cardID: "sim1", call: sim1AI.calls[0], ai: sim1AI.assistant))
+    }
+
+    @Test func crossCardEndAndAnswerWaitingHangsUpAssistant() async throws {
+        defer { server.close() }
+        let center = center
+        let sim1AI = try cardWithCalls([leg("active", record: 1)], id: "sim1", ai: true, aiRecord: 1)
+        let sim2Ring = try cardWithCalls([leg("incoming", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1AI, sim2Ring])
+
+        server.reply() // hangup sim1 assistant
+        server.reply() // answer sim2
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: false))
+        await task.value
+        let paths = server.requests.compactMap { $0.url?.path }
+        #expect(paths == ["/api/devices/sim1/call/hangup", "/api/devices/sim2/call/answer"])
+        #expect(server.requests[0].value(forHTTPHeaderField: "X-Call-State") == "assistant")
+    }
+
+    @Test func answerWaitingWhileListeningToAssistantSwitchesAudioToWaitingCard() async throws {
+        defer { server.close() }
+        let center = center
+        let sim1AI = try cardWithCalls([leg("active", record: 1)], id: "sim1", ai: true, aiRecord: 1)
+        let sim2Ring = try cardWithCalls([leg("incoming", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1AI, sim2Ring])
+        await center.listen(true)
+        #expect(center.listening)
+        #expect(audio.events == [.start("sim1", mic: false)])
+
+        server.reply() // answer sim2
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        await task.value
+        #expect(!center.listening)
+        #expect(audio.events == [.start("sim1", mic: false), .stop, .start("sim2", mic: true)])
+    }
+
+    @Test func holdingOwnedCallWhileOtherCardHasAssistantKeepsOwnedFocus() async throws {
+        defer { server.close() }
+        let center = center
+        let sim1AI = try cardWithCalls([leg("active", record: 1)], id: "sim1", ai: true, aiRecord: 1)
+        let sim2Ring = try cardWithCalls([leg("incoming", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1AI, sim2Ring])
+
+        server.reply()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        await task.value
+        let sim2Active = try cardWithCalls([leg("active", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1AI, sim2Active])
+        #expect(center.phase == .active(cardID: "sim2", call: sim2Active.calls[0]))
+
+        // Hold sim2 while sim1 is still running AI: focus must stay on owned sim2 so user can unhold.
+        let sim2Held = try cardWithCalls([leg("held", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1AI, sim2Held])
+        #expect(center.phase == .active(cardID: "sim2", call: sim2Held.calls[0]))
+        #expect(center.heldCall == nil)
+    }
+
+    @Test func holdAndAcceptConnectingPreservesHeldCallAndSystemCalls() async throws {
+        defer { server.close() }
+        let center = center
+        let system = center.systemCalls
+
+        // Call 1 rings and is answered in-app (free-account model starts CallKit on active/connecting).
+        let call1Ringing = try cardWithCalls([leg("incoming", record: 1)])
+        center.update([call1Ringing])
+        #expect(system.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall).isEmpty)
+        server.reply()
+        await center.answer()
+        let call1Active = try cardWithCalls([leg("active", record: 1)])
+        center.update([call1Active])
+        let started1 = system.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall)
+        let id1 = try #require(system.systemID(cardID: "sim", recordID: 1))
+        #expect(started1 == [.start(id1, number: "13900000002", name: "张师傅", outgoing: false), .connected(id1)])
+
+        // Call 2 arrives as waiting (shown in-app; CallKit stays with Call 1).
+        let withWaiting = try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2, name: "李四")])
+        center.update([withWaiting])
+        #expect(system.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall).isEmpty)
+
+        // Answer Call 2 with holdCurrent=true while POST /answer is still in flight.
+        let answerExchange = server.exchange()
+        let answerTask = try #require(center.beginAnswerWaiting(holdCurrent: true))
+
+        // Immediately (before HTTP response): Call 1 stays in heldCall, waitingCall is cleared,
+        // and SystemCalls.sync holds Call 1 before starting Call 2 (NO .end).
+        #expect(center.phase == .connecting(cardID: "sim", number: "13900000002"))
+        #expect(center.heldCall?.call.recordId == 1)
+        #expect(center.waitingCall == nil)
+        let duringConnecting = system.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall, switching: center.switching)
+        var startedID2: UUID?
+        if duringConnecting.count == 2,
+           case .setHeld(id1, true) = duringConnecting[0],
+           case let .start(id2, "13900000002", "李四", false) = duringConnecting[1] {
+            startedID2 = id2
+        } else {
+            Issue.record("expected hold then start, got \(duringConnecting)")
+        }
+        #expect(system.systemID(cardID: "sim", recordID: 1) == id1)
+
+        // Server answers and sends snapshot with Call 1 held, Call 2 active.
+        try await waitUntil { server.requests.last?.url?.path == "/api/devices/sim/call/answer" }
+        finishReply(answerExchange, "{}")
+        await answerTask.value
+        let settledSnapshot = try cardWithCalls([leg("held", record: 1), leg("active", record: 2, name: "李四")])
+        center.update([settledSnapshot])
+        let settled = system.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall, switching: center.switching)
+        if let startedID2 {
+            #expect(settled == [.connected(startedID2)])
+            #expect(system.systemID(cardID: "sim", recordID: 2) == startedID2)
+        }
+        #expect(system.systemID(cardID: "sim", recordID: 1) == id1)
+    }
+
+    @Test func crossCardConnectingHangupTargetsWaitingCard() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("incoming", record: 1)], id: "sim1")])
+        server.reply()
+        await center.answer()
+        let sim1Active = try cardWithCalls([leg("active", record: 1)], id: "sim1")
+        let sim2Ring = try cardWithCalls([leg("incoming", record: 2, name: "李四")], id: "sim2")
+        center.update([sim1Active, sim2Ring])
+
+        server.reply() // hold sim1
+        let answerExchange = server.exchange() // answer sim2 in flight
+        let answerTask = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { server.requests.last?.url?.path == "/api/devices/sim2/call/answer" }
+
+        server.reply() // hangup sim2
+        let hangupOK = await center.endCall().value
+        #expect(hangupOK)
+        answerExchange.finish()
+        await answerTask.value
+        #expect(server.requests.last?.url?.path == "/api/devices/sim2/call/hangup")
+    }
+}

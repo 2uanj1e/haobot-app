@@ -27,7 +27,7 @@ func (s screen) decision(ctx context.Context, number string) callrules.Decision 
 	return cfg.Decide(number, s.now())
 }
 
-func (s screen) AnswerAfter(ctx context.Context, deviceID, number string) (time.Duration, bool) {
+func (s screen) AnswerAfter(ctx context.Context, deviceID, number string, rates service.AssistantRates) (time.Duration, bool) {
 	if !s.on(ctx, deviceID) {
 		return 0, false
 	}
@@ -35,8 +35,8 @@ func (s screen) AnswerAfter(ctx context.Context, deviceID, number string) (time.
 	if action == callrules.Ring || action == callrules.Hangup {
 		return 0, false
 	}
-	delay, ok := s.Assistant.AnswerAfter(ctx, deviceID, number)
-	if ok && (action == callrules.Assistant || s.busy(deviceID)) {
+	delay, ok := s.Assistant.AnswerAfter(ctx, deviceID, number, rates)
+	if ok && (action == callrules.Assistant || (s.busy != nil && s.busy(deviceID))) {
 		return 0, true
 	}
 	return delay, ok

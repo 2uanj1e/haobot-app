@@ -122,8 +122,9 @@ nonisolated final class OutageWalk: WalkCase {
             try tab("设置")
             try see(label("连上家里才能改"), "the offline settings explanation")
             try topShot("offline-settings")
-            for title in ["AI 代接", "来电处理", "通知"] {
-                let entry = list.cells.containing(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+            for title in ["AI 代接", "来电处理", "通话录音", "通知"] {
+                // Not the header 通知和显示.
+                let entry = list.cells.containing(NSPredicate(format: "label == %@ OR label BEGINSWITH %@", title, title + "、")).firstMatch
                 guard entry.exists else { throw WalkIssue("The offline settings row for \(title) was missing.") }
                 let actions = entry.buttons.allElementsBoundByIndex.compactMap { $0.current }
                 guard let cell = entry.current, (!cell.isEnabled || !actions.isEmpty), !actions.contains(where: { $0.isEnabled }) else {
@@ -131,11 +132,11 @@ nonisolated final class OutageWalk: WalkCase {
                 }
             }
         }
-        visit("offline-about") {
+        visit("offline-connection") {
             try tab("设置")
-            try openRow(row("关于"), "About")
-            try see(app.navigationBars["关于"], "About's title")
-            try topShot("offline-about-top")
+            try openRow(row("连接", "断了"), "the connection")
+            try see(app.navigationBars["连接"], "the connection's title")
+            try topShot("offline-connection-top")
         }
         visit("offline-accessibility-title") {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]

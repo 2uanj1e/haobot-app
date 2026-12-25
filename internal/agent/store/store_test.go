@@ -193,6 +193,46 @@ func TestOpenMigratesFirstReleaseSchema(t *testing.T) {
 	}
 }
 
+// A database from before calls had a codec and a rate gets the two columns, its
+// calls stay without them, and the statements of the release before still work.
+func TestOpenAddsCallSound(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	at := time.Unix(1000, 0)
+	old, err := s.StartCall(ctx, CallRecord{DeviceID: "a", Number: "13900000001", Direction: DirectionIn, Status: CallRinging, StartedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"codec", "rate"} {
+		if _, err := s.db.Exec("ALTER TABLE calls DROP COLUMN " + column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if c, err := s.GetCall(ctx, old.ID); err != nil || c.Peer != "13900000001" || c.Codec != "" || c.Rate != 0 {
+		t.Fatalf("old call = %+v, %v", c, err)
+	}
+	if err := s.SetCallSound(ctx, old.ID, "EVS", 32000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO calls (device_id, peer, number, direction, status, started_at, seen) VALUES ('a', 'b', 'b', 'in', 'missed', 2000, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	calls, _, err := s.ListCalls(ctx, "", "", 10, 0)
+	if err != nil || len(calls) != 2 || calls[0].Codec != "" || calls[0].Rate != 0 || calls[1].Codec != "EVS" || calls[1].Rate != 32000 {
+		t.Fatalf("calls = %+v, %v", calls, err)
+	}
+}
+
 func TestSessions(t *testing.T) {
 	s, ctx, now := openTest(t), context.Background(), time.Now()
 	if err := s.SetPasswordHash(ctx, "admin", "hash"); err != nil {

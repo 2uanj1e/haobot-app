@@ -23,9 +23,11 @@ import (
 
 type holdCall struct{}
 
-func (holdCall) AnswerAfter(context.Context, string, string) (time.Duration, bool) { return 0, false }
-func (holdCall) Ready(string) (bool, error)                                        { return true, nil }
-func (holdCall) Handle(_ context.Context, c *service.AssistantCall)                { <-c.Done() }
+func (holdCall) AnswerAfter(context.Context, string, string, service.AssistantRates) (time.Duration, bool) {
+	return 0, false
+}
+func (holdCall) Ready(string) (bool, error)                         { return true, nil }
+func (holdCall) Handle(_ context.Context, c *service.AssistantCall) { <-c.Done() }
 
 func awaitCall(t *testing.T, condition func() bool) {
 	t.Helper()
@@ -41,7 +43,7 @@ func awaitCall(t *testing.T, condition func() bool) {
 	}
 }
 
-func phoneCallServer(t *testing.T) (*Server, *simmodem.Device) {
+func phoneCallServer(t *testing.T, change ...func(*service.Options)) (*Server, *simmodem.Device) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "calls.db"))
 	if err != nil {
@@ -53,7 +55,11 @@ func phoneCallServer(t *testing.T) (*Server, *simmodem.Device) {
 	simmodem.Default = simmodem.NewHub(1)
 	dev := simmodem.Default.Device("sim0")
 	log := slog.New(slog.DiscardHandler)
-	m := service.NewManager(service.Options{Storage: "ME", PollInterval: time.Hour, Assistant: holdCall{}, VoiceRecovery: time.Millisecond}, nil, transport.KindSim, st, log)
+	opts := service.Options{Storage: "ME", PollInterval: time.Hour, Assistant: holdCall{}, VoiceRecovery: time.Millisecond}
+	for _, c := range change {
+		c(&opts)
+	}
+	m := service.NewManager(opts, nil, transport.KindSim, st, log)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); m.Run(ctx) }()

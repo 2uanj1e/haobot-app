@@ -30,6 +30,9 @@ const (
 // primeVoice turns on voice over USB as soon as the modem is connected.
 // On failure, enableVoice retries at the next call and reports any error there.
 func (s *Service) primeVoice(ctx context.Context, m *modem.Modem) bool {
+	if s.host != nil { // handoff: host voice, see host_voice.go
+		return false
+	}
 	if err := m.SetVoiceOverUSB(ctx, true); err != nil {
 		return false
 	}
@@ -40,6 +43,9 @@ func (s *Service) primeVoice(ctx context.Context, m *modem.Modem) bool {
 // keepVoiceOn turns voice over USB back on when an idle modem has lost it, as
 // one does that was still starting up at connect time. Session goroutine only.
 func (s *Service) keepVoiceOn(ctx context.Context, m *modem.Modem, status modem.Status) {
+	if s.host != nil { // handoff: host voice, see host_voice.go
+		return
+	}
 	if status.SIM != modem.SIMReady || len(s.calls.tracked) > 0 {
 		return
 	}
@@ -102,6 +108,9 @@ func (s *Service) markVoiceUsed(answered bool) {
 
 // restVoice keeps calls from being dialed or answered for d. Session goroutine only.
 func (s *Service) restVoice(d time.Duration) {
+	if s.host != nil { // handoff: host voice needs no pause between calls, see host_voice.go
+		return
+	}
 	if s.opts.VoiceRecovery != 0 {
 		d = s.opts.VoiceRecovery
 	}
@@ -129,7 +138,7 @@ func (s *Service) doPickup(ctx context.Context, fn func(context.Context, *modem.
 		if err := s.refreshTarget(ctx, m); err != nil {
 			return err
 		}
-		t := s.ringingCall()
+		t := s.ringingTarget(ctx)
 		if t == nil || !s.allowed(ctx, t, "ringing") || (first != nil && t != first) {
 			return errors.New("没有正在响铃的来电")
 		}

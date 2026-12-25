@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/callrules"
+	"github.com/f0rmatting/haobot/internal/agent/pcm"
 	"github.com/f0rmatting/haobot/internal/agent/service"
 	"github.com/f0rmatting/haobot/internal/agent/store"
 )
@@ -117,7 +118,7 @@ func TestUnpairDuringAudio(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := service.CallTarget{Phone: phones[0].ID, Generation: svc.Snapshot().Calls[0].Generation, State: "assistant"}
-	stream, err := svc.AttachCallAudio(a)
+	stream, err := svc.AttachCallAudio(a, pcm.Narrow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +133,7 @@ func TestUnpairDuringAudio(t *testing.T) {
 	if svc.Snapshot().Audio.Listeners != 0 {
 		t.Fatal("listener not detached")
 	}
-	if _, err := svc.AttachCallAudio(a); err == nil {
+	if _, err := svc.AttachCallAudio(a, pcm.Narrow); err == nil {
 		t.Fatal("revoked phone reconnected")
 	}
 }

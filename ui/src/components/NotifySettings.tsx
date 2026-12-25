@@ -1,7 +1,7 @@
 import clsx from "clsx";
 import { useEffect, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, BellRing, Bot, Check, ChevronDown, CircleHelp, MessageSquareText, PhoneCall, PhoneMissed, Save, Search, Send } from "lucide-react";
+import { AlertTriangle, BellRing, Bot, Check, ChevronDown, CircleHelp, MessageSquareText, PhoneCall, PhoneMissed, PhoneOff, Save, Search, Send } from "lucide-react";
 import { api, Unclassified, type ClassifierSettings, type NotifyRules, type NotifySettings, type TelegramChat, type TelegramConfig, type WebhookKind, type WebhookSettings } from "../lib/api";
 import { categoryStyle } from "../lib/categories";
 import { usePrefs } from "../lib/prefs";
@@ -440,6 +440,7 @@ function RulesCard({ data }: { data: NotifySettings }) {
             <Toggle icon={PhoneCall} label="来电提醒" hint="电话一响就推送" checked={form.ringing} onChange={(v) => set({ ringing: v })} />
             <Toggle icon={PhoneMissed} label="未接来电" checked={form.missed} onChange={(v) => set({ missed: v })} />
             <Toggle icon={Bot} label="AI 接听小结" hint="来电者、来意、是否回电" checked={form.summaries} onChange={(v) => set({ summaries: v })} />
+            <Toggle icon={PhoneOff} label="掉线提醒" hint="某张卡 5 分钟接不到电话，以及恢复时" checked={!form.skipOutages} onChange={(v) => set({ skipOutages: !v })} />
           </div>
           {form.summaries && (
             <div className="space-y-2.5 rounded-2xl bg-panel-2/50 p-3 ring-1 ring-line">

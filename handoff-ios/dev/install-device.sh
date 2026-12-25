@@ -26,7 +26,7 @@ fi
 derived_data=../.cache/xcode-device
 xcodebuild -project Handoff.xcodeproj -scheme Handoff -configuration Release \
 	-destination 'generic/platform=iOS' -allowProvisioningUpdates \
-	-derivedDataPath "$derived_data" build
+	-derivedDataPath "$derived_data" build $(dev/version.sh)
 
 devices=$(xcrun devicectl list devices --filter "$filter" \
 	--hide-default-columns --columns 'CoreDevice ID' --hide-headers)

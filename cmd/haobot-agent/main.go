@@ -47,6 +47,8 @@ const usage = `用法:
   haobot-agent [serve] [参数]       接收短信并启动 Web（默认）
   haobot-agent passwd [参数]        设置 Web 登录密码
   haobot-agent at [参数] <AT指令>…  直接发送 AT 指令（调试用）
+  haobot-agent ims-probe [参数]      检查主机能否自己拉起 ims 连接、登记 IMS（connect、register 要先 ims-mode host）
+  haobot-agent ims-mode [参数] show|host|module  查看或切换模组自带 VoLTE（host、module 会重启模组）
   haobot-agent purge-binary [参数]  从数据库删除已保存的二进制短信（彩信通知除外）
   haobot-agent backup [参数]        备份数据库、密钥和通话录音（运行中也可以备份）
   haobot-agent restore [参数] 文件  在新机器上恢复备份（先停止 Agent）
@@ -76,6 +78,10 @@ func main() {
 		err = runPasswd(args)
 	case "at":
 		err = runAT(args)
+	case "ims-probe":
+		err = runIMSProbe(args) // handoff: host IMS phase B, see imsprobe.go
+	case "ims-mode":
+		err = runIMSMode(args) // handoff: host IMS phase C, see imsmode.go
 	case "purge-binary":
 		err = runPurgeBinary(args)
 	case "backup":
@@ -271,6 +277,8 @@ func runServe(args []string) error {
 	tlsCert := fs.String("tls-cert", "", "自己的证书文件（PEM），与 -tls-key 一起使用")
 	tlsKey := fs.String("tls-key", "", "证书私钥文件（PEM）")
 	debug := fs.Bool("debug", false, "输出调试日志")
+	hostList := registerHostVoice(fs) // handoff: host voice, see hostvoice.go
+	hostQuality := registerHostVoiceQuality(fs)
 	debugAudio := fs.Bool("debug-call-audio", false, "把每通电话的原始音频存到数据目录的 audio-debug 下（用于排查通话音质）")
 	fs.Parse(args)
 	if err := sim.validateAssistant(conn.base.Kind); err != nil {
@@ -347,7 +355,6 @@ func runServe(args []string) error {
 		on:        conf.AssistantOn,
 		rules:     conf.Calls,
 		now:       time.Now,
-		busy:      func(id string) bool { return otherCardBusy(devices, id) },
 		usable:    func(ctx context.Context) bool { return assistantConfigured(ctx, conf) },
 	}
 	if sim.assistant {
@@ -360,6 +367,7 @@ func runServe(args []string) error {
 		}}
 		calls.usable = func(context.Context) bool { return true }
 	}
+	voice := &hostVoice{list: *hostList, quality: *hostQuality, line: conf.VoiceLine} // handoff: host voice, see hostvoice.go
 	devices = service.NewManager(service.Options{
 		Storage:         strings.ToUpper(*storage),
 		ScanStorages:    splitStorages(*scan),
@@ -386,6 +394,8 @@ func runServe(args []string) error {
 			cfg, err := conf.Assistant(ctx)
 			return err == nil && cfg.ShouldRecord(byAssistant)
 		},
+		HostVoice:   voice.factory(log), // handoff: host voice, see hostvoice.go
+		VoiceChoice: voice.choice,
 	}, conn.fixed(), conn.base.Kind, st, log)
 	worker = classify.NewWorker(st, conf.LLM, client, log,
 		func() { devices.Hub().Publish(service.TopicMessages) },
@@ -418,6 +428,9 @@ func runServe(args []string) error {
 		return err
 	}
 	go devices.Run(ctx)
+	go devices.WatchOutages(ctx, service.DefaultOutageTimes, func(o service.Outage) { // handoff: see service/outage.go
+		tellOutage(ctx, o, devices, notifier, calls.decision(ctx, "").Quiet)
+	})
 	go pruneRecordings(ctx, srv, log)
 	go notifier.Run(ctx)
 	go worker.Run(ctx)
@@ -444,7 +457,9 @@ func runServe(args []string) error {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return httpServer.Shutdown(shutdown)
+	err = httpServer.Shutdown(shutdown)
+	voice.waitStopped(func() int { return len(devices.Services()) }, log) // handoff: host voice, see hostvoice.go
+	return err
 }
 
 // serveWeb starts the web server: HTTPS with plain HTTP redirected on the

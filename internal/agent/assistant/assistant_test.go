@@ -4,19 +4,23 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/f0rmatting/haobot/internal/agent/classify"
+	"github.com/f0rmatting/haobot/internal/agent/service"
 )
 
 func TestEndpoint(t *testing.T) {
@@ -55,36 +59,15 @@ func rms(pcm []byte) float64 {
 	return math.Sqrt(sum / float64(len(pcm)/2))
 }
 
-func TestDecimator(t *testing.T) {
-	d := newDecimator(24000)
-	// In passband: kept. Above 4 kHz: removed (it would alias).
-	var pass, stop []byte
-	in := sine(24000, 1000, time.Second, 10000)
-	for i := 0; i < len(in); i += 962 { // odd chunk sizes test the carry
-		pass = append(pass, d.process(in[i:min(i+962, len(in))])...)
-	}
-	if len(pass) < 15990 || len(pass) > 16000 {
-		t.Fatalf("1 s at 24 kHz became %d bytes at 8 kHz", len(pass))
-	}
-	if r := rms(pass[1000:]); r < 6800 || r > 7300 {
-		t.Fatalf("1 kHz rms = %.0f, want about 7071", r)
-	}
-	d = newDecimator(24000)
-	stop = d.process(sine(24000, 6000, time.Second, 10000))
-	if r := rms(stop[1000:]); r > 300 {
-		t.Fatalf("6 kHz leaked with rms %.0f", r)
-	}
-	var u upsampler
-	if got := len(u.process(make([]byte, 320))); got != 640 {
-		t.Fatalf("upsampled 320 bytes to %d", got)
-	}
-}
+// The calls there are: a module's, a host line's, and one in EVS.
+var narrow, wide, evs = service.AssistantRates{Hears: 8000, Speaks: 8000}, service.AssistantRates{Hears: 16000, Speaks: 16000}, service.AssistantRates{Hears: 16000, Speaks: 24000}
 
 // fakeLine is a call end for the session.
 type fakeLine struct {
-	in   chan []byte
-	done chan struct{}
-	once sync.Once
+	rates service.AssistantRates
+	in    chan []byte
+	done  chan struct{}
+	once  sync.Once
 
 	mu      sync.Mutex
 	played  []byte
@@ -95,14 +78,17 @@ type fakeLine struct {
 	lines   []string
 }
 
-func newFakeLine() *fakeLine { return &fakeLine{in: make(chan []byte, 200), done: make(chan struct{})} }
+func newFakeLine(rates service.AssistantRates) *fakeLine {
+	return &fakeLine{rates: rates, in: make(chan []byte, 200), done: make(chan struct{})}
+}
 
-func (l *fakeLine) Frames() <-chan []byte { return l.in }
-func (l *fakeLine) Done() <-chan struct{} { return l.done }
-func (l *fakeLine) Play(p []byte)         { l.mu.Lock(); l.played = append(l.played, p...); l.mu.Unlock() }
-func (l *fakeLine) Flush()                { l.mu.Lock(); l.flushes++; l.mu.Unlock() }
-func (l *fakeLine) EndSpeech()            {}
-func (l *fakeLine) Queued() time.Duration { return 0 }
+func (l *fakeLine) Rates() service.AssistantRates { return l.rates }
+func (l *fakeLine) Frames() <-chan []byte         { return l.in }
+func (l *fakeLine) Done() <-chan struct{}         { return l.done }
+func (l *fakeLine) Play(p []byte)                 { l.mu.Lock(); l.played = append(l.played, p...); l.mu.Unlock() }
+func (l *fakeLine) Flush()                        { l.mu.Lock(); l.flushes++; l.mu.Unlock() }
+func (l *fakeLine) EndSpeech()                    {}
+func (l *fakeLine) Queued() time.Duration         { return 0 }
 func (l *fakeLine) Hangup(context.Context) error {
 	l.mu.Lock()
 	l.hungUp = true
@@ -123,8 +109,9 @@ func (l *fakeLine) Transcript(role, text string, final bool) {
 
 // fakeRealtime plays the server side of one call: it greets, waits for a
 // second of caller audio, "hears" the caller, says goodbye and calls
-// end_call.
-func fakeRealtime(t *testing.T, gotAuth *string, gotAudio *int, update *map[string]any) *httptest.Server {
+// end_call. One that echoes confirms the sample rates it is asked for; the
+// other leaves the session at the classic ones.
+func fakeRealtime(t *testing.T, echoes bool, gotAuth *string, gotAudio *[]byte, update *map[string]any) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		*gotAuth = r.Header.Get("Authorization")
 		ws, err := websocket.Accept(w, r, nil)
@@ -138,9 +125,10 @@ func fakeRealtime(t *testing.T, gotAuth *string, gotAudio *int, update *map[stri
 			data, _ := json.Marshal(e)
 			ws.Write(ctx, websocket.MessageText, data)
 		}
+		in, out := 16000, 24000
 		speak := func(text string, endCall bool) {
 			send(map[string]any{"type": "response.created"})
-			send(map[string]any{"type": "response.audio.delta", "delta": base64.StdEncoding.EncodeToString(sine(24000, 500, 300*time.Millisecond, 8000))})
+			send(map[string]any{"type": "response.audio.delta", "delta": base64.StdEncoding.EncodeToString(sine(out, 500, 300*time.Millisecond, 8000))})
 			send(map[string]any{"type": "response.audio_transcript.delta", "delta": text})
 			send(map[string]any{"type": "response.audio_transcript.done", "transcript": text})
 			if endCall {
@@ -161,7 +149,12 @@ func fakeRealtime(t *testing.T, gotAuth *string, gotAudio *int, update *map[stri
 				fakeMu.Lock()
 				*update = e
 				fakeMu.Unlock()
-				send(map[string]any{"type": "session.updated", "session": map[string]any{}})
+				session := map[string]any{}
+				if echoes {
+					in, out = formatOf(e)
+					session["audio"] = e["session"].(map[string]any)["audio"]
+				}
+				send(map[string]any{"type": "session.updated", "session": session})
 			case "conversation.item.create":
 				item := e["item"].(map[string]any)
 				if item["type"] == "message" {
@@ -177,8 +170,8 @@ func fakeRealtime(t *testing.T, gotAuth *string, gotAudio *int, update *map[stri
 			case "input_audio_buffer.append":
 				audio, _ := base64.StdEncoding.DecodeString(e["audio"].(string))
 				fakeMu.Lock()
-				*gotAudio += len(audio)
-				enough := *gotAudio >= 32000
+				*gotAudio = append(*gotAudio, audio...)
+				enough := len(*gotAudio) >= 2*in
 				fakeMu.Unlock()
 				if enough && !heard {
 					heard = true
@@ -195,24 +188,53 @@ func fakeRealtime(t *testing.T, gotAuth *string, gotAudio *int, update *map[stri
 // server may still be handling the last messages.
 var fakeMu sync.Mutex
 
+// formatOf reads the sample rates a session.update asks for.
+func formatOf(update map[string]any) (in, out int) {
+	audio := update["session"].(map[string]any)["audio"].(map[string]any)
+	rate := func(way string) int {
+		return int(audio[way].(map[string]any)["format"].(map[string]any)["sample_rate"].(float64))
+	}
+	return rate("input"), rate("output")
+}
+
 func TestTalk(t *testing.T) {
+	for _, tc := range []struct {
+		line    service.AssistantRates
+		echoes  bool
+		in, out int
+	}{
+		{narrow, true, 8000, 8000},
+		{narrow, false, 16000, 24000},
+		{wide, true, 16000, 16000},
+		{wide, false, 16000, 24000},
+		{evs, true, 16000, 24000},
+		{evs, false, 16000, 24000},
+	} {
+		t.Run(fmt.Sprintf("%d Hz, model %d and %d", tc.line, tc.in, tc.out), func(t *testing.T) {
+			testTalk(t, tc.line, tc.echoes, tc.in, tc.out)
+		})
+	}
+}
+
+func testTalk(t *testing.T, rates service.AssistantRates, echoes bool, in, out int) {
 	var auth string
-	var audio int
+	var audio []byte
 	var update map[string]any
-	srv := fakeRealtime(t, &auth, &audio, &update)
+	srv := fakeRealtime(t, echoes, &auth, &audio, &update)
 	defer srv.Close()
-	line := newFakeLine()
+	line := newFakeLine(rates)
 	go func() {
 		// 1.2 s of caller audio in 20 ms frames.
-		for range 60 {
-			line.in <- make([]byte, 320)
+		voice := sine(rates.Hears, 500, 1200*time.Millisecond, 8000)
+		for f := range slices.Chunk(voice, len(voice)/60) {
+			line.in <- f
 		}
 	}()
 	cfg := DefaultConfig()
 	cfg.Instructions = "快递放门口"
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ss, err := open(ctx, cfg, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api-ws/v1/realtime?model=m", "sk-test")
+	ss, err := open(ctx, cfg, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api-ws/v1/realtime?model=m", "sk-test", rates)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,18 +255,24 @@ func TestTalk(t *testing.T) {
 	if !strings.Contains(session["instructions"].(string), "快递放门口") || !strings.Contains(session["instructions"].(string), cfg.Greeting) {
 		t.Fatal("instructions lack the greeting or the owner's notes")
 	}
-	if audio < 32000 || audio%640 != 0 {
-		t.Fatalf("sent %d bytes of 16 kHz audio", audio)
+	if want := (audioFormat{in, out}).String(); usage.Format != want {
+		t.Fatalf("format %q, want %q", usage.Format, want)
 	}
+	// 100 ms a time, at the rate the model was told, with the caller's pitch.
+	if len(audio) < 2*in || len(audio)%(in/5) != 0 {
+		t.Fatalf("sent %d bytes of %d Hz audio", len(audio), in)
+	}
+	checkPitch(t, "caller", audio, in, 500)
 	line.mu.Lock()
 	defer line.mu.Unlock()
 	if !line.hungUp {
 		t.Fatal("did not hang up after end_call")
 	}
-	// Two 300 ms responses at 8 kHz.
-	if len(line.played) < 9000 || len(line.played) > 9700 {
-		t.Fatalf("played %d bytes", len(line.played))
+	// Two 300 ms responses at the line's rate.
+	if got := float64(len(line.played)) / float64(2*rates.Speaks); got < 0.56 || got > 0.61 {
+		t.Fatalf("played %.2f s", got)
 	}
+	checkPitch(t, "assistant", line.played, rates.Speaks, 500)
 	if line.flushes != 1 {
 		t.Fatalf("flushes = %d, want 1 (barge-in)", line.flushes)
 	}
@@ -260,6 +288,15 @@ func TestTalk(t *testing.T) {
 	}
 }
 
+// checkPitch checks that a tone is still freq when p plays at rate.
+func checkPitch(t *testing.T, who string, p []byte, rate, freq int) {
+	t.Helper()
+	perSecond := float64(zeroCrossings(p)) / (float64(len(p)) / float64(2*rate))
+	if got := perSecond / 2; got < 0.95*float64(freq) || got > 1.05*float64(freq) {
+		t.Errorf("%s: %d Hz came out as %.0f Hz", who, freq, got)
+	}
+}
+
 func TestTalkReportsServerErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)
@@ -272,7 +309,7 @@ func TestTalkReportsServerErrors(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}))
 	defer srv.Close()
-	_, _, err := Test(context.Background(), DefaultConfig(), "ws"+strings.TrimPrefix(srv.URL, "http"), "x")
+	_, _, err := Test(context.Background(), DefaultConfig(), "ws"+strings.TrimPrefix(srv.URL, "http"), "x", narrow)
 	if err == nil || !strings.Contains(err.Error(), "invalid_api_key") {
 		t.Fatalf("err = %v", err)
 	}
@@ -309,29 +346,27 @@ func zeroCrossings(pcm []byte) int {
 }
 
 func TestStretcherKeepsPitch(t *testing.T) {
-	in := sine(8000, 300, 2*time.Second, 8000)
-	s := newStretcher(1.25)
-	var out []byte
-	for i := 0; i < len(in); i += 640 { // 40 ms chunks, as the model streams
-		out = append(out, s.process(in[i:min(i+640, len(in))])...)
-	}
-	body := len(out)
-	out = append(out, s.flush()...)
-	// 2 s at 1.25x is 1.6 s, plus the unstretched remainder from flush.
-	if got := float64(body) / 16000; got < 1.5 || got > 1.65 {
-		t.Fatalf("stretched part lasts %.2f s, want about 1.6", got)
-	}
-	// Same pitch: crossings per second unchanged (300 Hz -> 600/s).
-	rate := float64(zeroCrossings(out[:body])) / (float64(body) / 16000)
-	if rate < 570 || rate > 630 {
-		t.Fatalf("pitch changed: %.0f zero crossings/s, want about 600", rate)
-	}
-	// Smooth: no clicks where frames join.
-	if r := rms(out[2000:body]); r < 5300 || r > 6000 {
-		t.Fatalf("level %.0f, want about 5657", r)
-	}
-	if p := newStretcher(1); string(p.process(in[:100])) != string(in[:100]) || p.flush() != nil {
-		t.Fatal("speed 1 should pass audio through")
+	for _, rate := range []int{8000, 16000, 24000} {
+		in := sine(rate, 300, 2*time.Second, 8000)
+		s := newStretcher(1.25, rate)
+		var out []byte
+		for chunk := range slices.Chunk(in, rate/25*2) { // 40 ms, as the model streams
+			out = append(out, s.process(chunk)...)
+		}
+		body := len(out)
+		out = append(out, s.flush()...)
+		// 2 s at 1.25x is 1.6 s, plus the unstretched remainder from flush.
+		if got := float64(body) / float64(2*rate); got < 1.5 || got > 1.65 {
+			t.Fatalf("%d Hz: stretched part lasts %.2f s, want about 1.6", rate, got)
+		}
+		checkPitch(t, fmt.Sprintf("%d Hz", rate), out[:body], rate, 300)
+		// Smooth: no clicks where frames join.
+		if r := rms(out[rate/4 : body]); r < 5300 || r > 6000 {
+			t.Fatalf("%d Hz: level %.0f, want about 5657", rate, r)
+		}
+		if p := newStretcher(1, rate); string(p.process(in[:100])) != string(in[:100]) || p.flush() != nil {
+			t.Fatal("speed 1 should pass audio through")
+		}
 	}
 }
 
@@ -367,14 +402,22 @@ func formatServer(t *testing.T, accepts func(in, out float64) bool) *httptest.Se
 	}))
 }
 
-func TestConfigurePrefersNarrowband(t *testing.T) {
+func TestConfigurePrefersTheCallsRate(t *testing.T) {
+	every := func(in, out float64) bool { return true }
+	classic := func(in, out float64) bool { return in == 16000 && out == 24000 }
+	not24 := func(in, out float64) bool { return out != 24000 }
 	for _, tc := range []struct {
 		name    string
+		rates   service.AssistantRates
 		accepts func(in, out float64) bool
 		want    audioFormat
 	}{
-		{"takes 8 kHz", func(in, out float64) bool { return true }, audioFormat{8000, 8000}},
-		{"only the classic rates", func(in, out float64) bool { return in == 16000 }, audioFormat{16000, 24000}},
+		{"8 kHz call, any rate", narrow, every, audioFormat{8000, 8000}},
+		{"8 kHz call, only the classic rates", narrow, classic, audioFormat{16000, 24000}},
+		{"16 kHz call, any rate", wide, every, audioFormat{16000, 16000}},
+		{"16 kHz call, only the classic rates", wide, classic, audioFormat{16000, 24000}},
+		{"EVS call, any rate", evs, every, audioFormat{16000, 24000}},
+		{"EVS call, no 24 kHz", evs, not24, audioFormat{16000, 16000}},
 	} {
 		srv := formatServer(t, tc.accepts)
 		c, err := dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http"), "k")
@@ -382,11 +425,292 @@ func TestConfigurePrefersNarrowband(t *testing.T) {
 			t.Fatal(err)
 		}
 		events, _ := c.events(context.Background())
-		got, err := configure(context.Background(), c, events, DefaultConfig(), "p")
+		got, _, err := configure(context.Background(), c, events, DefaultConfig(), "p", formatsFor(tc.rates))
 		c.close()
 		srv.Close()
 		if err != nil || got != tc.want {
 			t.Errorf("%s: format %v, %v; want %v", tc.name, got, err, tc.want)
+		}
+	}
+}
+
+// A server that hangs up over a format, with or without saying why, is asked
+// for the classic one on a new connection.
+func TestOpenAsksAgainWhenTheServerHangsUp(t *testing.T) {
+	for _, says := range []bool{true, false} {
+		for _, takes := range []bool{true, false} {
+			t.Run(fmt.Sprintf("says why %v, takes the classic format %v", says, takes), func(t *testing.T) {
+				var asked []audioFormat
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ws, err := websocket.Accept(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer ws.CloseNow()
+					_, data, err := ws.Read(r.Context())
+					if err != nil {
+						return
+					}
+					var e map[string]any
+					json.Unmarshal(data, &e)
+					in, out := formatOf(e)
+					fakeMu.Lock()
+					asked = append(asked, audioFormat{in, out})
+					fakeMu.Unlock()
+					if takes && out == 24000 {
+						ws.Write(r.Context(), websocket.MessageText, []byte(`{"type":"session.updated","session":{}}`))
+						ws.Read(r.Context())
+						return
+					}
+					if says {
+						ws.Write(r.Context(), websocket.MessageText, []byte(`{"type":"error","error":{"code":"invalid_value","message":"unsupported sample_rate"}}`))
+					}
+				}))
+				defer srv.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				ss, err := open(ctx, DefaultConfig(), "ws"+strings.TrimPrefix(srv.URL, "http"), "k", wide)
+				if (err == nil) != takes {
+					t.Fatalf("err = %v", err)
+				}
+				if takes {
+					defer ss.close()
+					if ss.format != (audioFormat{16000, 24000}) {
+						t.Fatalf("format %v", ss.format)
+					}
+				} else if says && !strings.Contains(err.Error(), "unsupported sample_rate") {
+					t.Fatalf("err = %v", err)
+				}
+				fakeMu.Lock()
+				defer fakeMu.Unlock()
+				if want := []audioFormat{{16000, 16000}, {16000, 24000}}; !slices.Equal(asked, want) {
+					t.Fatalf("asked for %v, want %v", asked, want)
+				}
+			})
+		}
+	}
+}
+
+// The answer to the first format may come when the second is already asked for.
+// It must not be taken for the answer to that.
+func TestOpenDoesNotMixUpLateReplies(t *testing.T) {
+	defer func(d time.Duration) { replyLimit = d }(replyLimit)
+	replyLimit = 300 * time.Millisecond
+	for _, rates := range []service.AssistantRates{narrow, wide, evs} {
+		var dials atomic.Int64
+		at := make(chan audioFormat, 10) // what each connection's server is at in the end
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.CloseNow()
+			late := dials.Add(1) == 1
+			var last audioFormat
+			for {
+				_, data, err := ws.Read(r.Context())
+				if err != nil {
+					at <- last
+					return
+				}
+				var e map[string]any
+				json.Unmarshal(data, &e)
+				if e["type"] != "session.update" {
+					continue
+				}
+				if late {
+					time.Sleep(replyLimit + 100*time.Millisecond)
+				}
+				last.in, last.out = formatOf(e)
+				e["type"] = "session.updated"
+				data, _ = json.Marshal(e)
+				ws.Write(r.Context(), websocket.MessageText, data)
+			}
+		}))
+		ss, err := open(t.Context(), DefaultConfig(), "ws"+strings.TrimPrefix(srv.URL, "http"), "k", rates)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ss.format != formatsFor(rates)[1] || dials.Load() != 2 {
+			t.Fatalf("%v: %v after %d connections", rates, ss.format, dials.Load())
+		}
+		<-at // the first connection's
+		ss.close()
+		if got := <-at; got != ss.format {
+			t.Errorf("%v: the server is at %v, the session at %v", rates, got, ss.format)
+		}
+		srv.Close()
+	}
+}
+
+// A server that did not answer has refused nothing: the format that every model
+// has is asked for again when the others do not do.
+func TestOpenAsksAgainAfterSilence(t *testing.T) {
+	defer func(d time.Duration) { replyLimit = d }(replyLimit)
+	replyLimit = 300 * time.Millisecond
+	own := func(r service.AssistantRates) audioFormat { return audioFormat{r.Hears, r.Speaks} }
+	plain := audioFormat{16000, 16000}
+	for _, server := range []struct {
+		name string
+		// What it does, from the second connection on, about a format other
+		// than classic, and about classic.
+		other   string
+		classic bool // answers
+		// The formats asked for after the first, in an EVS call.
+		evs   []audioFormat
+		dials int64
+	}{
+		{"reports an error", "error", true, []audioFormat{plain, classic}, 2},
+		{"hangs up", "close", true, []audioFormat{plain, classic}, 3},
+		{"does not say what it took", "bare", true, []audioFormat{plain, classic}, 2},
+		{"never answers", "", false, []audioFormat{plain}, 2},
+		{"reports an error, never takes classic", "error", false, []audioFormat{plain, classic}, 2},
+	} {
+		for _, rates := range []service.AssistantRates{narrow, wide, evs} {
+			t.Run(fmt.Sprintf("%s, %v", server.name, rates), func(t *testing.T) {
+				var dials atomic.Int64
+				var asked []audioFormat
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ws, err := websocket.Accept(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer ws.CloseNow()
+					n := dials.Add(1)
+					for {
+						_, data, err := ws.Read(r.Context())
+						if err != nil {
+							return
+						}
+						var e map[string]any
+						json.Unmarshal(data, &e)
+						in, out := formatOf(e)
+						f := audioFormat{in, out}
+						fakeMu.Lock()
+						asked = append(asked, f)
+						fakeMu.Unlock()
+						reply := `{"type":"session.updated","session":{}}`
+						switch {
+						case n == 1 || server.other == "" || f == classic && !server.classic:
+							continue
+						case f == classic || server.other == "bare":
+						case server.other == "close":
+							return
+						default:
+							reply = `{"type":"error","error":{"code":"invalid_value","message":"unsupported sample_rate"}}`
+						}
+						ws.Write(r.Context(), websocket.MessageText, []byte(reply))
+					}
+				}))
+				defer srv.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				defer cancel()
+				ss, err := open(ctx, DefaultConfig(), "ws"+strings.TrimPrefix(srv.URL, "http"), "k", rates)
+				if err == nil {
+					defer ss.close()
+				}
+				want, connections := []audioFormat{own(rates), classic}, int64(2)
+				if rates == evs {
+					want, connections = append([]audioFormat{classic}, server.evs...), server.dials
+				}
+				fakeMu.Lock()
+				defer fakeMu.Unlock()
+				if !slices.Equal(asked, want) || dials.Load() != connections {
+					t.Errorf("asked for %v on %d connections, want %v on %d", asked, dials.Load(), want, connections)
+				}
+				switch {
+				case !server.classic && err != errSilent:
+					t.Errorf("err = %v", err)
+				case server.classic && err != nil:
+					t.Error(err)
+				case err == nil && ss.format != classic:
+					t.Errorf("format %v", ss.format)
+				}
+			})
+		}
+	}
+}
+
+// Whichever way the server refuses, the owner is told what it said.
+func TestOpenTellsWhy(t *testing.T) {
+	type socket = *websocket.Conn
+	const reported = `{"type":"error","error":{"code":"invalid_value","message":"told why"}}`
+	report := func(ctx context.Context, ws socket) { ws.Write(ctx, websocket.MessageText, []byte(reported)) }
+	drop := func(ctx context.Context, ws socket) { ws.Read(ctx) }
+	for name, connections := range map[string][]func(context.Context, socket){
+		"as it closes":                  {func(ctx context.Context, ws socket) { ws.Read(ctx); ws.Close(1007, "told why") }},
+		"as it closes, at once":         {func(ctx context.Context, ws socket) { ws.Close(1011, "told why") }},
+		"before it closes":              {func(ctx context.Context, ws socket) { ws.Read(ctx); report(ctx, ws) }},
+		"before it closes, at once":     {report},
+		"on the second connection only": {drop, func(ctx context.Context, ws socket) { ws.Read(ctx); report(ctx, ws); ws.Read(ctx) }},
+		"by refusing the second":        {drop, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var dials atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				play := connections[min(int(dials.Add(1)), len(connections))-1]
+				if play == nil {
+					http.Error(w, "told why", http.StatusTooManyRequests)
+					return
+				}
+				ws, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer ws.CloseNow()
+				play(r.Context(), ws)
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			if _, err := open(ctx, DefaultConfig(), "ws"+strings.TrimPrefix(srv.URL, "http"), "k", wide); err == nil || !strings.Contains(err.Error(), "told why") {
+				t.Fatalf("err = %v", err)
+			}
+			if n := dials.Load(); n != 2 {
+				t.Fatalf("%d connections", n)
+			}
+		})
+	}
+}
+
+// The rate given while the phone rings reaches the model, and so does that of
+// a call handed over by hand.
+func TestAgentAsksForTheCallsRate(t *testing.T) {
+	srv := formatServer(t, func(in, out float64) bool { return true })
+	defer srv.Close()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.URL = "ws" + strings.TrimPrefix(srv.URL, "http")
+	a := &Agent{
+		Config: func(context.Context) (Config, error) { return cfg, nil },
+		LLM: func(context.Context) (classify.Config, error) {
+			return classify.Config{Provider: classify.ProviderOpenAI, APIKey: "sk-test"}, nil
+		},
+		Log: slog.New(slog.DiscardHandler),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, rates := range []service.AssistantRates{narrow, wide, evs} {
+		if _, ok := a.AnswerAfter(ctx, "dev1", "100", rates); !ok {
+			t.Fatal("does not answer")
+		}
+		for _, way := range []string{"while it rings", "by hand"} {
+			// The session opened while it rang is used once, whatever rate is said here.
+			said := service.AssistantRates{Hears: 24000, Speaks: 8000}
+			if way == "by hand" {
+				said = rates
+			}
+			ss, err := a.session(ctx, "dev1", cfg, cfg.URL, "sk-test", said)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ss.format != (audioFormat{rates.Hears, rates.Speaks}) {
+				t.Errorf("%v call, %s: %v", rates, way, ss.format)
+			}
+			ss.close()
+		}
+		if _, format, err := a.Test(ctx, cfg, rates); err != nil || format != (audioFormat{rates.Hears, rates.Speaks}).String() {
+			t.Errorf("test for %v: %s, %v", rates, format, err)
 		}
 	}
 }
@@ -423,7 +747,7 @@ func TestWarmupFailureLeavesCallToOwner(t *testing.T) {
 	}
 	cfg := DefaultConfig()
 	cfg.URL = "ws" + strings.TrimPrefix(down.URL, "http") + "/api-ws/v1/realtime"
-	a.prepare(context.Background(), "dev1", cfg)
+	a.prepare(context.Background(), "dev1", cfg, narrow)
 
 	var err error
 	deadline := time.Now().Add(5 * time.Second)
@@ -491,7 +815,7 @@ func TestTalkAsksForAMissingReply(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	line := newFakeLine()
+	line := newFakeLine(narrow)
 	go func() {
 		for {
 			select {
@@ -505,7 +829,7 @@ func TestTalkAsksForAMissingReply(t *testing.T) {
 	cfg := DefaultConfig()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	ss, err := open(ctx, cfg, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api-ws/v1/realtime?model=m", "sk-test")
+	ss, err := open(ctx, cfg, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api-ws/v1/realtime?model=m", "sk-test", narrow)
 	if err != nil {
 		t.Fatal(err)
 	}

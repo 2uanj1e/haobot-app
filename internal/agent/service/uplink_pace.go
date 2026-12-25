@@ -13,6 +13,7 @@ import (
 // the burst after a large read and the uplink sent after downlink stops.
 type pacedPort struct {
 	port   io.ReadWriteCloser
+	frame  int // bytes
 	opened time.Time
 
 	mu          sync.Mutex
@@ -33,8 +34,8 @@ const (
 	noDownlinkWait       = time.Second
 )
 
-func newPacedPort(port io.ReadWriteCloser) *pacedPort {
-	p := &pacedPort{port: port, opened: time.Now()}
+func newPacedPort(port io.ReadWriteCloser, frame int) *pacedPort {
+	p := &pacedPort{port: port, frame: frame, opened: time.Now()}
 	p.ready = sync.NewCond(&p.mu)
 	// The first write may already be asleep when the no-downlink wait expires.
 	p.fallback = time.AfterFunc(time.Until(p.opened.Add(noDownlinkWait)), func() {
@@ -55,8 +56,8 @@ func (p *pacedPort) Read(b []byte) (int, error) {
 			p.fallback.Stop()
 		}
 		total := p.partial + n
-		p.partial = total % audioFrame
-		if frames := total / audioFrame; frames > 0 {
+		p.partial = total % p.frame
+		if frames := total / p.frame; frames > 0 {
 			p.allowance = min(maxUplinkAllowance, p.allowance+frames)
 			p.ready.Signal()
 		}

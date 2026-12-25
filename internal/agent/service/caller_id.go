@@ -26,12 +26,12 @@ func (s *Service) identifyCaller(ctx context.Context, m *modem.Modem, t *tracked
 	if c.State != modem.CallIncoming && c.State != modem.CallWaiting {
 		return false
 	}
-	if lone && s.rejectByRule(ctx, m, t) {
+	if s.rejectByRule(ctx, m, t) {
 		return true
 	}
 	s.note(ctx, "info", "来电："+displayNumber(t.info.Number))
 	s.scheduleAssistant(ctx, t)
-	s.callEvent(ctx, CallEventRinging, t.info.RecordID)
+	s.callEventAt(ctx, CallEventRinging, t.info.RecordID, t.aiAt)
 	s.hub.Publish(TopicCalls)
 	return false
 }

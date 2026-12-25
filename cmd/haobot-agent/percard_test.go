@@ -18,13 +18,14 @@ import (
 type cardTestAssistant struct {
 	ctx            context.Context
 	device, number string
+	rates          service.AssistantRates
 	answers        int
 	ready          string
 	handled        *service.AssistantCall
 }
 
-func (a *cardTestAssistant) AnswerAfter(ctx context.Context, device, number string) (time.Duration, bool) {
-	a.ctx, a.device, a.number = ctx, device, number
+func (a *cardTestAssistant) AnswerAfter(ctx context.Context, device, number string, rates service.AssistantRates) (time.Duration, bool) {
+	a.ctx, a.device, a.number, a.rates = ctx, device, number, rates
 	a.answers++
 	return 12 * time.Second, true
 }
@@ -47,10 +48,10 @@ func TestPerCard(t *testing.T) {
 		}
 		return device == "on"
 	}, rules: func(context.Context) (callrules.Config, error) { return callrules.DefaultConfig(), nil }, now: time.Now, busy: func(string) bool { return false }}
-	if delay, ok := a.AnswerAfter(ctx, "off", "100"); delay != 0 || ok || inner.answers != 0 {
+	if delay, ok := a.AnswerAfter(ctx, "off", "100", service.AssistantRates{}); delay != 0 || ok || inner.answers != 0 {
 		t.Fatal("disabled card should skip automatic pick-up before consulting the assistant")
 	}
-	if delay, ok := a.AnswerAfter(ctx, "on", "123"); delay != 12*time.Second || !ok || inner.answers != 1 || inner.ctx != ctx || inner.device != "on" || inner.number != "123" {
+	if delay, ok := a.AnswerAfter(ctx, "on", "123", service.AssistantRates{Hears: 16000, Speaks: 24000}); delay != 12*time.Second || !ok || inner.answers != 1 || inner.ctx != ctx || inner.device != "on" || inner.number != "123" || inner.rates != (service.AssistantRates{Hears: 16000, Speaks: 24000}) {
 		t.Fatal("enabled card should forward the original call and delay")
 	}
 	if ok, err := a.Ready("off"); !ok || err != nil || inner.ready != "off" {
@@ -69,7 +70,7 @@ type timedTestAssistant struct {
 	allow bool
 }
 
-func (a *timedTestAssistant) AnswerAfter(context.Context, string, string) (time.Duration, bool) {
+func (a *timedTestAssistant) AnswerAfter(context.Context, string, string, service.AssistantRates) (time.Duration, bool) {
 	a.answers++
 	if !a.allow {
 		return 0, false
@@ -104,7 +105,7 @@ func TestScreenAnswerAfter(t *testing.T) {
 				}
 				return cfg, nil
 			}, now: func() time.Time { return time.Date(2026, 12, 14, 3, 0, 0, 0, callrules.Zone) }, busy: func(string) bool { return tc.busy }}
-			delay, ok := s.AnswerAfter(t.Context(), "card", "100")
+			delay, ok := s.AnswerAfter(t.Context(), "card", "100", service.AssistantRates{})
 			if delay != tc.delay || ok != tc.ok || (inner.answers == 1) != tc.asked {
 				t.Fatalf("delay %v ok %v calls %d", delay, ok, inner.answers)
 			}

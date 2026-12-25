@@ -11,6 +11,18 @@ struct CardsView: View {
         library.cards.first { $0.id == model.selectedCardID } ?? library.cards.first
     }
 
+    /// A notification may be about a card that comes with the first sync.
+    private var awaitsCard: Bool {
+        guard !model.firstSyncFinished, let id = model.selectedCardID else { return false }
+        return !library.cards.contains { $0.id == id }
+    }
+
+    private func settleSelection() {
+        guard model.selectedCardID != selected?.id else { return }
+        model.selectedCardID = selected?.id
+        model.cardsPath = []
+    }
+
     var body: some View {
         @Bindable var model = model
         NavigationStack(path: $model.cardsPath) {
@@ -56,10 +68,12 @@ struct CardsView: View {
                     stores[card.id] = CardStore(api: api, cardID: card.id)
                 }
             }
-            if model.selectedCardID != selected?.id {
-                model.selectedCardID = selected?.id
-                model.cardsPath = []
-            }
+            if !awaitsCard { settleSelection() }
+        }
+        .onChange(of: model.firstSyncFinished) {
+            guard model.firstSyncFinished else { return }
+            if let id = model.selectedCardID, !library.cards.isEmpty, id != selected?.id { model.showToast("没找到这张卡") }
+            settleSelection()
         }
         .onChange(of: model.isOffline) {
             if model.isOffline { model.cardsPath = [] }
@@ -99,6 +113,9 @@ private struct CardPage: View {
                 }
             }
             CardInformation(card: card, store: store)
+            if let voice = card.voice, voice.state != .off {
+                VoiceLineSection(library: library, card: card, voice: voice, store: store)
+            }
             if !model.isOffline {
                 assistantSection
                 ForwardingSection(store: store)

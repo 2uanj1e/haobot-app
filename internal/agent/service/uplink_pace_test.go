@@ -82,7 +82,7 @@ func TestUplinkFollowsDownlink(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				raw := &countingAudioPort{}
-				port := newPacedPort(raw)
+				port := newPacedPort(raw, audioFrame)
 				startTestUplink(t, port)
 				time.Sleep(200 * time.Millisecond)
 				for range tc.reads {
@@ -102,7 +102,7 @@ func TestUplinkFollowsDownlink(t *testing.T) {
 func TestUplinkIgnoresLeftoverDownlink(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		raw := &countingAudioPort{}
-		port := newPacedPort(raw)
+		port := newPacedPort(raw, audioFrame)
 		startTestUplink(t, port)
 		for range 6 {
 			readDownlink(t, port, audioFrame)
@@ -118,7 +118,7 @@ func TestUplinkIgnoresLeftoverDownlink(t *testing.T) {
 func TestUplinkAllowanceIsCapped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		raw := &countingAudioPort{}
-		port := newPacedPort(raw)
+		port := newPacedPort(raw, audioFrame)
 		time.Sleep(200 * time.Millisecond)
 		for range 50 {
 			readDownlink(t, port, audioFrame)
@@ -136,7 +136,7 @@ func TestUplinkAllowanceIsCapped(t *testing.T) {
 func TestUplinkWithoutDownlink(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		raw := &countingAudioPort{}
-		port := newPacedPort(raw)
+		port := newPacedPort(raw, audioFrame)
 		startTestUplink(t, port)
 		time.Sleep(900 * time.Millisecond)
 		synctest.Wait()
@@ -168,7 +168,7 @@ func TestUplinkWithoutDownlink(t *testing.T) {
 func TestUplinkPartialDownlinkEndsFallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		raw := &countingAudioPort{}
-		port := newPacedPort(raw)
+		port := newPacedPort(raw, audioFrame)
 		startTestUplink(t, port)
 		time.Sleep(200 * time.Millisecond)
 		readDownlink(t, port, 1)
@@ -188,7 +188,7 @@ func TestUplinkPartialDownlinkEndsFallback(t *testing.T) {
 func TestPacedPortClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		raw := &countingAudioPort{}
-		port := newPacedPort(raw)
+		port := newPacedPort(raw, audioFrame)
 		type result struct {
 			n   int
 			err error

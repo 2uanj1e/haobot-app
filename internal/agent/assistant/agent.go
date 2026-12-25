@@ -46,7 +46,7 @@ type warmup struct {
 const warmTTL = 90 * time.Second
 
 // AnswerAfter implements service.Assistant.
-func (a *Agent) AnswerAfter(ctx context.Context, deviceID, number string) (time.Duration, bool) {
+func (a *Agent) AnswerAfter(ctx context.Context, deviceID, number string, rates service.AssistantRates) (time.Duration, bool) {
 	cfg, err := a.Config(ctx)
 	if err != nil || !cfg.Enabled {
 		return 0, false
@@ -71,13 +71,13 @@ func (a *Agent) AnswerAfter(ctx context.Context, deviceID, number string) (time.
 			return 0, false
 		}
 	}
-	a.prepare(ctx, deviceID, cfg)
+	a.prepare(ctx, deviceID, cfg, rates)
 	return cfg.RingDelay(), true
 }
 
 // prepare opens the session for a call that rings on deviceID, so the call
 // is only answered once the model is there to talk.
-func (a *Agent) prepare(ctx context.Context, deviceID string, cfg Config) {
+func (a *Agent) prepare(ctx context.Context, deviceID string, cfg Config, rates service.AssistantRates) {
 	w := &warmup{done: make(chan struct{})}
 	a.mu.Lock()
 	if a.warm == nil {
@@ -92,7 +92,7 @@ func (a *Agent) prepare(ctx context.Context, deviceID string, cfg Config) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer cancel()
-		w.ss, w.err = a.open(ctx, cfg)
+		w.ss, w.err = a.open(ctx, cfg, rates)
 		close(w.done)
 		// Nobody answered in time (the owner did, or the caller hung up).
 		time.AfterFunc(warmTTL, func() {
@@ -103,7 +103,7 @@ func (a *Agent) prepare(ctx context.Context, deviceID string, cfg Config) {
 	}()
 }
 
-func (a *Agent) open(ctx context.Context, cfg Config) (*session, error) {
+func (a *Agent) open(ctx context.Context, cfg Config, rates service.AssistantRates) (*session, error) {
 	llm, err := a.LLM(ctx)
 	if err != nil {
 		return nil, err
@@ -115,7 +115,7 @@ func (a *Agent) open(ctx context.Context, cfg Config) (*session, error) {
 	if cfg.Key(llm) == "" {
 		return nil, errNoKey
 	}
-	return open(ctx, cfg, endpoint, cfg.Key(llm))
+	return open(ctx, cfg, endpoint, cfg.Key(llm), rates)
 }
 
 // take removes w from the warm sessions, if it is still deviceID's; nil
@@ -200,7 +200,7 @@ func (a *Agent) Handle(ctx context.Context, call *service.AssistantCall) {
 	var usage Usage
 	var ss *session
 	if err == nil {
-		ss, err = a.session(ctx, call.DeviceID, cfg, endpoint, cfg.Key(llm))
+		ss, err = a.session(ctx, call.DeviceID, cfg, endpoint, cfg.Key(llm), call.Rates())
 	}
 	if err == nil {
 		usage, err = talk(ctx, cfg, ss, call)
@@ -238,7 +238,7 @@ func (a *Agent) Handle(ctx context.Context, call *service.AssistantCall) {
 
 // session returns the session opened while the call rang, or opens one:
 // when the owner handed the call over by hand, or the first try failed.
-func (a *Agent) session(ctx context.Context, deviceID string, cfg Config, endpoint, key string) (*session, error) {
+func (a *Agent) session(ctx context.Context, deviceID string, cfg Config, endpoint, key string, rates service.AssistantRates) (*session, error) {
 	a.mu.Lock()
 	w := a.warm[deviceID]
 	a.mu.Unlock()
@@ -258,7 +258,7 @@ func (a *Agent) session(ctx context.Context, deviceID string, cfg Config, endpoi
 			w.ss.close()
 		}
 	}
-	return open(ctx, cfg, endpoint, key)
+	return open(ctx, cfg, endpoint, key, rates)
 }
 
 // CallCategories are the kinds of call the summary sorts into; the push
@@ -436,8 +436,9 @@ const maxFallbackBrief = 120
 
 var errNoKey = fmt.Errorf("还没有 API Key：在这里填写，或在“智能分类”里配置")
 
-// Test checks the realtime endpoint with cfg's key, or the classifier's.
-func (a *Agent) Test(ctx context.Context, cfg Config) (time.Duration, string, error) {
+// Test checks the realtime endpoint with cfg's key, or the classifier's, for
+// calls of rates.
+func (a *Agent) Test(ctx context.Context, cfg Config, rates service.AssistantRates) (time.Duration, string, error) {
 	llm, err := a.LLM(ctx)
 	if err != nil {
 		return 0, "", err
@@ -449,5 +450,5 @@ func (a *Agent) Test(ctx context.Context, cfg Config) (time.Duration, string, er
 	if cfg.Key(llm) == "" {
 		return 0, "", errNoKey
 	}
-	return Test(ctx, cfg, endpoint, cfg.Key(llm))
+	return Test(ctx, cfg, endpoint, cfg.Key(llm), rates)
 }

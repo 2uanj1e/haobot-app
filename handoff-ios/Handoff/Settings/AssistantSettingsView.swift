@@ -67,15 +67,6 @@ struct AssistantSettingsView: View {
                 }
                 .disabled(model.isOffline)
                 Section {
-                    picker("录音", "record", settings.record, [("off", "不录"), ("assistant", "只录 AI 接的"), ("all", "全录")])
-                        .disabled(model.isOffline)
-                    NavigationLink(value: SettingsPage.recordings) {
-                        FieldRow(label: "录音保留几天", value: RecordingRetention.label(settings.keepDays))
-                    }
-                } footer: {
-                    OfflineEditFooter(text: store.recordingUsage?.label)
-                }
-                Section {
                     numberLink(.daily, settings)
                     numberLink(.caller, settings)
                     numberLink(.duration, settings)
@@ -97,9 +88,6 @@ struct AssistantSettingsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("AI 代接")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: model.link) {
-            if !model.isOffline { await store.loadRecordingUsage() }
-        }
         .modifier(PageFeedback())
     }
 

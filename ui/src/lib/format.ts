@@ -1,4 +1,4 @@
-import type { ModemStatus } from "./api";
+import type { CallSound, ModemStatus } from "./api";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
@@ -90,4 +90,10 @@ export function bytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// soundLabel is what a call's voice came in, as "EVS · 32 kHz"; empty when that
+// is not known.
+export function soundLabel(c: CallSound): string {
+  return [c.codec, c.rate ? `${c.rate / 1000} kHz` : ""].filter(Boolean).join(" · ");
 }

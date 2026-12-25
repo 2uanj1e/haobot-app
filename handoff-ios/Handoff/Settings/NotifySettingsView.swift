@@ -30,6 +30,13 @@ struct NotifySettingsView: View {
                         }))
                         .disabled(model.isOffline)
                     }
+                    // Kept as "skip" on the server; one that doesn't know it has no such notice.
+                    if let skipped = rules["skipOutages"] {
+                        Toggle("接不到电话", isOn: Binding(get: { !skipped }, set: { on in
+                            Task { await store.setRule("skipOutages", !on) }
+                        }))
+                        .disabled(model.isOffline)
+                    }
                 } else {
                     MissingSetting(store: store)
                 }

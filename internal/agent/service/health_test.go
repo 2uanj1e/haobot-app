@@ -45,6 +45,9 @@ type healthModem struct {
 	voiceSetReply  string // nonempty AT+QPCMV=1,0 reply leaves the channel unchanged
 	failVoiceQuery bool   // AT+QPCMV? returns ERROR
 
+	ims  string // what AT+QCFG="ims" reports, as 1,1; "" refuses
+	mute string // commands that begin with it go unanswered
+
 	// calls are the voice calls AT+CLCC reports, besides a data bearer.
 	calls  []modem.Call
 	device net.Conn
@@ -66,15 +69,17 @@ func (f *healthModem) set(change func(*healthModem)) {
 	f.mu.Unlock()
 }
 
-func (f *healthModem) saw(prefix string) bool {
+func (f *healthModem) saw(prefix string) bool { return f.count(prefix) > 0 }
+
+func (f *healthModem) count(prefix string) (n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, c := range f.commands {
 		if strings.HasPrefix(c, prefix) {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 func (f *healthModem) serve(device net.Conn) {
@@ -94,7 +99,7 @@ func (f *healthModem) serve(device net.Conn) {
 		cmd = strings.TrimSuffix(cmd, "\r")
 		f.mu.Lock()
 		f.commands = append(f.commands, cmd)
-		hung := f.hung
+		hung := f.hung || f.mute != "" && strings.HasPrefix(cmd, f.mute)
 		f.mu.Unlock()
 		if hung {
 			continue // a hung module reads but never answers
@@ -156,6 +161,11 @@ func (f *healthModem) answer(cmd string) string {
 			return "+CPIN: SIM PIN\r\nOK"
 		}
 		return "+CPIN: READY\r\nOK"
+	case cmd == `AT+QCFG="ims"`:
+		if f.ims == "" {
+			return "ERROR"
+		}
+		return `+QCFG: "ims",` + f.ims + "\r\nOK"
 	case cmd == "AT+QPCMV?":
 		if f.failVoiceQuery {
 			return "ERROR"

@@ -1,6 +1,7 @@
 PRODUCT_NAME = $(TARGET_NAME)
 PRODUCT_BUNDLE_IDENTIFIER = app.phonehandoff.ios
-MARKETING_VERSION = 0.1
+// dev/version.sh adds the number of commits to both.
+MARKETING_VERSION = 0.2
 CURRENT_PROJECT_VERSION = 1
 SDKROOT = iphoneos
 IPHONEOS_DEPLOYMENT_TARGET = 18.0

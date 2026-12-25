@@ -144,6 +144,11 @@ public struct API: Sendable {
         #endif
         default: throw APIError.badData
         }
+        // Without the rate the gateway sends 8 kHz whatever the call has, and
+        // without the codec no more than 16; one from before either sends what
+        // it can all the same.
+        parts.queryItems = [URLQueryItem(name: "rate", value: "16000")]
+        if SocketAudio.canPack { parts.queryItems?.append(URLQueryItem(name: "codec", value: "opus")) }
         guard let socketURL = parts.url else { throw APIError.badData }
         request.url = socketURL
         return session.webSocketTask(with: request)
@@ -156,8 +161,11 @@ public struct API: Sendable {
         return try await Self.response(req, session: session, onUnpaired: onUnpaired)
     }
 
-    public func data(_ path: String) async throws -> Data {
-        try await Self.response(request("GET", path), session: session, onUnpaired: onUnpaired)
+    /// With `first`, asks for only that many bytes; a server may still send everything.
+    public func data(_ path: String, first count: Int? = nil) async throws -> Data {
+        var req = try request("GET", path)
+        if let count { req.setValue("bytes=0-\(count - 1)", forHTTPHeaderField: "Range") }
+        return try await Self.response(req, session: session, onUnpaired: onUnpaired)
     }
 
     private static func request(_ method: String, _ path: String, server: URL,

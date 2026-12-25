@@ -1,4 +1,4 @@
-import type { DeviceStatus, Status } from "./api";
+import type { DeviceStatus, DeviceVoice, Status, VoiceLine } from "./api";
 import type { Tone } from "./format";
 
 // deviceHealth summarises one device for dots and badges.
@@ -13,8 +13,30 @@ export function deviceHealth(d: DeviceStatus): { tone: Tone; label: string } {
   if (d.health.level === "bad") return { tone: "bad", label: d.health.suspended ? "需要人工处理" : d.health.pingFailures >= 2 ? "疑似卡死" : "自检未通过" };
   if (!d.smsReady) return { tone: "warn", label: "准备中" };
   if (!d.modem.registered) return { tone: "warn", label: "未注册网络" };
+  const voice = voiceState(d.voice);
+  if (d.voice.state !== "ok" || d.voice.using !== d.voice.line) return { tone: voice.tone, label: voice.label };
   if (d.health.level === "warn") return { tone: "warn", label: "需要留意" };
   return { tone: "ok", label: "正常" };
+}
+
+export const lineName: Record<VoiceLine | "", string> = { host: "走主机", module: "走模组", "": "" };
+
+// voiceState says in words whether calls can come in on a device.
+export function voiceState(v: DeviceVoice): { tone: Tone; label: string; text: string } {
+  switch (v.state) {
+    case "ok":
+      if (v.using !== v.line) return { tone: "warn", label: "暂走模组", text: v.detail };
+      if (v.detail) return { tone: "warn", label: "留意", text: v.detail };
+      return { tone: "ok", label: "正常", text: v.line === "host" ? "主机已经登记，电话由主机接打" : "电话由模组接打" };
+    case "switching":
+      return { tone: "info", label: "切换中", text: `正在改成${lineName[v.line]}，一般要一两分钟（${v.detail}）` };
+    case "starting":
+      return { tone: "warn", label: "准备中", text: v.detail };
+    case "off":
+      return { tone: "muted", label: "已关闭", text: v.detail };
+    default:
+      return { tone: "bad", label: "接不到电话", text: v.detail };
+  }
 }
 
 // knownDevices are devices with an id (the port has answered).

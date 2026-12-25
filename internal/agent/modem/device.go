@@ -68,6 +68,24 @@ func (m *Modem) ReadIdentity(ctx context.Context) (Identity, error) {
 	return id, nil
 }
 
+// SMSCentre is the number of the SMS service centre, empty when the SIM has
+// none.
+func (m *Modem) SMSCentre(ctx context.Context) (string, error) {
+	lines, err := m.s.Command(ctx, "AT+CSCA?", shortTimeout)
+	if err != nil {
+		return "", err
+	}
+	value, ok := field(lines, "+CSCA:")
+	if !ok {
+		return "", errors.New("模组没有回答短信中心号码")
+	}
+	parts := splitFields(value)
+	if len(parts) == 0 {
+		return "", nil
+	}
+	return parts[0], nil
+}
+
 func query(ctx context.Context, m *Modem, cmd string) []string {
 	lines, err := m.s.Command(ctx, cmd, shortTimeout)
 	if err != nil {

@@ -38,6 +38,11 @@ type CallRecord struct {
 	Summary    string
 	// Recording is the WAV file's path below the recordings directory.
 	Recording string
+	// Codec and Rate are what an answered call's voice came in: "EVS",
+	// "AMR-WB" or "AMR", and the sample rate it carried in Hz. A call through a
+	// module has only the rate; older ones have neither.
+	Codec string
+	Rate  int
 }
 
 // ListCalls kinds: every call when empty.
@@ -49,12 +54,12 @@ const (
 // HandledByAssistant marks calls the AI assistant answered.
 const HandledByAssistant = "assistant"
 
-const callColumns = `id, device_id, peer, number, direction, status, started_at, answered_at, ended_at, seen, handled_by, transcript, summary, recording`
+const callColumns = `id, device_id, peer, number, direction, status, started_at, answered_at, ended_at, seen, handled_by, transcript, summary, recording, codec, rate`
 
 func scanCall(row scanner) (CallRecord, error) {
 	var c CallRecord
 	var started, answered, ended int64
-	err := row.Scan(&c.ID, &c.DeviceID, &c.Peer, &c.Number, &c.Direction, &c.Status, &started, &answered, &ended, &c.Seen, &c.HandledBy, &c.Transcript, &c.Summary, &c.Recording)
+	err := row.Scan(&c.ID, &c.DeviceID, &c.Peer, &c.Number, &c.Direction, &c.Status, &started, &answered, &ended, &c.Seen, &c.HandledBy, &c.Transcript, &c.Summary, &c.Recording, &c.Codec, &c.Rate)
 	c.StartedAt = time.Unix(started, 0)
 	if answered != 0 {
 		c.AnsweredAt = time.Unix(answered, 0)
@@ -94,6 +99,12 @@ func (s *Store) EndCall(ctx context.Context, id int64, status string, at time.Ti
 // SetCallHandler records who answered a call.
 func (s *Store) SetCallHandler(ctx context.Context, id int64, handledBy string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE calls SET handled_by = ? WHERE id = ?`, handledBy, id)
+	return err
+}
+
+// SetCallSound records what a call's voice comes in.
+func (s *Store) SetCallSound(ctx context.Context, id int64, codec string, rate int) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE calls SET codec = ?, rate = ? WHERE id = ?`, codec, rate, id)
 	return err
 }
 

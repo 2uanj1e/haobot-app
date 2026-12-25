@@ -42,7 +42,7 @@ func (s *Service) allowed(ctx context.Context, t *trackedCall, state string) boo
 	if !scoped {
 		return true
 	}
-	if t == nil || len(s.calls.tracked) != 1 || !a.matches(t.info) || a.State != state {
+	if t == nil || !a.matches(t.info) || a.State != state {
 		return false
 	}
 	switch state {
@@ -185,6 +185,19 @@ func (s *Service) endTarget(ctx context.Context, m *modem.Modem) error {
 		}
 		for _, t := range s.calls.tracked {
 			if s.allowed(ctx, t, a.State) {
+				if len(s.calls.tracked) > 1 {
+					hl, err := s.holdLine(m)
+					if err != nil {
+						return err
+					}
+					if t.info.Incoming && t.info.AnsweredAt.IsZero() {
+						t.rejected, t.aiAt = true, time.Time{}
+					}
+					if err := hl.HangupCall(ctx, t.info.ID); err != nil {
+						return friendly(err)
+					}
+					return s.updateCalls(ctx, m)
+				}
 				return s.hangupNow(ctx, m)
 			}
 		}
@@ -199,7 +212,7 @@ func (s *Service) hangupNow(ctx context.Context, m *modem.Modem) error {
 			t.rejected, t.aiAt = true, time.Time{}
 		}
 	}
-	if err := m.Hangup(ctx); err != nil {
+	if err := s.line(m).Hangup(ctx); err != nil { // handoff: host voice, see host_voice.go
 		return friendly(err)
 	}
 	return s.updateCalls(ctx, m)

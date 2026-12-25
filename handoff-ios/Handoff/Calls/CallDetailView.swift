@@ -7,6 +7,7 @@ struct CallDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var editingNumber: String?
+    @AppStorage(CallSound.preference) private var showsSound = false
     private var playback: RecordingPlayback { model.recording }
     let library: Library
     let id: Int
@@ -59,6 +60,7 @@ struct CallDetailView: View {
                     }
                     let outcome = call.handledBy == "rule" ? call.line : call.outcome
                     if !outcome.isEmpty { Text(verbatim: outcome) }
+                    if showsSound, let sound = call.sound { FieldRow(label: "编码", value: sound) }
                 }
                 if let summary = call.summary { SummarySection(summary: summary) }
                 if let transcript = call.transcript, !transcript.isEmpty {

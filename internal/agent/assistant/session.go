@@ -10,14 +10,18 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/f0rmatting/haobot/internal/agent/pcm"
+	"github.com/f0rmatting/haobot/internal/agent/service"
 )
 
 // Line is the assistant's end of a phone call; *service.AssistantCall
 // implements it.
 type Line interface {
+	Rates() service.AssistantRates // of Frames and of what Play takes
 	Frames() <-chan []byte
 	Done() <-chan struct{}
-	Play(pcm []byte)
+	Play(speech []byte)
 	EndSpeech()
 	Flush()
 	Queued() time.Duration
@@ -167,42 +171,68 @@ var endCallTool = map[string]any{
 // audioFormat is the PCM sample rates of a session.
 type audioFormat struct{ in, out int }
 
-// formats are tried in order. Phone audio is 8 kHz anyway, and 8 kHz both
-// ways needs a third of the bandwidth: on a slow or distant link (China to
-// Singapore) 24 kHz speech arrives slower than it plays.
-var formats = []audioFormat{{8000, 8000}, {16000, 24000}}
+// classic is the format of a session that asks for none, which every model has.
+var classic = audioFormat{pcm.Wide, pcm.Speech}
+
+// formatsFor are the formats to try in order for a call of rates. The call's
+// own come first: the model's speech would be brought down to them anyway, and
+// on a slow or distant link (China to Singapore) 24 kHz speech arrives slower
+// than it plays.
+func formatsFor(rates service.AssistantRates) []audioFormat {
+	own := audioFormat{rates.Hears, rates.Speaks}
+	if own == classic {
+		return []audioFormat{classic, {pcm.Wide, pcm.Wide}}
+	}
+	return []audioFormat{own, classic}
+}
+
+var errFormat = errors.New("模型没有确认通话声音的格式")
+
+// replyLimit is how long the server may take to answer a session.update.
+var replyLimit = 10 * time.Second
 
 func (f audioFormat) String() string { return fmt.Sprintf("输入 %d Hz / 输出 %d Hz", f.in, f.out) }
 
-// configure sets the session up with the first format the server takes and
-// returns the rates it confirmed.
-func configure(ctx context.Context, c *conn, events <-chan serverEvent, cfg Config, prompt string) (audioFormat, error) {
-	var first error // the most telling error: later ones may just be the server hanging up
+// configure sets the session up with the first of formats the server takes and
+// returns the rates it confirmed. When the connection is of no more use, gone
+// is errServerGone or errSilent, and got the format last asked for.
+func configure(ctx context.Context, c *conn, events <-chan serverEvent, cfg Config, prompt string, formats []audioFormat) (got audioFormat, gone, err error) {
+	var first error
 	for i, f := range formats {
-		if err := c.send(ctx, sessionUpdate(cfg, prompt, f)); err != nil {
-			return f, cmp.Or(first, err)
-		}
-		setup, cancel := context.WithTimeout(ctx, 10*time.Second)
+		// If this fails the connection is closed, and what the server said
+		// before is still to be read.
+		sent := c.send(ctx, sessionUpdate(cfg, prompt, f))
+		setup, cancel := context.WithTimeout(ctx, replyLimit)
 		updated, err := waitFor(setup, events, "session.updated")
 		cancel()
 		if err != nil {
-			first = cmp.Or(first, err)
-			if errors.Is(err, errServerGone) || i == len(formats)-1 {
-				return f, first
+			var gone error
+			switch {
+			case err == errServerGone:
+				gone, err = errServerGone, c.gone()
+			case err == errSilent:
+				// A reply that comes late would be taken for one to the
+				// next format; on a new connection it cannot.
+				gone = errSilent
+			case sent != nil:
+				gone = errServerGone
+			}
+			first = telling(first, err)
+			if gone != nil || i == len(formats)-1 {
+				return f, gone, first
 			}
 			continue // the model may not take this format; try the next
 		}
 		got := audioFormat{updated.Session.Audio.Input.Format.SampleRate, updated.Session.Audio.Output.Format.SampleRate}
-		if i == len(formats)-1 {
-			// The classic format: trust it even when not echoed.
-			return audioFormat{cmp.Or(got.in, f.in), cmp.Or(got.out, f.out)}, nil
+		if f == classic { // trust it even when not echoed
+			return audioFormat{cmp.Or(got.in, f.in), cmp.Or(got.out, f.out)}, nil, nil
 		}
-		// Use a lower rate only when the server confirms it.
-		if (got.in == 8000 || got.in == 16000) && got.out%lineRate == 0 && got.out > 0 {
-			return got, nil
+		// Use another format only when the server confirms it.
+		if (got.in == 8000 || got.in == 16000) && got.out%8000 == 0 && got.out > 0 {
+			return got, nil, nil
 		}
 	}
-	return formats[len(formats)-1], first
+	return formats[len(formats)-1], nil, cmp.Or(first, errFormat)
 }
 
 func sessionUpdate(cfg Config, prompt string, f audioFormat) map[string]any {
@@ -241,19 +271,39 @@ type session struct {
 
 // open connects and configures a session. It lives until close, not ctx,
 // which only bounds the setup.
-func open(ctx context.Context, cfg Config, endpoint, apiKey string) (*session, error) {
-	c, err := dial(ctx, endpoint, apiKey)
-	if err != nil {
-		return nil, err
-	}
-	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	events, readErr := c.events(life)
-	ss := &session{c: c, events: events, readErr: readErr, prompt: instructions(cfg), cancel: cancel}
-	if ss.format, err = configure(ctx, c, events, cfg, ss.prompt); err != nil {
+func open(ctx context.Context, cfg Config, endpoint, apiKey string, rates service.AssistantRates) (*session, error) {
+	var first error
+	silent := false
+	for formats := formatsFor(rates); ; formats = formats[1:] {
+		c, err := dial(ctx, endpoint, apiKey)
+		if err != nil {
+			return nil, telling(first, err)
+		}
+		life, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		events, readErr := c.events(life)
+		ss := &session{c: c, events: events, readErr: readErr, prompt: instructions(cfg), cancel: cancel}
+		var gone error
+		if ss.format, gone, err = configure(ctx, c, events, cfg, ss.prompt, formats); err == nil {
+			return ss, nil
+		}
 		ss.close()
-		return nil, err
+		first = telling(first, err)
+		// It may have hung up over a format it does not take: the next one
+		// gets a connection of its own.
+		if gone == nil || len(formats) == 1 {
+			return nil, first
+		}
+		if gone == errSilent {
+			if silent {
+				return nil, first // twice: the caller has waited enough
+			}
+			silent = true
+			// That was no refusal, and some models take only classic.
+			if formats[0] == classic && ss.format == classic {
+				formats = append(formats, classic)
+			}
+		}
 	}
-	return ss, nil
 }
 
 // alive reports whether the server has not closed the connection. Only for
@@ -281,8 +331,9 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 	defer ss.close()
 	c, events, readErr, format, prompt := ss.c, ss.events, ss.readErr, ss.format, ss.prompt
 	usage.Format = format.String()
-	down := newDecimator(format.out)
-	fast := newStretcher(cfg.SpeechRate)
+	rates := line.Rates()
+	fromModel := pcm.NewResampler(format.out, rates.Speaks)
+	fast := newStretcher(cfg.SpeechRate, rates.Speaks)
 	// Speak first. The server only creates a response from some input, so
 	// a text item tells the model the call is connected; the greeting is in
 	// the instructions.
@@ -304,9 +355,8 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 	var lastFrame atomic.Int64        // UnixNano of the latest frame
 	lastFrame.Store(time.Now().UnixNano())
 	go func() {
-		var up upsampler
+		toModel := pcm.NewResampler(rates.Hears, format.in)
 		var batch []byte
-		upsample := format.in != lineRate
 		n := 0
 		for {
 			select {
@@ -318,10 +368,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				frames.Add(1)
 				loudness.Add(int64(meanLevel(frame)))
 				lastFrame.Store(time.Now().UnixNano())
-				if upsample {
-					frame = up.process(frame)
-				}
-				batch = append(batch, frame...)
+				batch = append(batch, toModel.Bytes(frame)...)
 				if n++; n%sendEvery != 0 {
 					continue
 				}
@@ -366,7 +413,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 	var sendTime time.Duration
 	endReply := func() {
 		if !firstAudio.IsZero() && replyBytes > 0 {
-			gotSpeech += float64(replyBytes) / (2 * lineRate)
+			gotSpeech += float64(replyBytes) / float64(2*rates.Speaks)
 			sendTime += time.Since(firstAudio)
 		}
 		firstAudio, replyBytes = time.Time{}, 0
@@ -513,8 +560,8 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				}
 				spoken.Reset()
 			case "response.audio.delta":
-				if pcm, err := base64.StdEncoding.DecodeString(e.Delta); err == nil && !muted {
-					speech := down.process(pcm)
+				if data, err := base64.StdEncoding.DecodeString(e.Delta); err == nil && !muted {
+					speech := fromModel.Bytes(data)
 					if firstAudio.IsZero() {
 						firstAudio = time.Now()
 					}
@@ -562,11 +609,11 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 	}
 }
 
-// Test opens a session and configures it, to check the endpoint, key and
-// model without a call.
-func Test(ctx context.Context, cfg Config, endpoint, apiKey string) (time.Duration, string, error) {
+// Test opens a session and configures it as for a call of rates, to check the
+// endpoint, key and model without one.
+func Test(ctx context.Context, cfg Config, endpoint, apiKey string, rates service.AssistantRates) (time.Duration, string, error) {
 	start := time.Now()
-	ss, err := open(ctx, cfg, endpoint, apiKey)
+	ss, err := open(ctx, cfg, endpoint, apiKey, rates)
 	if err != nil {
 		return 0, "", err
 	}
@@ -578,15 +625,14 @@ func Test(ctx context.Context, cfg Config, endpoint, apiKey string) (time.Durati
 const frameTime = 20 * time.Millisecond
 
 // meanLevel is the RMS of 16-bit little-endian PCM.
-func meanLevel(pcm []byte) float64 {
-	var sum float64
-	n := len(pcm) / 2
-	for i := 0; i < n; i++ {
-		v := float64(int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8))
-		sum += v * v
-	}
-	if n == 0 {
+func meanLevel(frame []byte) float64 {
+	x := pcm.Decode(frame)
+	if len(x) == 0 {
 		return 0
 	}
-	return math.Sqrt(sum / float64(n))
+	var sum float64
+	for _, v := range x {
+		sum += float64(v) * float64(v)
+	}
+	return math.Sqrt(sum / float64(len(x)))
 }

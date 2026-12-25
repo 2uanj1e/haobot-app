@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"regexp"
 	"strconv"
 	"strings"
@@ -29,6 +30,9 @@ type SubmitPDU struct {
 	Length int    // TPDU length in octets, the AT+CMGS argument
 }
 
+// TPDU is the message without what AT+CMGS wants before it.
+func (p SubmitPDU) TPDU() ([]byte, error) { return hex.DecodeString(p.Hex[2:]) }
+
 // CleanNumber strips separators users type and validates the rest.
 func CleanNumber(number string) (string, error) {
 	n := strings.Map(func(r rune) rune {
@@ -43,6 +47,17 @@ func CleanNumber(number string) (string, error) {
 	return n, nil
 }
 
+// concatRef numbers the long messages, from anywhere in its 256 values. A phone
+// puts parts with the same number together: those of a message that went out
+// only in part must not meet those of the next.
+var concatRef = func() *sms.Counter {
+	c := &sms.Counter{}
+	for range rand.IntN(256) {
+		c.Count()
+	}
+	return c
+}()
+
 // EncodeSubmit splits text into concatenated SMS-SUBMIT PDUs. Text that fits
 // the GSM alphabet uses 7-bit encoding; anything else (Chinese) uses UCS-2.
 func EncodeSubmit(number, text string) ([]SubmitPDU, error) {
@@ -53,7 +68,9 @@ func EncodeSubmit(number, text string) ([]SubmitPDU, error) {
 	if text == "" {
 		return nil, errors.New("短信内容不能为空")
 	}
-	pdus, err := sms.Encode([]byte(text), sms.To(number))
+	encoder := sms.NewEncoder(sms.AsSubmit, sms.To(number))
+	encoder.ConcatRef = concatRef
+	pdus, err := encoder.Encode([]byte(text))
 	if err != nil {
 		return nil, fmt.Errorf("编码短信失败：%w", err)
 	}

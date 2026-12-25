@@ -94,3 +94,39 @@ func TestSendSMSWaitsForPrompt(t *testing.T) {
 		t.Fatalf("modem got %q, want %q", payload, pdus[0].Hex)
 	}
 }
+
+// Two long messages in a row have different numbers, so that a phone never
+// puts a part of one and a part of the other together.
+func TestLongMessagesNumbered(t *testing.T) {
+	number := func() int {
+		t.Helper()
+		pdus, err := EncodeSubmit("13812345678", strings.Repeat("中", 100))
+		if err != nil || len(pdus) != 2 {
+			t.Fatalf("%d parts, %v", len(pdus), err)
+		}
+		var refs [2]int
+		for i, p := range pdus {
+			one := decodeSubmit(t, p)
+			if raw, err := p.TPDU(); err != nil || "00"+strings.ToUpper(hex.EncodeToString(raw)) != p.Hex {
+				t.Fatalf("TPDU %x, %v", raw, err)
+			}
+			total, seq, ref, ok := one.ConcatInfo()
+			if !ok || total != 2 || seq != i+1 {
+				t.Fatalf("part %d is %d of %d", i+1, seq, total)
+			}
+			refs[i] = ref
+		}
+		if refs[0] != refs[1] {
+			t.Fatalf("numbers %v in one message", refs)
+		}
+		return refs[0]
+	}
+	last := number()
+	for range 300 { // past the 256th
+		if n := number(); n == last || n > 255 {
+			t.Fatalf("number %d after %d", n, last)
+		} else {
+			last = n
+		}
+	}
+}

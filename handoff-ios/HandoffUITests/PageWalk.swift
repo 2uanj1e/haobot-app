@@ -250,8 +250,22 @@ nonisolated final class PageWalk: WalkCase {}
         settingsPage("通知", "notifications")
     }
 
-    func test24About() {
-        settingsPage("关于", "about")
+    func test24General() {
+        page("settings-about", from: "设置") {
+            try openRow(row("关于"), "About")
+            try centeredTitle("关于")
+            let version = NSPredicate(format: "label MATCHES %@ OR value MATCHES %@", #"(版本.*)?0\.\d+\.\d+"#, #"0\.\d+\.\d+"#)
+            try see(app.descendants(matching: .any).matching(version).firstMatch, "a version with the number of commits")
+            try capturePage("settings-about")
+        }
+        page("settings-advanced", from: "设置") {
+            try openRow(row("高级"), "Advanced")
+            try centeredTitle("高级")
+            try capturePage("settings-advanced")
+            try openRow(row("日志"), "the log")
+            try centeredTitle("日志")
+            try capturePage("settings-log")
+        }
     }
 
     func test25Assistant() {
@@ -303,18 +317,21 @@ nonisolated final class PageWalk: WalkCase {}
     }
 
     func test35Record() {
-        menuPage("录音", "全录", "record")
+        menuPage("录哪些电话", "全录", "record", in: "通话录音")
     }
 
     func test36Disconnect() {
         page("disconnect", from: "设置") {
+            try openRow(row("连接"), "the connection")
+            try centeredTitle("连接")
+            try capturePage("settings-connection")
             try openRow(row("断开这台手机"), "disconnect this phone")
             let alert = app.alerts["断开这台手机？"]
             try see(alert.buttons["断开"], "the disconnect confirmation")
             let cancel = try see(alert.buttons["取消"], "the cancel button")
             try shot("disconnect-question")
             try tap(cancel, "cancel disconnect")
-            try wait("Cancelling disconnect did not return to Settings.") {
+            try wait("Cancelling disconnect did not return to the connection.") {
                 !alert.exists && visible(row("断开这台手机"))
             }
         }
@@ -511,6 +528,8 @@ nonisolated final class PageWalk: WalkCase {}
         page("settings-" + name, from: "设置") {
             try openRow(row("AI 代接"), "AI settings")
             let link = textKey.map { app.descendants(matching: .any)["assistant.text." + $0].firstMatch } ?? row(title)
+            try reveal(link, title)
+            if !fullyAboveTabs(link) { swipe(up: true) }
             try openRow(link, title)
             try see(app.navigationBars[title], title + " page")
             try capturePage("settings-" + name)
@@ -522,9 +541,9 @@ nonisolated final class PageWalk: WalkCase {}
         }
     }
 
-    func menuPage(_ title: String, _ choice: String, _ name: String) {
+    func menuPage(_ title: String, _ choice: String, _ name: String, in parent: String = "AI 代接") {
         page("settings-" + name, from: "设置") {
-            try openRow(row("AI 代接"), "AI settings")
+            try openRow(row(parent), parent)
             let picker = row(title)
             try reveal(picker, title)
             if !fullyAboveTabs(picker) {

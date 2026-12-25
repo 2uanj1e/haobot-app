@@ -104,6 +104,7 @@ struct CallsView: View {
 
 private struct CallHistoryRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage(CallSound.preference) private var showsSound = false
     let call: CallRecord
     let now: Date
     let name: String
@@ -112,6 +113,7 @@ private struct CallHistoryRow: View {
     var body: some View {
         let time = timeText(call.startedAt, now: now)
         let line = call.line
+        let sound = showsSound ? call.sound : nil
         let header = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
@@ -146,11 +148,12 @@ private struct CallHistoryRow: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
                     }
+                    if let sound { CallSound(text: sound) }
                 }
             }
         }
         .navigationLinkIndicatorVisibility(.hidden)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(Text(verbatim: [name, line, time, card?.spoken].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")))
+        .accessibilityLabel(Text(verbatim: [name, line, sound, time, card?.spoken].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")))
     }
 }

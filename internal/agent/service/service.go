@@ -84,6 +84,12 @@ type Options struct {
 	// empty directory turns recording off.
 	RecordingDir  string
 	KeepRecording func(ctx context.Context, deviceID string, byAssistant bool) bool
+	// HostVoice, when set, may give a session a line on which the host
+	// registers IMS itself. // handoff: host voice, see host_voice.go
+	HostVoice HostVoiceFactory
+	// VoiceChoice tells which way a device's calls should go; nil means
+	// the module's own VoLTE. // handoff: see voice_line.go
+	VoiceChoice func(ctx context.Context, deviceID string, cfg transport.Config) (VoiceChoice, error)
 }
 
 // Snapshot is what the web UI shows about the modem.
@@ -105,6 +111,8 @@ type Snapshot struct {
 	Calls      []CallInfo
 	Audio      AudioState
 	Assistant  AssistantState
+	HostVoice  *HostVoiceState `json:"hostVoice,omitempty"` // handoff: host voice, see host_voice.go
+	Voice      VoiceState      `json:"voice"`               // handoff: see voice_line.go
 }
 
 // ErrOffline is returned by device operations while no modem is connected.
@@ -129,8 +137,9 @@ type Service struct {
 	mu       sync.RWMutex
 	snapshot Snapshot
 
-	pinBlocked atomic.Bool // a PIN attempt failed; no automatic retries
-	mmsBusy    atomic.Bool // an MMS download is running
+	pinBlocked atomic.Bool   // a PIN attempt failed; no automatic retries
+	mmsBusy    atomic.Bool   // an MMS download is running
+	hostSend   chan struct{} // handoff: holds one while a message goes through the host, see send.go
 
 	noteMu   sync.Mutex
 	lastNote string // suppresses repeating the same event
@@ -139,6 +148,8 @@ type Service struct {
 	spent map[dialKey]bool
 	calls callState
 	port  io.ReadWriteCloser
+	host  HostVoice // handoff: host voice, see host_voice.go
+	again bool      // handoff: the session is to start afresh, see voice_line.go
 
 	audioMu   sync.Mutex
 	audio     *audioBridge
@@ -175,6 +186,7 @@ func New(opts Options, st *store.Store, log *slog.Logger) *Service {
 		log:      log.With("endpoint", opts.Transport.Describe()),
 		hub:      hub,
 		ops:      make(chan op),
+		hostSend: make(chan struct{}, 1),
 		snapshot: Snapshot{Endpoint: opts.Transport.Describe()},
 	}
 }
@@ -197,8 +209,10 @@ func (s *Service) Snapshot() Snapshot {
 
 func (s *Service) update(change func(*Snapshot)) {
 	s.mu.Lock()
+	was := s.snapshot.Voice
 	change(&s.snapshot)
 	s.snapshot.PINBlocked = s.pinBlocked.Load()
+	s.snapshot.voiceWorked(was)
 	s.mu.Unlock()
 	s.hub.Publish(TopicStatus)
 }
@@ -294,6 +308,11 @@ func (s *Service) serve(ctx context.Context, port io.ReadWriteCloser) error {
 		snap.Connected, snap.LastError, snap.Identity = true, "", modem.Identity{}
 		snap.Health.LastPing, snap.Health.PingFailures = time.Now(), 0
 	})
+	hostChanges, err := s.startHostVoice(ctx, m, port) // handoff: host voice, see host_voice.go
+	if err != nil {
+		return err
+	}
+	defer s.stopHostVoice(ctx, m)
 	// Calls left open by a previous connection ended with it.
 	s.store.EndOpenCalls(ctx, s.DeviceID(), time.Now())
 	m.EnableCallReports(ctx)
@@ -339,6 +358,7 @@ func (s *Service) serve(ctx context.Context, port io.ReadWriteCloser) error {
 			return err
 		}
 		s.keepVoiceOn(ctx, m, status) // handoff: see voice_ready.go
+		s.readModuleIMS(ctx, m)       // handoff: see voice_line.go
 		if !haveIdentity && status.SIM == modem.SIMReady {
 			id, err := m.ReadIdentity(ctx)
 			if err != nil {
@@ -435,11 +455,21 @@ func (s *Service) serve(ctx context.Context, port io.ReadWriteCloser) error {
 				smsReady, haveIdentity = false, false
 				s.update(func(snap *Snapshot) { snap.SMSReady = false })
 			}
+		case <-hostChanges: // handoff: host voice, see host_voice.go
+			runStep = false
+			if err := s.updateCalls(ctx, m); err != nil && fatal(err) {
+				return err
+			}
+			s.refreshHostState()
 		case o := <-s.ops:
 			err := o.fn(o.ctx, m)
 			o.done <- err
 			if errors.Is(err, modem.ErrClosed) {
 				return err
+			}
+			if s.again { // handoff: see voice_line.go
+				s.again = false
+				return errRestarting
 			}
 			// Looping runs step at once, so the UI sees the effect right away.
 		case <-ticker.C:
@@ -603,6 +633,18 @@ func (s *Service) sync(ctx context.Context, m *modem.Modem, interrupted func() b
 	if err := m.SelectReadStorage(ctx, s.opts.Storage); err != nil {
 		return err
 	}
+	if err := s.assemble(ctx, now); err != nil {
+		return err
+	}
+	if complete {
+		s.update(func(snap *Snapshot) { snap.LastSync = now })
+	}
+	return nil
+}
+
+// assemble turns the stored segments into messages and announces them.
+// handoff: taken out of sync, for the SMS of a host line; see host_voice.go
+func (s *Service) assemble(ctx context.Context, now time.Time) error {
 	created, err := s.store.AssemblePending(ctx, now, partialAfter, finalizeMMS)
 	if err != nil {
 		return fmt.Errorf("整理短信失败：%w", err)
@@ -616,9 +658,6 @@ func (s *Service) sync(ctx context.Context, m *modem.Modem, interrupted func() b
 			s.opts.OnMessages(created)
 		}
 	}
-	if complete {
-		s.update(func(snap *Snapshot) { snap.LastSync = now })
-	}
 	return nil
 }
 
@@ -631,50 +670,62 @@ func (s *Service) syncStorage(ctx context.Context, m *modem.Modem, storage strin
 		if entry.Stat > 1 { // stored outgoing messages
 			continue
 		}
-		seg, err := pdu.Decode(entry.PDU)
-		if errors.Is(err, pdu.ErrNotDeliver) {
-			continue
-		}
+		incoming, err := s.keepPDU(ctx, entry.PDU, fmt.Sprintf("%s 第 %d 条短信，已从模组删除", storage, entry.Index), now)
 		if err != nil {
-			// Left in place, broken messages anyone can send would fill the
-			// storage until no SMS gets through; the raw PDU stays in the log.
-			s.note(ctx, "warn", fmt.Sprintf("无法解码 %s 第 %d 条短信，已从模组删除：%v；原始 PDU：%s", storage, entry.Index, err, entry.PDU))
-			s.deleteEntry(ctx, m, storage, entry.Index)
-			continue
-		}
-		if seg.Binary && seg.Port != pdu.WAPPushPort && !s.opts.KeepBinary {
-			// Machine data (not text, not an MMS notification) is dropped.
-			s.note(ctx, "info", fmt.Sprintf("已忽略来自 %s 的二进制短信（%d 字节）", seg.Sender, len(seg.Text)/2))
-			s.deleteEntry(ctx, m, storage, entry.Index)
-			continue
-		}
-		upper := strings.ToUpper(entry.PDU)
-		// The device is part of the hash: the same broadcast can reach two
-		// SIMs as byte-identical PDUs.
-		sum := sha256.Sum256([]byte(s.DeviceID() + "|" + upper))
-		legacy := sha256.Sum256([]byte(upper))
-		if _, err := s.store.SaveSegment(ctx, store.Segment{
-			PDUHash:    hex.EncodeToString(sum[:]),
-			LegacyHash: hex.EncodeToString(legacy[:]),
-			DeviceID:   s.DeviceID(),
-			PDU:        entry.PDU,
-			Sender:     seg.Sender,
-			SentAt:     seg.SentAt,
-			ReceivedAt: now,
-			Ref:        seg.Ref,
-			Total:      seg.Total,
-			Seq:        seg.Seq,
-			Body:       seg.Text,
-			Binary:     seg.Binary,
-			Port:       seg.Port,
-		}); err != nil {
 			return err
 		}
 		// Only delete what is safely stored; a crash before this line just
 		// means the PDU is seen again and deduplicated by its hash.
-		s.deleteEntry(ctx, m, storage, entry.Index)
+		if incoming {
+			s.deleteEntry(ctx, m, storage, entry.Index)
+		}
 	}
 	return nil
+}
+
+// keepPDU stores one received PDU for assemble, unless it is one to drop:
+// machine data, or one that cannot be decoded, which a note keeps, saying
+// what it is. It reports false for a PDU that is no incoming message, such
+// as a status report. After an error the PDU is not stored.
+// handoff: taken out of syncStorage, for the SMS of a host line; see
+// host_voice.go
+func (s *Service) keepPDU(ctx context.Context, raw, what string, now time.Time) (incoming bool, err error) {
+	seg, err := pdu.Decode(raw)
+	if errors.Is(err, pdu.ErrNotDeliver) {
+		return false, nil
+	}
+	if err != nil {
+		// Left in place, broken messages anyone can send would fill the
+		// storage until no SMS gets through; the raw PDU stays in the log.
+		s.note(ctx, "warn", fmt.Sprintf("无法解码 %s：%v；原始 PDU：%s", what, err, raw))
+		return true, nil
+	}
+	if seg.Binary && seg.Port != pdu.WAPPushPort && !s.opts.KeepBinary {
+		// Machine data (not text, not an MMS notification) is dropped.
+		s.note(ctx, "info", fmt.Sprintf("已忽略来自 %s 的二进制短信（%d 字节）", seg.Sender, len(seg.Text)/2))
+		return true, nil
+	}
+	upper := strings.ToUpper(raw)
+	// The device is part of the hash: the same broadcast can reach two
+	// SIMs as byte-identical PDUs.
+	sum := sha256.Sum256([]byte(s.DeviceID() + "|" + upper))
+	legacy := sha256.Sum256([]byte(upper))
+	_, err = s.store.SaveSegment(ctx, store.Segment{
+		PDUHash:    hex.EncodeToString(sum[:]),
+		LegacyHash: hex.EncodeToString(legacy[:]),
+		DeviceID:   s.DeviceID(),
+		PDU:        raw,
+		Sender:     seg.Sender,
+		SentAt:     seg.SentAt,
+		ReceivedAt: now,
+		Ref:        seg.Ref,
+		Total:      seg.Total,
+		Seq:        seg.Seq,
+		Body:       seg.Text,
+		Binary:     seg.Binary,
+		Port:       seg.Port,
+	})
+	return true, err
 }
 
 func (s *Service) deleteEntry(ctx context.Context, m *modem.Modem, storage string, index int) {

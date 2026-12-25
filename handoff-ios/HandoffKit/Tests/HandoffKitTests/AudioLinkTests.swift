@@ -122,7 +122,7 @@ private final class Dialer: Sendable {
         let task = try api.audioTask(cardID: "866000000001001")
         #expect(task.state == .suspended)
         let request = try #require(task.originalRequest)
-        #expect(request.url?.absoluteString == "wss://example.com:8787/api/devices/866000000001001/call/audio")
+        #expect(request.url?.absoluteString == "wss://example.com:8787/api/devices/866000000001001/call/audio?rate=16000&codec=opus")
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-only")
         #expect(request.value(forHTTPHeaderField: "Origin") == nil)
         let scope = CallScope(generation: "leg", operation: "one", state: "owned", stream: "session")
@@ -144,7 +144,7 @@ private final class Dialer: Sendable {
         let lanAPI = API(lan, session: server.session, onUnpaired: {})
         #if DEBUG
         #expect(try lanAPI.audioTask(cardID: "sim").originalRequest?.url?.absoluteString
-            == "ws://192.168.1.5:9191/api/devices/sim/call/audio")
+            == "ws://192.168.1.5:9191/api/devices/sim/call/audio?rate=16000&codec=opus")
         #else
         #expect(throws: APIError.badData) { try lanAPI.audioTask(cardID: "sim") }
         #endif
@@ -195,8 +195,27 @@ private final class Dialer: Sendable {
     }
 }
 
+@MainActor extension AudioLinkTests {
+    // Every rate is sound; anything else is not, and must not keep a dead call up.
+    @Test(arguments: [(320, true), (640, true), (1920, true), (100, false)]) func whichFramesAreSound(size: Int, sound: Bool) async throws {
+        let dialer = Dialer(), first = TestSocket(), second = TestSocket()
+        let link = AudioLink(connect: dialer.connect, retry: [.zero])
+        defer { link.stop() }
+        link.start { _ in }
+        dialer.succeed(first)
+        try await waitUntil { link.state == .open }
+        first.fail()
+        try await waitUntil { link.recovering }
+        dialer.succeed(second)
+        second.packet(size)
+        try await waitUntil { second.reads.withLock { $0 } == 2 }
+        #expect(link.recovering == !sound)
+    }
+}
+
 extension TestSocket {
-    fileprivate func packet() { input.continuation.yield(Data(repeating: 1, count: PCM.frameBytes)) }
+    fileprivate func packet(_ size: Int) { input.continuation.yield(Data(repeating: 1, count: size)) }
+    fileprivate func packet() { input.continuation.yield(Data(repeating: 1, count: PCM.Rate.narrow.frameBytes)) }
 }
 
 @MainActor extension AudioLinkTests {
@@ -404,7 +423,7 @@ extension TestSocket {
         }
         try await waitUntil { audio.attempts.count >= 3 }
         #expect(audio.attempts == [true, true, false])
-        let packet = Data(repeating: 8, count: PCM.frameBytes)
+        let packet = Data(repeating: 8, count: PCM.Rate.narrow.frameBytes)
         link.send(packet)
         try await waitUntil { socket.sent.withLock { $0 } == [packet] }
         #expect(center.notice == nil)
@@ -468,6 +487,22 @@ extension TestSocket {
         #expect(attempts == [true, true])
         io.activate()
         #expect(attempts == [true, true, true])
+    }
+
+    @Test func deactivateMidCallReactivatesCleanly() {
+        let io = VoiceIO()
+        let socket = TestSocket()
+        let link = AudioLink(connect: { socket })
+        defer { io.stop(); link.stop() }
+        var attempts: [Bool] = []
+        io.activate()
+        io.start(link: link, onFrame: { _ in }) { attempts.append($0) }
+        #expect(attempts == [true])
+        io.deactivate() // Simulate CallKit didDeactivate mid-call.
+        #expect(io.failure == nil)
+        io.activate() // Simulate watchdog recovery.
+        #expect(attempts == [true, true])
+        #expect(io.failure == nil)
     }
 
     @Test func transientFormatFailureKeepsVoiceProcessing() async throws {

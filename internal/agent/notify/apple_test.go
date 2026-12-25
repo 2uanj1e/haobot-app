@@ -481,6 +481,14 @@ func alertCases(t *testing.T) []alertCase {
 		{"assistant picking up", assistant, map[string]any{
 			"v": 1.0, "t": "assistant", "title": "AI 正在替你接", "subtitle": "主号", "body": "张师傅", "open": "phonehandoff://assistant", "thread": "calls",
 		}, "time-sensitive", "default", "call-42"},
+		{"outage", OutageNote(testOutage(at, false), false, at.Add(5*time.Minute)), map[string]any{
+			"v": 1.0, "t": "outage", "title": "主号 接不到电话", "card": testCard, "open": "phonehandoff://cards?card=" + testCard, "thread": "outage",
+			"body": "从 10:00 开始，已经 5 分钟。主机没登记上，还在重试：连不上运营商。恢复了会再通知你。着急用的话，可以在这张卡的页面里改成走模组。",
+		}, "active", "default", "outage-k7"},
+		{"outage over", OutageNote(testOutage(at, true), false, at.Add(time.Hour)), map[string]any{
+			"v": 1.0, "t": "outage", "title": "主号 电话恢复了", "card": testCard, "open": "phonehandoff://cards?card=" + testCard, "thread": "outage",
+			"body": "10:00 到 11:05 接不到电话（1 小时 5 分钟），现在正常了。这期间的来电不会有记录。",
+		}, "active", "default", "outage-k7"},
 		{"test", TestNote(KindApple), map[string]any{
 			"v": 1.0, "t": "test", "title": "号码托管", "body": "推送正常", "open": "phonehandoff://home",
 		}, "active", "default", ""},

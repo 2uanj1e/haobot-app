@@ -250,7 +250,7 @@ struct MessageRoute: Hashable {
     private func feedSystemCalls(_ center: CallCenter) {
         // Before the first fresh status the phase knows nothing of a pushed call.
         guard freshStatus, center === callCenter else { return }
-        callKit.apply(center.systemCalls.update(center.phase))
+        callKit.apply(center.systemCalls.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall, switching: center.switching))
     }
 
     private func receiveStatus(_ library: Library) {
@@ -288,6 +288,9 @@ struct MessageRoute: Hashable {
             _ = center.muted
             _ = center.requestedMute
             _ = center.phase
+            _ = center.heldCall
+            _ = center.waitingCall
+            _ = center.switching
         } onChange: { [weak self, weak center] in
             Task { @MainActor in
                 guard let self, let center, self.callCenter === center else { return }
@@ -396,6 +399,80 @@ struct MessageRoute: Hashable {
         await center.decline()
     }
 
+    func answerWaiting(_ center: CallCenter, holdCurrent: Bool) {
+        guard freshStatus, center === callCenter, !isOffline, !inBackground,
+              let waiting = center.waitingCall else { return }
+        let waitingID = center.systemCalls.systemID(cardID: waiting.cardID, recordID: waiting.call.recordId)
+        let activeID: UUID? = {
+            if case let .active(cid, c) = center.phase {
+                return center.systemCalls.systemID(cardID: cid, recordID: c.recordId)
+            }
+            return nil
+        }()
+        guard let waitingID else {
+            _ = center.beginAnswerWaiting(holdCurrent: holdCurrent) { try await self.prepareCall(center) }
+            return
+        }
+        Task {
+            guard await VoiceEngine.requestMicrophone() else {
+                showToast("没有麦克风权限，请在设置里打开")
+                return
+            }
+            guard callCenter === center else { return }
+            let ok: Bool
+            if let activeID {
+                ok = holdCurrent
+                    ? await callKit.requestHoldAndAccept(activeID: activeID, waitingID: waitingID)
+                    : await callKit.requestEndAndAccept(activeID: activeID, waitingID: waitingID)
+            } else {
+                ok = await callKit.requestAnswer(waitingID, holdCurrent: holdCurrent)
+            }
+            if !ok {
+                _ = center.beginAnswerWaiting(holdCurrent: holdCurrent) { try await self.prepareCall(center) }
+            }
+        }
+    }
+
+    func declineWaiting(_ center: CallCenter) async {
+        guard freshStatus, center === callCenter, !isOffline, let waiting = center.waitingCall else { return }
+        if let id = center.systemCalls.systemID(cardID: waiting.cardID, recordID: waiting.call.recordId),
+           await callKit.requestDecline(id) { return }
+        await center.declineWaiting()
+    }
+
+    func toggleHold(_ center: CallCenter, cardID: String? = nil, generation: String? = nil) {
+        guard freshStatus, center === callCenter, !isOffline, !center.switching else { return }
+        let resolved: (cardID: String, call: LiveCall)? = {
+            if let cardID, let generation,
+               let live = session.library?.cards.first(where: { $0.id == cardID })?.calls.first(where: { $0.generation == generation }) {
+                return (cardID, live)
+            }
+            if case let .active(cid, c) = center.phase { return (cid, c) }
+            return nil
+        }()
+        guard let (cid, live) = resolved else { return }
+        let targetHeld = live.state != "held"
+        Task {
+            _ = await center.setHeld(targetHeld, cardID: cid, generation: live.generation).value
+        }
+    }
+
+    func swapCalls(_ center: CallCenter) {
+        guard freshStatus, center === callCenter, !isOffline, !center.switching, center.heldCall != nil else { return }
+        Task {
+            _ = await center.swapCalls().value
+        }
+    }
+
+    func endHeld(_ center: CallCenter) {
+        guard freshStatus, center === callCenter, !isOffline, let held = center.heldCall else { return }
+        Task {
+            if let id = center.systemCalls.systemID(cardID: held.cardID, recordID: held.call.recordId),
+               await callKit.requestEnd(id: id) { return }
+            _ = await center.endCall(cardID: held.cardID, generation: held.call.generation).value
+        }
+    }
+
     func takeOver(_ center: CallCenter) {
         guard !requestingCall, case let .assistant(card, call, _) = center.phase else { return }
         takingOver = true
@@ -433,7 +510,7 @@ struct MessageRoute: Hashable {
     private func prepareSystemStart(_ center: CallCenter) async throws {
         guard callCenter === center, case .connecting = center.phase else { throw CancellationError() }
         // Permission can return before the observation task runs.
-        callKit.apply(center.systemCalls.update(center.phase))
+        callKit.apply(center.systemCalls.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall, switching: center.switching))
         try await callKit.waitForStart()
         guard callCenter === center, !inBackground else { throw CancellationError() }
         guard !isOffline else { throw APIError.unreachable }
@@ -489,6 +566,8 @@ struct MessageRoute: Hashable {
                 openCallsOrAssistant()
             }
         case "assistant" where session.api != nil: openCallsOrAssistant()
+        case "cards" where session.api != nil:
+            openCards(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "card" }?.value)
         default: break
         }
     }

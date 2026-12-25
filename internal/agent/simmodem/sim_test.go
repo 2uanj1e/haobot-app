@@ -2,12 +2,14 @@ package simmodem_test
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/f0rmatting/haobot/internal/agent/modem"
 	"github.com/f0rmatting/haobot/internal/agent/pdu"
 	"github.com/f0rmatting/haobot/internal/agent/simmodem"
 )
@@ -107,5 +109,69 @@ func TestATDialogue(t *testing.T) {
 	_, offset := seg.SentAt.Zone()
 	if seg.Sender != "10690000" || seg.Text != "测试" || offset != 8*3600 || seg.SentAt.Before(before) || seg.SentAt.After(time.Now()) {
 		t.Fatalf("stored SMS-DELIVER = %+v", seg)
+	}
+}
+
+// A module whose own VoLTE is off takes the message and then answers nothing,
+// on a port opened afresh neither, as a real one did.
+func TestSendHangsWithoutIMS(t *testing.T) {
+	hub := simmodem.NewHub(1)
+	dev := hub.Device("sim0")
+	var port io.ReadWriteCloser
+	var got chan string
+	open := func() {
+		t.Helper()
+		p, err := hub.Open("sim0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port, got = p, make(chan string, 64)
+		go func(got chan<- string) {
+			for r := bufio.NewReader(p); ; {
+				s, err := r.ReadString('\n')
+				if err != nil {
+					close(got)
+					return
+				}
+				got <- strings.TrimSpace(s)
+			}
+		}(got)
+	}
+	answers := func(cmd string) bool {
+		t.Helper()
+		if _, err := io.WriteString(port, cmd); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			select {
+			case s := <-got:
+				if s == "OK" {
+					return true
+				}
+			case <-time.After(300 * time.Millisecond):
+				return false
+			}
+		}
+	}
+	open()
+	pdus, err := modem.EncodeSubmit("13900000002", "你好")
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := fmt.Sprintf("AT+CMGS=%d\r%s\x1a", pdus[0].Length, pdus[0].Hex)
+	if !answers(send) || !answers(`AT+QCFG="ims",2`+"\r") || dev.Hung() {
+		t.Fatal("no answer before the hang")
+	}
+	if answers(send) || !dev.Hung() || answers("AT\r") {
+		t.Error("it still answers")
+	}
+	port.Close()
+	open()
+	defer port.Close()
+	if answers("AT\r") {
+		t.Error("it answers again")
+	}
+	if n := len(dev.Sent()); n != 1 {
+		t.Errorf("%d messages sent, want the first", n)
 	}
 }

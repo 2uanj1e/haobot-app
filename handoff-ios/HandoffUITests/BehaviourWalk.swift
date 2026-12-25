@@ -22,7 +22,7 @@ nonisolated final class BehaviourWalk: WalkCase {
             try tab("短信")
             let deadline = now + 5
             try modem("sms", ["from": "95555", "text": "【招商银行】验证码742916，五分钟内有效。"])
-            let top = list.cells.firstMatch
+            let top = firstConversation
             let bank = matches(top.buttons, ["742916"])
             let copy = top.buttons["复制"]
             try eventually("The first SMS row did not show the new code and its Copy button within 5 s.", until: deadline) {
@@ -257,7 +257,7 @@ nonisolated final class BehaviourWalk: WalkCase {
             let play = button("播放录音")
             try reveal(play, "the recording")
             let slider = app.sliders["播放进度"].firstMatch
-            XCTAssertEqual(slider.stringValue, "尚未载入录音")
+            try wait("The recording's length did not appear before playing.") { slider.stringValue == "0 秒，共 6 秒" }
             try tap(play, "the recording")
             try see(button("暂停录音"), "the pause control")
             guard let start = slider.stringValue else { throw WalkIssue("The player did not expose a position.") }
@@ -505,7 +505,7 @@ nonisolated final class BehaviourWalk: WalkCase {
 
     private func askPrimaryForwarding() throws {
         try tab("设置")
-        try openRow(row("关于"), "About")
+        try openRow(row("连接"), "the connection")
         let address = NSPredicate(format: "(label == %@ AND value == %@) OR label MATCHES %@",
                                   "服务器", "127.0.0.1:9191", #"(?:服务器[，、,:：\s]+)?127\.0\.0\.1:9191"#)
         try see(app.descendants(matching: .any).matching(address).firstMatch, "the paired simulator address")
@@ -529,8 +529,134 @@ nonisolated final class BehaviourWalk: WalkCase {
         return toggle
     }
 
+    /// Moves a card between the host and the module; while the host is shut out, the card says so.
+    func test15VoiceLine() throws {
+        try prepare()
+        visit("voice-line") {
+            try openLine()
+            if voiceLine("走主机").current?.isSelected != true { try switchLine(to: "走主机") }
+            try settled("走主机")
+            try modem("ims-down")
+            try wait("The card did not say that calls cannot reach it.", seconds: 30) {
+                voiceLine("走主机").current?.label.contains("接不到电话") == true
+            }
+            try see(label("主机没登记上"), "why calls cannot reach it")
+            try shot("line-down")
+            try tab("首页")
+            try see(label("主号：接不到电话"), "the home heading about the card")
+            try openLine()
+            try modem("ims-up")
+            try openRow(button("再试一次"), "trying again")
+            try settled("走主机")
+            guard !button("再试一次").exists else { throw WalkIssue("A working line still offers to try again.") }
+            try switchLine(to: "走模组")
+            try settled("走模组")
+        }
+        visit("voice-line-in-call") {
+            try openLine()
+            try modem("call", ["from": "13900000004"])
+            try wait("The line could be switched during a call.", seconds: 15) { voiceLine("走主机").current?.isEnabled == false }
+            try modem("hangup")
+        }
+    }
+
+    private func voiceLine(_ name: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
+    }
+
+    private func openLine() throws {
+        try tab("SIM 卡")
+        try tap(app.segmentedControls.buttons["主号"].firstMatch, "主号")
+        try reveal(voiceLine("走模组"), "the card's lines")
+        if !fullyAboveTabs(voiceLine("走模组")) { swipe(up: true) }
+    }
+
+    private func switchLine(to name: String) throws {
+        try tap(voiceLine(name), name)
+        let question = app.alerts["改成" + name + "？"]
+        try see(question, "the question before switching")
+        try shot("line-question")
+        try tap(question.buttons["切换"], "confirm switching")
+        try wait("The card did not say it is switching.") { voiceLine(name).current?.label.contains("切换中") == true }
+        try shot("line-switching")
+    }
+
+    private func settled(_ name: String) throws {
+        try wait(name + " did not work after switching.", seconds: 60) {
+            guard let line = voiceLine(name).current else { return false }
+            return line.isSelected && line.label == name
+        }
+    }
+
+    // Off until asked for, then on every page that shows a call.
+    func test16CallSound() throws {
+        app.launchEnvironment["HANDOFF_CALL_WALK"] = "1"
+        try prepare()
+        visit("call-sound") {
+            // A walk that failed halfway leaves it on in the simulator.
+            if try soundSwitch().stringValue == "1" { try turnSound(false) }
+            try recordedSound(false)
+            try liveSound(false)
+            try turnSound(true)
+            try recordedSound(true)
+            try liveSound(true)
+            try turnSound(false)
+            try recordedSound(false)
+        }
+    }
+
+    private func soundSwitch() throws -> XCUIElement {
+        try tab("设置")
+        if !app.navigationBars["高级"].exists { try openRow(row("高级"), "Advanced") }
+        let toggle = app.switches["settings.callSound"].firstMatch
+        try reveal(toggle, "the codec switch")
+        return toggle
+    }
+
+    private func turnSound(_ on: Bool) throws {
+        let toggle = try soundSwitch()
+        guard toggle.stringValue == (on ? "0" : "1") else { throw WalkIssue("The codec switch was \(on ? "on" : "off").") }
+        try tapSwitch(toggle, "显示通话编码")
+        try wait("The codec switch did not change.") { toggle.stringValue == (on ? "1" : "0") }
+        if on { try shot("call-sound-setting") }
+    }
+
+    private func recordedSound(_ shown: Bool) throws {
+        try tab("通话")
+        let evs = row("老王", "呼出 48 秒")
+        try reveal(evs, "a call over EVS")
+        guard row("老王", "呼出 48 秒", "EVS · 32 kHz").exists == shown else {
+            throw WalkIssue("The call list \(shown ? "lacks" : "shows") the codec.")
+        }
+        if shown { try shot("call-sound-list") }
+        try tap(evs, "the call's details")
+        try see(app.navigationBars["通话详情"], "the call's details")
+        guard label("EVS · 32 kHz").exists == shown else {
+            throw WalkIssue("The call's details \(shown ? "lack" : "show") the codec.")
+        }
+        if shown { try shot("call-sound-detail") }
+        try back()
+    }
+
+    private func liveSound(_ shown: Bool) throws {
+        let sound = app.staticTexts["call.sound"].firstMatch
+        try modem("call", ["from": "13900000004"])
+        try see(button("接听"), "incoming call", seconds: 12)
+        try tap("接听")
+        try see(app.staticTexts["call.duration"].firstMatch, "call duration", seconds: 22)
+        if shown {
+            try see(sound, "what the call's voice comes in", seconds: 12)
+            try wait("The call did not say its sample rate.") { sound.current?.label.contains("kHz") == true }
+            try shot("call-sound-live")
+        } else {
+            guard !visible(sound) else { throw WalkIssue("The codec showed without being turned on.") }
+        }
+        try modem("hangup")
+        try wait("The call page stayed.", seconds: 15) { !button("挂断").exists }
+    }
+
     // Removal ends the pairing used by the other behaviour cases.
-    func test15RemovedPhone() throws {
+    func test17RemovedPhone() throws {
         try prepare()
         visit("removed-phone") {
             try control("remove")

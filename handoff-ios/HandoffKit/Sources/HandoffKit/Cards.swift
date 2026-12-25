@@ -23,6 +23,12 @@ extension Card {
         }
         if !smsReady { return CardState(tone: .warning, label: "准备中") }
         if !modem.registered { return CardState(tone: .warning, label: "未注册网络") }
+        switch voice?.state {
+        case .down: return CardState(tone: .bad, label: "接不到电话")
+        case .switching: return CardState(tone: .warning, label: "切换中")
+        case .starting: return CardState(tone: .warning, label: "准备中")
+        default: break
+        }
         if health.level == "warn" { return CardState(tone: .warning, label: "需要留意") }
         return CardState(tone: .good, label: "正常")
     }

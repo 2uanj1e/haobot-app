@@ -26,6 +26,8 @@ PARTS = {"light": "PageWalk", "dark": "PageWalk", "large": "PageWalk",
          "behaviour": "BehaviourWalk", "offline": "OutageWalk/testOffline", "frozen": "OutageWalk/testFrozen",
          "single": "PageWalk", "calls": "CallWalk"}
 CALL_ROUNDS = ("single-light", "dual-light", "dual-dark", "dual-large")
+HOST_VOICE = os.getenv("HOST_VOICE") in ("1", "evs")
+EVS = os.getenv("HOST_VOICE") == "evs"
 SECONDARY_CASES = {"test18SecondaryCard", "test19SecondaryDelay", "test38LongCardStatus"}
 
 
@@ -38,6 +40,11 @@ def output(*args, timeout=30):
         return sp.check_output(args, stderr=sp.DEVNULL, timeout=timeout, text=True)
     except (sp.SubprocessError, OSError):
         raise Problem(f"{Path(args[0]).name} {args[1]} failed or timed out.") from None
+
+
+def asleep():
+    """Seconds this Mac has spent asleep since boot. XCTest stalls while it sleeps."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC) - time.clock_gettime(time.CLOCK_UPTIME_RAW)
 
 
 def booted_phones():
@@ -137,15 +144,23 @@ def call_trace(work):
         raise Problem("Cannot instrument the simulated modem for the keypad check.")
     traced = work / "at.go"
     traced.write_text(code.replace(needle, needle + '\n\t\tif cmd == "AT+VTS=1" { fmt.Println(p.device.Name(), cmd) }'))
+    # With HOST_VOICE the key reaches the simulated IMS core over RTP instead.
+    core = ROOT / "internal/agent/simims/call.go"
+    key = "s.dtmf = append(s.dtmf, k)"
+    core_code = core.read_text()
+    if core_code.count(key) != 1:
+        raise Problem("Cannot instrument the simulated IMS core for the keypad check.")
+    core_traced = work / "call.go"
+    core_traced.write_text(core_code.replace(key, key + '\n\t\t\t\tif k == \'1\' { fmt.Println(s.number, "DTMF 1") }'))
     overlay = work / "overlay.json"
-    overlay.write_text(json.dumps({"Replace": {str(source): str(traced)}}))
+    overlay.write_text(json.dumps({"Replace": {str(source): str(traced), str(core): str(core_traced)}}))
     return {**os.environ, "GOFLAGS": (os.getenv("GOFLAGS", "") + " -overlay=" + str(overlay)).strip()}
 
 
 @contextlib.contextmanager
 def gateway(single=False, trace=None):
     free_ports()
-    args = [DEV / "run-sim.sh", "single"] if single else [DEV / "run-sim.sh"]
+    args = [DEV / "run-sim.sh", *(["host"] if HOST_VOICE else []), *(["evs"] if EVS else []), *(["single"] if single else [])]
     proc = sp.Popen(args, stdout=sp.PIPE, stderr=sp.DEVNULL, env=call_trace(trace) if trace else None,
                     start_new_session=True, cwd=ROOT)
     try:
@@ -158,6 +173,10 @@ def gateway(single=False, trace=None):
             cards = admin("/api/status")["devices"]
             if [(card["id"], card["name"]) for card in cards] != [("866000000001001", "主号")]:
                 raise Problem("Expected exactly one simulated card named 主号.")
+        if HOST_VOICE:
+            names = ("sim0",) if single else ("sim0", "sim1")
+            until("The simulated cards did not register host IMS.", 10, lambda: all(
+                f"{name}：主机已登记 IMS" in (ROOT / ".cache/sim-app/log").read_text(errors="replace") for name in names))
         yield proc, pid, link
     finally:
         proc.stdout.close()
@@ -435,6 +454,24 @@ def controls(part, sim, launcher, gateway_pid, appearance, variant=None):
         elif path == "/call-connected":
             until("No active call with an audio listener on the simulator.", 12,
                   lambda: (c := card())["audio"]["listeners"] == 1 and any(x["state"] == "active" for x in c["calls"]))
+        elif path == "/call-waiting-held":
+            since = time.monotonic()
+            def waiting_held_stable():
+                live = card()
+                calls = {x["number"]: x["state"] for x in live["calls"]}
+                if len(live["calls"]) != 2 or calls.get("13900000003") != "held" or calls.get("13900000004") != "active":
+                    return False
+                if live["audio"]["listeners"] != 1:
+                    return False
+                return time.monotonic() - since > 2.0
+            until("Call 2 did not stay active >2s with Call 1 held and live audio.", 12, waiting_held_stable)
+        elif path == "/call-waiting-swapped":
+            def waiting_swapped():
+                live = card()
+                calls = {x["number"]: x["state"] for x in live["calls"]}
+                return (len(live["calls"]) == 2 and calls.get("13900000003") == "active"
+                        and calls.get("13900000004") == "held" and live["audio"]["listeners"] == 1)
+            until("Calls did not swap with live audio.", 12, waiting_swapped)
         elif path == "/call-audio-before":
             live = card()
             if live["audio"]["listeners"] != 1 or len(live["calls"]) != 1:
@@ -449,9 +486,17 @@ def controls(part, sim, launcher, gateway_pid, appearance, variant=None):
                 return live["audio"]["listeners"] == wanted
             until("Audio listener count did not recover as expected.", 10, same_leg)
         elif path == "/call-dtmf":
-            expected = ("sim0" if single else "sim1") + " AT+VTS=1"
-            until("Missing AT+VTS=1 at the simulated modem.", 6,
-                  lambda: (ROOT / ".cache/sim-app/log").read_text(errors="replace").splitlines().count(expected) == 1)
+            log = ROOT / ".cache/sim-app/log"
+            module = ("sim0" if single else "sim1") + " AT+VTS=1"
+            if HOST_VOICE:
+                expected = ("13800001001" if single else "13800001002") + " DTMF 1"
+                until("Missing key 1 at the simulated IMS core.", 6,
+                      lambda: log.read_text(errors="replace").splitlines().count(expected) == 1)
+                if module in log.read_text(errors="replace").splitlines():
+                    raise Problem("The key went to the module, not over host IMS.")
+            else:
+                until("Missing AT+VTS=1 at the simulated modem.", 6,
+                      lambda: log.read_text(errors="replace").splitlines().count(module) == 1)
         elif path == "/call-declined":
             until("The simulated assistant did not answer the declined call.", 20, lambda: card()["assistant"]["active"])
         elif path == "/call-automatic":
@@ -626,7 +671,8 @@ def controls(part, sim, launcher, gateway_pid, appearance, variant=None):
         thread.start()
         try:
             yield {"TEST_RUNNER_WALK_CONTROL": f"http://127.0.0.1:{server.server_port}",
-                   "TEST_RUNNER_WALK_KEY": key}
+                   "TEST_RUNNER_WALK_KEY": key,
+                   "TEST_RUNNER_HOST_VOICE": "1" if HOST_VOICE else "0"}
         finally:
             server.shutdown()
             thread.join()
@@ -829,7 +875,8 @@ def run(parts, sim):
     with tempfile.TemporaryDirectory(dir=OUTPUT.parent, prefix="walk-private-") as scratch, contextlib.ExitStack() as cleanup:
         tmp = Path(scratch)
         try:
-            if xcode([*base, "build-for-testing"], build_log, 900):
+            version = sp.run([DEV / "version.sh"], check=True, capture_output=True, text=True).stdout.split()
+            if xcode([*base, "build-for-testing", *version], build_log, 900):
                 raise Problem("Build for testing failed.")
             appearance = SimulatorAppearance(sim, tmp)
         except (Problem, OSError) as error:
@@ -850,6 +897,7 @@ def run(parts, sim):
             appearance.log = log
             lines = []
             run_id = None
+            slept = asleep()
             try:
                 with tempfile.TemporaryDirectory(dir=tmp) as t:
                     work = Path(t)
@@ -903,6 +951,11 @@ def run(parts, sim):
                 except (Problem, OSError) as error:
                     lines.append(f"FAIL  {part}  Screenshot recovery: {error}")
                     failed = True
+            slept = asleep() - slept
+            if slept > 5:
+                # xcodebuild holds off idle sleep, but a lid closed on battery still sleeps and freezes
+                # the gateway, simulator and runner mid-call. Timeouts in this round may be the sleep.
+                lines.append(f"NOTE  {part}  The Mac slept {slept:.0f} s during this round. Rerun before reading its failures.")
             summary = "\n".join(lines) + "\n"
             (folder / "summary.txt").write_text(summary)
             print(summary, end="", flush=True)

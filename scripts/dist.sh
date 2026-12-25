@@ -6,9 +6,9 @@
 #   VERSION=v1.2.3 scripts/dist.sh            # macOS, on a Mac of that architecture
 #
 # Linux builds are static and need no cgo; they use the serial transport
-# (/dev/ttyUSB*). macOS builds need cgo and libusb (brew install libusb
-# pkg-config), which is linked in statically so the binary runs without
-# Homebrew.
+# (/dev/ttyUSB*). macOS builds need cgo, libusb and the voice codecs (brew
+# install libusb opencore-amr vo-amrwbenc opus pkg-config), which are linked in
+# statically so the binary runs without Homebrew.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,24 +32,32 @@ darwin)
 		echo "macOS builds need a Mac of the same architecture (libusb is native code)" >&2
 		exit 1
 	fi
-	# A pkg-config file that names the static libusb archive instead of the
-	# dylib, plus the system frameworks libusb uses.
-	prefix=$(brew --prefix libusb)
+	# pkg-config files that name the static archives instead of the dylibs,
+	# plus the system frameworks libusb uses.
 	pc=$(mktemp -d)
 	trap 'rm -rf "$pc"' EXIT
-	cat >"$pc/libusb-1.0.pc" <<PC
-Name: libusb-1.0
-Description: libusb, linked statically
+	static() { # <package> <formula> <headers below include> [<more to link>]
+		local prefix lib=${1#lib}
+		prefix=$(brew --prefix "$2")
+		cat >"$pc/$1.pc" <<PC
+Name: $1
+Description: $1, linked statically
 Version: 1.0
-Cflags: -I$prefix/include/libusb-1.0
-Libs: $prefix/lib/libusb-1.0.a -framework IOKit -framework CoreFoundation -framework Security -lobjc
+Cflags: -I$prefix/include$3
+Libs: $prefix/lib/lib$lib.a ${4:-}
 PC
+	}
+	static libusb-1.0 libusb /libusb-1.0 "-framework IOKit -framework CoreFoundation -framework Security -lobjc"
+	static opencore-amrnb opencore-amr ""
+	static opencore-amrwb opencore-amr ""
+	static vo-amrwbenc vo-amrwbenc ""
+	static opus opus /opus
 	# -a: cgo results are cached without the pkg-config flags, which differ
 	# from a normal build's.
 	CGO_ENABLED=1 PKG_CONFIG_PATH=$pc \
 		go build -a -trimpath -ldflags "$ldflags" -o "$out/haobot-agent" ./cmd/haobot-agent
-	if otool -L "$out/haobot-agent" | grep -q libusb; then
-		echo "libusb is still linked dynamically" >&2
+	if otool -L "$out/haobot-agent" | tail -n +2 | grep -v '^[[:space:]]*/\(usr/lib\|System\)/'; then
+		echo "these are still linked dynamically" >&2
 		exit 1
 	fi
 	;;

@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libopus-dev pkg-config
       - run: go vet ./...
       - run: go test ./...
 
@@ -41,9 +41,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Install libusb
+      - name: Install libusb and the voice codecs
         if: matrix.goos == 'darwin'
-        run: brew install libusb pkg-config
+        run: brew install libusb opencore-amr vo-amrwbenc opus pkg-config
       - name: Build
         env:
           VERSION: ${{ github.ref_name }}

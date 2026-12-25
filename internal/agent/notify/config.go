@@ -29,6 +29,8 @@ type Rules struct {
 	// SkipUrgentToo applies SkipCallCategories to urgent calls as well;
 	// by default a call the assistant rates urgent is always pushed.
 	SkipUrgentToo bool `json:"skipUrgentToo"`
+	// SkipOutages keeps quiet about cards that calls cannot reach.
+	SkipOutages bool `json:"skipOutages"` // handoff: see outage_note.go
 }
 
 // DefaultRules is used until the user saves rules.

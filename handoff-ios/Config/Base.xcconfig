@@ -4,7 +4,8 @@ APP_BUNDLE_ID = app.phonehandoff.ios
 APP_DISPLAY_NAME = 号码托管
 PRODUCT_BUNDLE_IDENTIFIER = $(APP_BUNDLE_ID)
 CODE_SIGN_ENTITLEMENTS = Config/Handoff.entitlements
-MARKETING_VERSION = 0.1
+// dev/version.sh adds the number of commits to both.
+MARKETING_VERSION = 0.2
 CURRENT_PROJECT_VERSION = 1
 SDKROOT = iphoneos
 IPHONEOS_DEPLOYMENT_TARGET = 18.0

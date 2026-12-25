@@ -24,6 +24,7 @@ import {
   Phone,
   PhoneIncoming,
   PhoneMissed,
+  PhoneOff,
   PhoneOutgoing,
   PlaneTakeoff,
   RotateCcw,
@@ -40,7 +41,7 @@ import { AssistantNote, Recording } from "./Calls";
 import { useNow, useStatus } from "../lib/hooks";
 import { ago, generation, shortTime, signal, type Tone } from "../lib/format";
 import { categoryStyle } from "../lib/categories";
-import { deviceHealth, deviceName, knownDevices } from "../lib/devices";
+import { deviceHealth, deviceName, knownDevices, lineName } from "../lib/devices";
 import { Button, Card, Empty, IconButton, Spinner, useToast } from "../components/ui";
 import { Donut, Meter, SignalBars } from "../components/Visuals";
 import { CategoryChip, SenderAvatar, preview } from "../components/MessageParts";
@@ -91,6 +92,7 @@ export function Dashboard() {
   const issues = findIssues(status, {
     sim: (device, kind) => setDialog({ device, kind }),
     open: (d) => navigate(`/device?d=${encodeURIComponent(d.id)}`),
+    line: (d) => navigate(`/device?d=${encodeURIComponent(d.id)}&tab=calls`),
     settings: () => navigate("/settings#classifier"),
     radioOn,
   });
@@ -120,7 +122,7 @@ export function Dashboard() {
 
 function findIssues(
   s: Status,
-  h: { sim: (d: DeviceStatus, kind: SimDialog) => void; open: (d: DeviceStatus) => void; settings: () => void; radioOn: (d: DeviceStatus) => void },
+  h: { sim: (d: DeviceStatus, kind: SimDialog) => void; open: (d: DeviceStatus) => void; line: (d: DeviceStatus) => void; settings: () => void; radioOn: (d: DeviceStatus) => void },
 ): Issue[] {
   const out: Issue[] = [];
   const devices = s.devices.filter((d) => d.id && d.enabled);
@@ -163,6 +165,12 @@ function findIssues(
       out.push({ key: d.id + "air", tone: "warn", icon: PlaneTakeoff, title: `${who}飞行模式已开启`, detail: "射频已关闭，收不到也发不出短信。", action: { label: "关闭飞行模式", run: () => h.radioOn(d) } });
     } else if (d.modem.sim === "READY" && !d.modem.registered) {
       out.push({ key: d.id + "reg", tone: "warn", icon: SignalHigh, title: `${who}还没有注册到网络`, detail: `当前状态：${d.modem.registration || "未知"}。长时间不恢复请检查天线或重启模组。`, action: { label: "查看设备", run: () => h.open(d) } });
+    }
+    // What keeps calls out while the SIM and the network are fine.
+    if (d.modem.sim === "READY" && d.modem.registered && d.voice.state === "down") {
+      out.push({ key: d.id + "line", tone: "bad", icon: PhoneOff, title: `${who}接不到电话`, detail: `${d.voice.detail}。${d.voice.since ? `${ago(d.voice.since)}开始的。` : ""}`, action: { label: "查看线路", run: () => h.line(d) } });
+    } else if (d.voice.state === "ok" && d.voice.using !== d.voice.line) {
+      out.push({ key: d.id + "line", tone: "warn", icon: PhoneOff, title: `${who}电话暂时走模组`, detail: `${d.voice.detail}。`, action: { label: "查看线路", run: () => h.line(d) } });
     }
     const health = d.health;
     if (health.suspended) {
@@ -569,7 +577,8 @@ function DeviceRow({ d, onClick }: { d: DeviceStatus; onClick: () => void }) {
       <div className="flex items-center gap-2">
         {d.id ? <DeviceAvatar d={d} size="sm" /> : <Loader2 className="size-3.5 animate-spin text-muted" />}
         <span className="min-w-0 truncate text-[13px] font-semibold">{d.name}</span>
-        <span className={clsx("text-[11px]", toneText[health.tone])}>{health.label}</span>
+        <span className={clsx("shrink-0 text-[11px]", toneText[health.tone])}>{health.label}</span>
+        {live && <span className="shrink-0 text-[11px] text-muted">{lineName[d.voice.using]}</span>}
         <span className="ml-auto flex items-center gap-2">
           {d.unread > 0 && <span className="bg-gradient-accent rounded-full px-1.5 font-mono text-[10px] leading-4 font-semibold text-white">{d.unread}</span>}
           <SignalBars bars={live ? sig.bars : 0} tone={live ? sig.tone : "muted"} className="h-4" />

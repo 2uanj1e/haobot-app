@@ -220,7 +220,7 @@ func barkPayload(cfg BarkConfig, n Note) (map[string]string, error) {
 		app["url"] = link
 	}
 	switch {
-	case n.Event == EventRinging && n.Quiet:
+	case (n.Event == EventRinging || n.Event == EventOutage) && n.Quiet:
 		fields["level"] = "passive"
 	case n.Event == EventRinging:
 		fields["call"] = "1"

@@ -61,6 +61,17 @@ private func call(_ fields: [String: Any]) throws -> CallRecord {
     #expect(missed.line == missed.outcome)
 }
 
+@Test func whatACallsVoiceCameIn() throws {
+    for (fields, expected) in [(["codec": "EVS", "rate": 32000], "EVS · 32 kHz"), (["codec": "AMR-WB", "rate": 16000], "AMR-WB · 16 kHz"),
+                               (["rate": 8000], "8 kHz"), (["codec": "EVS"], "EVS"), (["codec": "", "rate": 0], nil),
+                               ([:], nil)] as [([String: Any], String?)] {
+        #expect(try call(callFields(1, "completed", extra: fields)).sound == expected)
+        let live: [String: Any] = ["id": 1, "incoming": true, "state": "active", "number": "10086", "recordId": 1]
+        let current: LiveCall = try API.decode(JSONSerialization.data(withJSONObject: live.merging(fields) { _, new in new }))
+        #expect(current.sound == expected)
+    }
+}
+
 @Test func durations() {
     for (seconds, expected) in [(0, "0 秒"), (8, "8 秒"), (59, "59 秒"), (120, "2 分"),
                                 (133, "2 分 13 秒"), (3_599, "59 分 59 秒"), (3_901, "1 小时 5 分")] {

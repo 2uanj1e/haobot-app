@@ -12,9 +12,21 @@ import (
 	"unicode/utf8"
 
 	"github.com/warthog618/sms"
+	"github.com/warthog618/sms/encoding/gsm7/charset"
 	"github.com/warthog618/sms/encoding/pdumode"
 	"github.com/warthog618/sms/encoding/tpdu"
 )
+
+// The library builds each GSM 7-bit table on first use, without a lock, but
+// the SMS of several modules and host lines are handled at the same time:
+// build them all first.
+func init() {
+	for language := charset.Default; language < charset.End; language++ {
+		charset.NewDecoder(language)
+		charset.NewEncoder(language)
+		charset.NewExtEncoder(language)
+	}
+}
 
 // ErrNotDeliver marks PDUs that are not incoming messages (status reports,
 // stored outgoing messages); they are skipped rather than treated as broken.
@@ -28,6 +40,7 @@ const Version = "3"
 type Segment struct {
 	Sender string
 	SentAt time.Time
+	PID    byte // TP-PID: PIDSilent, PIDSIMData or, almost always, 0
 	// Text is the message text, or the user data as upper-case hex when
 	// Binary is set.
 	Text   string
@@ -42,6 +55,14 @@ type Segment struct {
 
 // WAPPushPort is the WDP destination port of WAP Push messages.
 const WAPPushPort = 2948
+
+// The protocol identifiers of messages that are not for the user (3GPP TS
+// 23.040 9.2.3.9). A module may deal with them itself; whoever takes SMS
+// without one must.
+const (
+	PIDSilent  = 0x40 // short message type 0: acknowledge it, show nothing
+	PIDSIMData = 0x7f // when binary, data for the SIM card itself
+)
 
 // Decode parses a hex PDU including the leading SMSC address.
 func Decode(hexPDU string) (Segment, error) {
@@ -70,6 +91,7 @@ func Decode(hexPDU string) (Segment, error) {
 	seg := Segment{
 		Sender: printable(t.OA.Number()),
 		SentAt: t.SCTS.Time,
+		PID:    t.PID,
 		Text:   string(text),
 		Total:  1,
 		Seq:    1,

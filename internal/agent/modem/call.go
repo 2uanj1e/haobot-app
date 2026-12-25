@@ -35,6 +35,13 @@ type Call struct {
 	Incoming bool
 	State    CallState
 	Number   string
+	// handoff: what the voice comes in, as far as a host line knows it: the
+	// codec's name and its sample rate. A module does not tell.
+	Codec string
+	Rate  int
+	// SuperWideband: the other side can hear more than 8 kHz of sound from us.
+	// Known while a call to us still rings.
+	SuperWideband bool
 }
 
 // parseCalls reads AT+CLCC lines. EC20 also lists its data connections
@@ -73,11 +80,13 @@ func (m *Modem) Calls(ctx context.Context) ([]Call, error) {
 	return parseCalls(lines), nil
 }
 
-// EnableCallReports asks for the caller's number with RING (+CLIP) and,
-// where the firmware supports it, a Quectel report on every call state
-// change. Failures are ignored: polling AT+CLCC still works.
+// EnableCallReports asks for the caller's number with RING (+CLIP), call
+// waiting notifications (+CCWA) and, where the firmware supports it, a Quectel
+// report on every call state change. Failures are ignored: polling AT+CLCC
+// still works.
 func (m *Modem) EnableCallReports(ctx context.Context) {
 	m.s.Command(ctx, "AT+CLIP=1", shortTimeout)
+	m.s.Command(ctx, "AT+CCWA=1", shortTimeout)
 	m.s.Command(ctx, `AT+QINDCFG="ccinfo",1`, shortTimeout)
 }
 
@@ -131,9 +140,51 @@ func (m *Modem) Answer(ctx context.Context) error {
 	return err
 }
 
+// AnswerCall picks up a waiting/ringing call using AT+CHLD when another call
+// is present (AT+CHLD=2 holds the active call and accepts; AT+CHLD=1 ends the
+// active call and accepts).
+func (m *Modem) AnswerCall(ctx context.Context, _ int, holdOthers bool) error {
+	cmd := "AT+CHLD=1"
+	if holdOthers {
+		cmd = "AT+CHLD=2"
+	}
+	_, err := m.s.Command(ctx, cmd, answerTimeout)
+	return err
+}
+
 // Hangup ends every call, or rejects a ringing one.
 func (m *Modem) Hangup(ctx context.Context) error {
 	_, err := m.s.Command(ctx, "AT+CHUP", shortTimeout)
+	return err
+}
+
+// HangupCall ends only call id (AT+CHLD=1<id> for an active/held call, or
+// AT+CHLD=0 to reject a waiting call).
+func (m *Modem) HangupCall(ctx context.Context, id int) error {
+	if id <= 0 {
+		_, err := m.s.Command(ctx, "AT+CHLD=0", shortTimeout)
+		return err
+	}
+	if calls, err := m.Calls(ctx); err == nil {
+		for _, c := range calls {
+			if c.ID == id && c.State == CallWaiting {
+				_, err := m.s.Command(ctx, "AT+CHLD=0", shortTimeout)
+				return err
+			}
+		}
+	}
+	_, err := m.s.Command(ctx, fmt.Sprintf("AT+CHLD=1%d", id), shortTimeout)
+	return err
+}
+
+// HoldCall toggles hold/swap (AT+CHLD=2 holds the active call or swaps;
+// AT+CHLD=2<id> resumes a specific held call).
+func (m *Modem) HoldCall(ctx context.Context, id int, held bool) error {
+	cmd := "AT+CHLD=2"
+	if !held && id > 0 {
+		cmd = fmt.Sprintf("AT+CHLD=2%d", id)
+	}
+	_, err := m.s.Command(ctx, cmd, shortTimeout)
 	return err
 }
 

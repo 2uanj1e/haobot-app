@@ -8,12 +8,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Commands arrive on a pipe. Replies and URCs share a buffered return path:
 // injecting an SMS can finish even when the host is not currently reading.
 type atPort struct {
 	commands *io.PipeWriter
+	input    *io.PipeReader // the command loop's end of commands
 	done     chan struct{}
 	device   *Device
 	storage  string // read store selected by the command loop
@@ -26,7 +28,7 @@ type atPort struct {
 func newATPort(d *Device) *atPort {
 	input, commands := io.Pipe()
 	p := &atPort{
-		commands: commands, done: make(chan struct{}), device: d,
+		commands: commands, input: input, done: make(chan struct{}), device: d,
 		storage: "ME", ready: sync.NewCond(new(sync.Mutex)),
 	}
 	go func() {
@@ -54,7 +56,9 @@ func (p *atPort) Read(b []byte) (int, error) {
 	for p.output.Len() == 0 && !p.closed && len(b) > 0 {
 		p.ready.Wait()
 	}
-	if p.closed {
+	// What was answered before the port went away is still read, like the
+	// OK a module sends before it drops off USB to reboot.
+	if p.output.Len() == 0 && p.closed {
 		return 0, io.EOF
 	}
 	return p.output.Read(b)
@@ -79,10 +83,14 @@ func (p *atPort) emit(frame string) {
 }
 
 func (p *atPort) serve(r *bufio.Reader) {
+	rebootAt := false // a reboot is due once the drop delay has passed
 	for {
 		cmd, err := r.ReadString('\r')
 		if err != nil {
 			return
+		}
+		if p.device.Hung() {
+			continue
 		}
 		cmd = strings.TrimSpace(cmd)
 		if arg, ok := strings.CutPrefix(cmd, "AT+CMGS="); ok {
@@ -92,6 +100,24 @@ func (p *atPort) serve(r *bufio.Reader) {
 			continue
 		}
 		p.emit("\r\n" + p.answer(cmd) + "\r\n")
+		if cmd == "AT+CFUN=1,1" && !rebootAt {
+			d := p.device
+			d.mu.Lock()
+			refuse, delay := d.refuseReboot, d.dropDelay
+			d.mu.Unlock()
+			switch {
+			case refuse:
+			case delay > 0:
+				// Still answering for a while after the OK, like a real
+				// EC20 before it drops off USB, whether or not the host
+				// keeps this port open.
+				rebootAt = true
+				time.AfterFunc(delay, d.dropAndReboot)
+			default:
+				d.reboot()
+				return // the port goes away with the reboot
+			}
+		}
 	}
 }
 
@@ -116,7 +142,13 @@ func (p *atPort) answer(cmd string) string {
 	case "AT+CGSN":
 		return d.IMEI() + ok
 	case "AT+CIMI":
-		return "4600000000010" + d.suffix + ok
+		return d.IMSI() + ok
+	case `AT+QCFG="ims"`:
+		return d.imsQuery() + ok
+	case "AT+CGCONTRDP=5":
+		return d.contextDetails() + ok
+	case "AT+CGCONTRDP":
+		return d.allContexts() + ok
 	case "AT+QCCID":
 		return "+QCCID: 898600000000000010" + d.suffix + ok
 	case "AT+CNUM":
@@ -137,6 +169,17 @@ func (p *atPort) answer(cmd string) string {
 		return strings.TrimSuffix(cmd[2:], "?") + ": 0,1" + ok
 	case "AT+CFUN?":
 		return "+CFUN: 1" + ok
+	case `AT+QMBNCFG="list"`:
+		return `+QMBNCFG: "List",0,0,0,"ROW_Generic_3GPP",0x0501081F,202307241` + "\r\n" +
+			`+QMBNCFG: "List",3,1,1,"Volte_OpenMkt-Commercial-CMCC",0x05012071,202303133` + ok
+	case "AT+CFUN=1,1":
+		d.mu.Lock()
+		refuse := d.refuseReboot
+		d.mu.Unlock()
+		if refuse {
+			return "ERROR"
+		}
+		return "OK" // then reboots, see serve
 	case "AT+CGATT?":
 		return "+CGATT: 1" + ok
 	case "AT+CGDCONT?":
@@ -167,6 +210,12 @@ func (p *atPort) answer(cmd string) string {
 	if arg, ok := strings.CutPrefix(cmd, "AT+CCFC="); ok {
 		return d.forwardingCommand(arg)
 	}
+	if arg, ok := strings.CutPrefix(cmd, "AT+CSIM="); ok {
+		return d.csim(arg)
+	}
+	if arg, ok := strings.CutPrefix(cmd, `AT+QCFG="ims",`); ok {
+		return d.setIMSMode(arg)
+	}
 	if arg, ok := strings.CutPrefix(cmd, "AT+CPMS="); ok {
 		first, _, _ := strings.Cut(arg, ",")
 		p.storage = strings.Trim(first, `"`)
@@ -196,6 +245,9 @@ func (p *atPort) readSubmit(r *bufio.Reader, arg string) bool {
 		}
 		switch b {
 		case 0x1a:
+			if p.device.hang() {
+				return true
+			}
 			ref, err := p.device.submitSMS(payload.String(), length)
 			if err != nil {
 				p.emit("\r\nERROR\r\n")

@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/f0rmatting/haobot/internal/agent/simims"
 )
 
 type controlSMS struct {
@@ -34,15 +36,20 @@ type controlDevice struct {
 	Sent []controlSMS `json:"sent"`
 }
 
-func (d *Device) controlSnapshot() controlDevice {
+func (h *Hub) controlSnapshot(d *Device) controlDevice {
+	core, host := h.hostRegistered(d)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	sent := make([]controlSMS, len(d.sent))
 	for i, msg := range d.sent {
 		sent[i] = controlSMS{To: msg.To, Text: msg.Text, At: msg.At}
 	}
+	call := d.callStateLocked()
+	if host && call == "" {
+		call = core.CallState(d.Number())
+	}
 	return controlDevice{
-		Name: d.Name(), IMEI: d.IMEI(), Number: d.Number(), Call: d.callStateLocked(),
+		Name: d.Name(), IMEI: d.IMEI(), Number: d.Number(), Call: call,
 		Stored: len(d.inbox), Sent: sent,
 	}
 }
@@ -58,7 +65,7 @@ func ControlHandler(h *Hub, audio ...func(string, bool)) http.Handler {
 		names := h.Names()
 		devices := make([]controlDevice, 0, len(names))
 		for _, name := range names {
-			devices = append(devices, h.Device(name).controlSnapshot())
+			devices = append(devices, h.controlSnapshot(h.Device(name)))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(devices)
@@ -77,6 +84,28 @@ func ControlHandler(h *Hub, audio ...func(string, bool)) http.Handler {
 			})
 		}
 	}
+	// The network takes no registration of the host any more, or does again; the
+	// phones its calls are with have EVS from now on.
+	for _, action := range []string{"ims-down", "ims-up", "ims-evs"} {
+		mux.HandleFunc("POST /devices/{name}/"+action, func(w http.ResponseWriter, r *http.Request) {
+			d := h.Device(r.PathValue("name"))
+			if d == nil || !emptyControlBody(r) || h.Core() == nil {
+				http.Error(w, "无效请求", http.StatusBadRequest)
+				return
+			}
+			switch action {
+			case "ims-down":
+				h.Core().RejectRegister(http.StatusForbidden)
+				h.Core().Deregister(d.Number())
+			case "ims-up":
+				h.Core().RejectRegister(0)
+			case "ims-evs":
+				h.Core().SetEVS(simims.EVSByPhone)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"ok":true}`)
+		})
+	}
 	for _, action := range []string{"sms", "call", "answer", "hangup"} {
 		mux.HandleFunc("POST /devices/{name}/"+action, func(w http.ResponseWriter, r *http.Request) {
 			d := h.Device(r.PathValue("name"))
@@ -84,7 +113,7 @@ func ControlHandler(h *Hub, audio ...func(string, bool)) http.Handler {
 				http.Error(w, "找不到模拟模组", http.StatusNotFound)
 				return
 			}
-			err := applyControl(w, r, d, action)
+			err := h.applyControl(w, r, d, action)
 			switch {
 			case errors.Is(err, ErrBusy):
 				http.Error(w, "模组已有通话", http.StatusConflict)
@@ -132,10 +161,48 @@ func emptyControlBody(r *http.Request) bool {
 	return err == io.EOF
 }
 
-func applyControl(w http.ResponseWriter, r *http.Request, d *Device, action string) error {
+// applyControl acts on d. Calls and SMS of a device whose host registered
+// with the simulated IMS core go through the core; the rest go through the
+// module.
+func (h *Hub) applyControl(w http.ResponseWriter, r *http.Request, d *Device, action string) error {
+	core, host := h.hostRegistered(d)
+	if host {
+		d.mu.Lock()
+		host = d.call == nil // a module call still going keeps the module's way
+		d.mu.Unlock()
+	}
 	if action == "answer" || action == "hangup" {
-		if !emptyControlBody(r) {
+		var from string
+		if action == "hangup" && host && r.Body != nil {
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			if err != nil {
+				return errControlBody
+			}
+			if len(strings.TrimSpace(string(body))) > 0 {
+				var in struct {
+					From string `json:"from"`
+				}
+				if json.Unmarshal(body, &in) != nil {
+					return errControlBody
+				}
+				from = in.From
+			}
+		} else if !emptyControlBody(r) {
 			return errControlBody
+		}
+		if host {
+			var err error
+			if action == "answer" {
+				err = core.Answer(d.Number())
+			} else if from != "" {
+				err = core.HangupFrom(d.Number(), from)
+			} else {
+				err = core.Hangup(d.Number())
+			}
+			if errors.Is(err, simims.ErrNoCall) {
+				return ErrNoCall
+			}
+			return err
 		}
 		if action == "answer" {
 			return d.RemoteAnswer()
@@ -153,10 +220,19 @@ func applyControl(w http.ResponseWriter, r *http.Request, d *Device, action stri
 		return errControlBody
 	}
 	if action == "call" {
+		if host {
+			if core.CallCount(d.Number()) >= 2 {
+				return ErrBusy
+			}
+			return core.Invite(d.Number(), *in.From)
+		}
 		return d.IncomingCall(*in.From)
 	}
 	if *in.From == "" || in.Text == nil {
 		return errControlBody
+	}
+	if core != nil && core.TakesSMS(d.Number()) {
+		return d.receiveByIMS(core, *in.From, *in.Text)
 	}
 	return d.ReceiveSMS(*in.From, *in.Text)
 }

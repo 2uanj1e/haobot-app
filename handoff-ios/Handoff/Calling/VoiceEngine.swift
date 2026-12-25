@@ -28,19 +28,17 @@ private extension AVAudioFormat {
 // Resample each 20 ms packet before queuing it. The render callback only copies
 // samples and carries the remainder across hardware buffers of arbitrary size.
 private nonisolated final class Playout: Sendable {
-    private let jitter = JitterBuffer()
-    private let converter: Resampler
-    private let silence: Data
+    private let jitter: JitterBuffer
+    private let decoder: FrameDecoder
     private let remainder = Mutex(Data())
 
     init(rate: Double) {
-        converter = Resampler(from: PCM.rate, to: rate)
-        silence = Data(count: Int(rate / 50) * MemoryLayout<Float>.size)
+        decoder = FrameDecoder(output: rate)
+        jitter = JitterBuffer(silence: Data(count: Int(rate / 50) * MemoryLayout<Float>.size))
     }
 
     func receive(_ packet: Data) {
-        guard packet.count == PCM.frameBytes else { return }
-        let output = converter.convert(PCM.floats(packet))
+        let output = decoder.samples(packet)
         if !output.isEmpty { jitter.push(output.withUnsafeBytes { Data($0) }) }
     }
 
@@ -52,12 +50,7 @@ private nonisolated final class Playout: Sendable {
             remainder.withLock { bytes in
                 var offset = 0
                 while offset < size {
-                    if bytes.isEmpty {
-                        let next = jitter.pull()
-                        // JitterBuffer supplies an 8 kHz Int16 silence packet on underrun.
-                        // Even at 8 kHz a full Float packet is twice that size.
-                        bytes = next.count == PCM.frameBytes ? silence : next
-                    }
+                    if bytes.isEmpty { bytes = jitter.pull() }
                     let n = min(size - offset, bytes.count)
                     bytes.withUnsafeBytes { address.advanced(by: offset).copyMemory(from: $0.baseAddress!, byteCount: n) }
                     offset += n
@@ -72,11 +65,10 @@ private nonisolated final class Playout: Sendable {
 // Construct both callbacks outside MainActor. Each tap owns its own converter
 // and bounded stream, so muting drops any partial packet and queued samples.
 private nonisolated final class Capture: Sendable {
-    private let converter: Resampler
-    private let remainder = Mutex(Data())
+    let encoder: FrameEncoder
     let packets = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(10))
 
-    init(rate: Double) { converter = Resampler(from: rate, to: PCM.rate) }
+    init(rate: Double, call: PCM.Rate) { encoder = FrameEncoder(input: rate, rate: call) }
 
     func install(on input: AVAudioInputNode, format: AVAudioFormat) {
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate / 50), format: format) { [self] buffer, _ in
@@ -85,15 +77,7 @@ private nonisolated final class Capture: Sendable {
     }
 
     func consume(_ buffer: AVAudioPCMBuffer) {
-        let mono = PCM.microphoneChannel(buffer)
-        let data = PCM.int16(converter.convert(mono))
-        remainder.withLock { bytes in
-            bytes.append(data)
-            while bytes.count >= PCM.frameBytes {
-                packets.continuation.yield(bytes.prefix(PCM.frameBytes))
-                bytes = bytes.dropFirst(PCM.frameBytes)
-            }
-        }
+        for frame in encoder.frames(PCM.microphoneChannel(buffer)) { packets.continuation.yield(frame) }
     }
 }
 
@@ -186,13 +170,18 @@ private nonisolated final class Capture: Sendable {
     @ObservationIgnored private var source: AVAudioSourceNode?
     @ObservationIgnored private var tones: AVAudioPlayerNode?
     @ObservationIgnored private var playout: Playout?
+    @ObservationIgnored private var capture: Capture?
+    // We speak at the rate the gateway last spoke to us.
+    @ObservationIgnored private var callRate = PCM.Rate.narrow
     @ObservationIgnored private var sender: Task<Void, Never>?
     @ObservationIgnored private var routeCheck: Task<Void, Never>?
+    @ObservationIgnored private var audioWatchdog: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     private enum Microphone { case listening, muted, enabled }
     @ObservationIgnored private var microphone = Microphone.listening
     private var interrupted: Bool { io.interrupted }
     @ObservationIgnored private var appSessionActive = false
+    @ObservationIgnored private var systemSessionActive = false
     @ObservationIgnored private var invalidated = false
 
     init(api: API) { self.api = api }
@@ -204,7 +193,9 @@ private nonisolated final class Capture: Sendable {
 
     func start(cardID: String, mic: Bool) async throws {
         guard !invalidated else { throw CancellationError() }
+        let keepSystem = systemSessionActive && !appSessionActive
         if link != nil { stop() }
+        if keepSystem { systemSessionActive = true }
         try Task.checkCancellation()
         microphone = mic ? .enabled : .listening
         guard let scope else { throw APIError.badData }
@@ -217,7 +208,7 @@ private nonisolated final class Capture: Sendable {
         }
         io.start(link: link, onFrame: { [weak self] packet in
             // AudioLink delivers frames on MainActor.
-            MainActor.assumeIsolated { self?.playout?.receive(packet) }
+            MainActor.assumeIsolated { self?.received(packet) }
         }) { [weak self] processing in
             guard let self else { return }
             let wantsVP = self.microphone != .listening && processing
@@ -230,6 +221,43 @@ private nonisolated final class Capture: Sendable {
                 throw error
             }
         }
+        if keepSystem && !Self.simulatedIO {
+            io.activate()
+        }
+        if mic && !appSessionActive && !Self.simulatedIO {
+            // Safety net: if CallKit transiently deactivated during a hold/swap and did not
+            // emit a fresh didActivate after the resumed call's WebSocket opened, reactivate
+            // audio so the call can never sit silent with an open socket.
+            scheduleAudioWatchdog(for: link)
+        }
+    }
+
+    private func scheduleAudioWatchdog(for link: AudioLink) {
+        audioWatchdog?.cancel()
+        audioWatchdog = Task { [weak self, weak link] in
+            do { try await Task.sleep(for: .milliseconds(800)) } catch { return }
+            guard !Task.isCancelled, let self, let link, self.link === link,
+                  self.source == nil, !self.interrupted, !self.invalidated,
+                  !self.appSessionActive, self.microphone == .enabled else { return }
+            Self.log.notice("system audio still inactive 800ms after link start/deactivate; reactivating session")
+            do {
+                try self.configureSession()
+                try AVAudioSession.sharedInstance().setActive(true)
+            } catch {
+                Self.log.error("watchdog session reactivate failed code=\((error as NSError).code)")
+            }
+            self.systemSessionActive = true
+            self.io.activate()
+        }
+    }
+
+    private func received(_ packet: Data) {
+        if let rate = PCM.Rate(frame: packet), rate != callRate {
+            Self.log.notice("call audio rate=\(rate.hertz)")
+            callRate = rate
+            capture?.encoder.use(rate)
+        }
+        playout?.receive(packet)
     }
 
     private func configureSession() throws {
@@ -270,20 +298,39 @@ private nonisolated final class Capture: Sendable {
     func prepareSystemCall() throws {
         failure = nil
         guard !Self.simulatedIO else { return }
+        if systemSessionActive && !appSessionActive { return }
         endAppSession()
         try configureSession()
     }
 
     func didActivate() {
+        audioWatchdog?.cancel()
+        audioWatchdog = nil
         guard !invalidated, !Self.simulatedIO, !appSessionActive else { return }
         Self.log.notice("CallKit didActivate")
+        systemSessionActive = true
+        io.activate()
+    }
+
+    func ensureSystemActive() {
+        audioWatchdog?.cancel()
+        audioWatchdog = nil
+        guard !invalidated, !Self.simulatedIO, !appSessionActive else { return }
+        systemSessionActive = true
         io.activate()
     }
 
     func didDeactivate() {
+        Self.log.notice("CallKit didDeactivate hasLink=\(self.link != nil) mic=\(self.microphone == .enabled)")
+        audioWatchdog?.cancel()
+        audioWatchdog = nil
+        systemSessionActive = false
         guard !appSessionActive else { return }
         io.deactivate()
         stopGraph()
+        if let link, microphone == .enabled, !invalidated, !Self.simulatedIO {
+            scheduleAudioWatchdog(for: link)
+        }
     }
 
     private func callEngine() throws -> AVAudioEngine {
@@ -299,6 +346,8 @@ private nonisolated final class Capture: Sendable {
     }
 
     private func startEngine(processing: Bool) throws {
+        audioWatchdog?.cancel()
+        audioWatchdog = nil
         let audio = try callEngine()
         let id = ObjectIdentifier(audio).hashValue
         Self.log.notice("engine open appSession=\(self.appSessionActive) processing=\(processing) id=\(id)")
@@ -310,7 +359,7 @@ private nonisolated final class Capture: Sendable {
         let hardware = audio.outputNode.outputFormat(forBus: 0)
         let output = audio.outputNode.inputFormat(forBus: 0)
         guard audio.outputNode.isVoiceProcessingEnabled == processing,
-              hardware.available, output.available, output.sampleRate >= PCM.rate,
+              hardware.available, output.available, output.sampleRate >= PCM.Rate.narrow.hertz,
               let format = AVAudioFormat(standardFormatWithSampleRate: output.sampleRate, channels: 1)
         else {
             let formats = "hardware=\(hardware.channelRate) outputIn=\(output.channelRate)"
@@ -392,7 +441,8 @@ private nonisolated final class Capture: Sendable {
             Self.log.error("engine invalid input id=\(id) processing=\(processing) \(formats, privacy: .public)")
             throw APIError.badData
         }
-        let capture = Capture(rate: format.sampleRate)
+        let capture = Capture(rate: format.sampleRate, call: callRate)
+        self.capture = capture
         capture.install(on: input, format: format)
         io.expectInput(processing: processing) { [weak self] in
             if processing { Self.log.error("engine no microphone PCM id=\(id) processing=true") }
@@ -418,6 +468,7 @@ private nonisolated final class Capture: Sendable {
         guard let sender else { return }
         sender.cancel()
         self.sender = nil
+        capture = nil
         engine?.inputNode.removeTap(onBus: 0)
     }
 
@@ -543,6 +594,8 @@ private nonisolated final class Capture: Sendable {
     }
 
     func stop() {
+        audioWatchdog?.cancel()
+        audioWatchdog = nil
         for token in observers { NotificationCenter.default.removeObserver(token) }
         observers.removeAll()
         io.stop()
@@ -550,7 +603,9 @@ private nonisolated final class Capture: Sendable {
         link = nil
         if appSessionActive { endAppSession() }
         else { stopGraph() }
+        if invalidated { systemSessionActive = false }
         engine = nil
+        callRate = .narrow
         microphone = .listening
         route = SpeakerRoute()
         failure = nil

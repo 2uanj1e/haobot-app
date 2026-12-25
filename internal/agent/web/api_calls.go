@@ -33,6 +33,8 @@ type callJSON struct {
 	StartedAt  time.Time  `json:"startedAt"`
 	AnsweredAt *time.Time `json:"answeredAt"`
 	RecordID   int64      `json:"recordId"`
+	Codec      string     `json:"codec,omitempty"` // as in callRecordJSON
+	Rate       int        `json:"rate,omitempty"`
 	caller
 }
 
@@ -45,6 +47,7 @@ type audioJSON struct {
 	Active      bool   `json:"active"`
 	Listeners   int    `json:"listeners"`
 	Error       string `json:"error,omitempty"`
+	Rate        int    `json:"rate"`
 	RxPerSecond int    `json:"rxPerSecond"`
 	MaxGapMs    int    `json:"maxGapMs"`
 	MicFrames   int64  `json:"micFrames"`
@@ -61,11 +64,11 @@ func (s *Server) toCallsJSON(snap service.Snapshot) ([]callJSON, audioJSON) {
 		calls = append(calls, callJSON{
 			Generation: c.Generation, Operation: c.Operation, owner: c.Owner.Phone,
 			ID: c.ID, Incoming: c.Incoming, State: state, Number: c.Number, StartedAt: c.StartedAt,
-			AnsweredAt: timePtr(c.AnsweredAt), RecordID: c.RecordID, caller: s.caller(c.Number),
+			AnsweredAt: timePtr(c.AnsweredAt), RecordID: c.RecordID, Codec: c.Codec, Rate: c.Rate, caller: s.caller(c.Number),
 		})
 	}
 	a := snap.Audio
-	return calls, audioJSON{a.Active, a.Listeners, a.Error, a.RxPerSecond, a.MaxGapMs, a.MicFrames, a.FillFrames}
+	return calls, audioJSON{a.Active, a.Listeners, a.Error, a.Rate, a.RxPerSecond, a.MaxGapMs, a.MicFrames, a.FillFrames}
 }
 
 type callRecordJSON struct {
@@ -87,6 +90,10 @@ type callRecordJSON struct {
 	HasRecording bool            `json:"hasRecording"`
 	Summary      json.RawMessage `json:"summary"`
 	Transcript   json.RawMessage `json:"transcript"`
+	// Codec is "EVS", "AMR-WB" or "AMR", Rate in Hz. Both are left out when not
+	// known, so that calls from before them stay as phones have them.
+	Codec string `json:"codec,omitempty"`
+	Rate  int    `json:"rate,omitempty"`
 	caller
 }
 
@@ -94,7 +101,7 @@ func (s *Server) toCallRecordJSON(c store.CallRecord) callRecordJSON {
 	out := callRecordJSON{
 		ID: c.ID, DeviceID: c.DeviceID, Peer: c.Peer, Number: c.Number, Direction: c.Direction, Status: c.Status,
 		StartedAt: c.StartedAt, AnsweredAt: timePtr(c.AnsweredAt), EndedAt: timePtr(c.EndedAt), Seen: c.Seen,
-		HandledBy: c.HandledBy, HasRecording: c.Recording != "", Summary: rawJSON(c.Summary), Transcript: rawJSON(c.Transcript),
+		HandledBy: c.HandledBy, HasRecording: c.Recording != "", Summary: rawJSON(c.Summary), Transcript: rawJSON(c.Transcript), Codec: c.Codec, Rate: c.Rate,
 		caller: s.caller(c.Peer),
 	}
 	if !c.AnsweredAt.IsZero() && !c.EndedAt.IsZero() {
@@ -206,6 +213,72 @@ func (s *Server) dial(w http.ResponseWriter, r *http.Request) {
 	ok(w)
 }
 
+func (s *Server) logCallControl(r *http.Request, action string, extra ...any) {
+	a := callTarget(r)
+	shortGen := a.Generation
+	if len(shortGen) > 6 {
+		shortGen = shortGen[:6]
+	}
+	args := []any{"action", action, "phone", a.Phone != 0, "state", a.State, "gen", shortGen}
+	args = append(args, extra...)
+	s.Log.Info("通话控制", args...)
+}
+
+func (s *Server) answerCall(w http.ResponseWriter, r *http.Request) {
+	svc, found := s.device(w, r)
+	if !found {
+		return
+	}
+	var req struct {
+		Hold *bool `json:"hold"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	hold := true
+	if req.Hold != nil {
+		hold = *req.Hold
+	}
+	s.logCallControl(r, "answer", "hold", hold)
+	if err := svc.AnswerCall(r.Context(), hold); err != nil {
+		s.opError(w, err)
+		return
+	}
+	ok(w)
+}
+
+func (s *Server) holdCall(w http.ResponseWriter, r *http.Request) {
+	svc, found := s.device(w, r)
+	if !found {
+		return
+	}
+	var req struct {
+		Held bool `json:"held"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	s.logCallControl(r, "hold", "held", req.Held)
+	if err := svc.Hold(r.Context(), req.Held); err != nil {
+		s.opError(w, err)
+		return
+	}
+	ok(w)
+}
+
+func (s *Server) hangupCall(w http.ResponseWriter, r *http.Request) {
+	svc, found := s.device(w, r)
+	if !found {
+		return
+	}
+	s.logCallControl(r, "hangup")
+	if err := svc.Hangup(r.Context()); err != nil {
+		s.opError(w, err)
+		return
+	}
+	ok(w)
+}
+
 func (s *Server) callAction(action func(*service.Service, context.Context) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		svc, found := s.device(w, r)
@@ -283,9 +356,8 @@ func (s *Server) putForwarding(w http.ResponseWriter, r *http.Request) {
 	ok(w)
 }
 
-// callAudio streams call audio over a WebSocket: binary messages of 8 kHz,
-// 16-bit little-endian mono PCM in both directions. The browser does the
-// resampling.
+// callAudio streams call audio over a WebSocket in both directions, see
+// call_audio_format.go. The browser does the resampling.
 func (s *Server) callAudio(w http.ResponseWriter, r *http.Request) {
 	svc, found := s.device(w, r)
 	if !found {
@@ -300,23 +372,38 @@ func (s *Server) callAudio(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	_, packed := audioFormat(r.URL.Query())
 	go func() {
 		defer cancel()
-		first := true
+		var from speaking
+		defer from.close()
+		defer func() {
+			if from.bad > 0 {
+				s.Log.Warn("通话声音里有解不开的上行包", "count", from.bad)
+			}
+		}()
+		first, opus := true, false
 		for {
 			kind, data, err := conn.Read(ctx)
 			if err != nil {
 				return
 			}
-			if kind == websocket.MessageBinary && len(data) > 0 && len(data) <= 8000 {
-				if first {
-					s.Log.Info("通话声音收到首个上行包")
-					first = false
+			voice, err := from.take(kind, data)
+			if err != nil {
+				s.Log.Warn("通话声音断开", "err", err)
+				return
+			}
+			if len(voice) > 0 {
+				if now := from.dec != nil; first || now != opus {
+					s.Log.Info("通话声音收到首个上行包", "opus", now)
+					first, opus = false, now
 				}
-				stream.Write(data)
+				stream.Write(voice)
 			}
 		}
 	}()
+	to := hearing{conn: conn, packed: packed}
+	defer to.close()
 	for {
 		select {
 		case <-ctx.Done():
@@ -331,7 +418,7 @@ func (s *Server) callAudio(w http.ResponseWriter, r *http.Request) {
 			default:
 			}
 			wctx, done := context.WithTimeout(ctx, 2*time.Second)
-			err := conn.Write(wctx, websocket.MessageBinary, frame)
+			err := to.send(wctx, frame)
 			done()
 			if err != nil {
 				return
@@ -348,8 +435,9 @@ func (s *Server) routeCalls(authed func(string, http.HandlerFunc)) {
 	authed("POST /api/calls/delete", s.deleteCalls)
 	authed("GET /api/calls/{id}/recording", s.callRecording)
 	authed("POST /api/devices/{id}/call/dial", s.dial)
-	authed("POST /api/devices/{id}/call/answer", s.callAction((*service.Service).Answer))
-	authed("POST /api/devices/{id}/call/hangup", s.callAction((*service.Service).Hangup))
+	authed("POST /api/devices/{id}/call/answer", s.answerCall)
+	authed("POST /api/devices/{id}/call/hold", s.holdCall)
+	authed("POST /api/devices/{id}/call/hangup", s.hangupCall)
 	authed("POST /api/devices/{id}/call/dtmf", s.dtmf)
 	authed(audioPattern, s.callAudio)
 	authed("GET /api/devices/{id}/forwarding", s.getForwarding)

@@ -23,6 +23,28 @@ func callPath(_ cardID: String) -> String {
 }
 
 @MainActor @Observable public final class CallCenter {
+    public struct HeldCall: Equatable, Sendable {
+        public let cardID: String
+        public let call: LiveCall
+        public init(cardID: String, call: LiveCall) {
+            self.cardID = cardID
+            self.call = call
+        }
+    }
+
+    public struct WaitingCall: Equatable, Sendable {
+        public let cardID: String
+        public let call: LiveCall
+        public let aiAt: Date?
+        public let silent: Bool
+        public init(cardID: String, call: LiveCall, aiAt: Date?, silent: Bool) {
+            self.cardID = cardID
+            self.call = call
+            self.aiAt = aiAt
+            self.silent = silent
+        }
+    }
+
     public enum Phase: Equatable, Sendable {
         case idle
         case ringing(cardID: String, call: LiveCall, aiAt: Date?, silent: Bool)
@@ -33,7 +55,7 @@ func callPath(_ cardID: String) -> String {
         case ended(String)
     }
 
-    private struct CallID: Equatable {
+    private struct CallID: Equatable, Hashable {
         let card: String
         let record: Int
         let generation: String
@@ -61,8 +83,11 @@ func callPath(_ cardID: String) -> String {
         let card: String
         let number: String
         var call: CallID?
+        var holdCurrent = true
+        var previous: (cardID: String, call: LiveCall, assistant: Bool)?
         var submitted = false
         var appAudio = false
+        var audioStarted = false
         var confirmed = false
         var uncertain = false
 
@@ -82,6 +107,9 @@ func callPath(_ cardID: String) -> String {
     public var systemMuteEnabled = false
     public private(set) var requestedMute = false
     public private(set) var listening = false
+    public private(set) var switching = false
+    public private(set) var heldCall: HeldCall?
+    public private(set) var waitingCall: WaitingCall?
     public private(set) var otherRinging: LiveCall?
     private var controlNotice: String?
     public private(set) var notice: String? {
@@ -97,6 +125,11 @@ func callPath(_ cardID: String) -> String {
     @ObservationIgnored private var cards: [Card] = []
     @ObservationIgnored private var focus: CallID?
     @ObservationIgnored private var local: LocalCall?
+    @ObservationIgnored private var owned: Set<CallID> = []
+    @ObservationIgnored private var endingCalls: Set<CallID> = []
+    @ObservationIgnored private var activeAudioCall: CallID?
+    @ObservationIgnored private var autoResuming: CallID?
+    @ObservationIgnored private var controlChain: Task<Void, Never>?
     @ObservationIgnored private var endTimer: Task<Void, Never>?
     @ObservationIgnored private var startingAudio: Task<Void, any Error>?
     @ObservationIgnored private var audioRevision = 0
@@ -105,6 +138,7 @@ func callPath(_ cardID: String) -> String {
     @ObservationIgnored private var lastDigit: Task<Bool, Never>?
     @ObservationIgnored private var ending: Task<Bool, Never>?
     @ObservationIgnored private var actionRevision = 0
+    @ObservationIgnored private var switchingOps = 0
 
     public init(api: API, audio: any CallAudio, rules: @escaping @MainActor () -> CallRules?,
                 now: @escaping () -> Date = Date.init) {
@@ -122,55 +156,109 @@ func callPath(_ cardID: String) -> String {
     }
 
     // Selection is stable if the cards reorder. Only an explicit local action can claim a call.
-    private static func derive(_ cards: [Card], focus: CallID?, local: LocalCall?, previous: Phase,
-                               quiet: Bool) -> (phase: Phase, id: CallID?, secondary: LiveCall?) {
+    private static func derive(_ cards: [Card], focus: CallID?, local: LocalCall?, owned: Set<CallID>,
+                               previous: Phase, quiet: Bool)
+        -> (phase: Phase, id: CallID?, held: HeldCall?, waiting: WaitingCall?)
+    {
         let calls = cards.flatMap { card in card.calls.map { (card, $0) } }
+        let ringingOf: (Card, LiveCall, Bool) -> WaitingCall = { card, call, sameCard in
+            let immediate = call.startedAt.flatMap { start in card.assistant.answerAt.map { $0.timeIntervalSince(start) <= 3 } } ?? false
+            let aiAt = sameCard ? nil : card.assistant.answerAt
+            return WaitingCall(cardID: card.id, call: call, aiAt: aiAt, silent: (call.silent ?? quiet) || immediate)
+        }
         if let local, local.action == .dial, local.call == nil,
            !calls.contains(where: { $0.0.id == local.card }) {
-            let other = calls.first { $1.incoming && !$1.connected }?.1
-            return (.connecting(cardID: local.card, number: local.number), nil, other)
+            let waiting = calls.first { $1.incoming && !$1.connected && $1.state != "answering" }
+                .map { ringingOf($0.0, $0.1, $0.0.id == local.card) }
+            return (.connecting(cardID: local.card, number: local.number), nil, nil, waiting)
         }
-        let selected = calls.first { CallID($0.id, $1) == focus }
-            ?? calls.first { local?.matches(CallID($0.id, $1), $1) == true }
-            ?? calls.first
+        // When answering a waiting call, keep it focused during .connecting.
+        let isAI: (Card, LiveCall) -> Bool = { card, call in
+            call.connected && card.assistant.active && (card.assistant.recordId == 0 || card.assistant.recordId == call.recordId)
+        }
+        var selected: (Card, LiveCall)?
+        if selected == nil { selected = calls.first { local?.matches(CallID($0.id, $1), $1) == true && local?.action != .takeover } }
+        if selected == nil { selected = calls.first { CallID($0.id, $1) == focus && $1.state != "held" && $1.state != "waiting" } }
+        if selected == nil { selected = calls.first { $1.state == "active" && owned.contains(CallID($0.id, $1)) } }
+        if selected == nil { selected = calls.first { $1.state == "active" && !isAI($0, $1) } }
+        if selected == nil { selected = calls.first { CallID($0.id, $1) == focus && $1.state != "waiting" } }
+        if selected == nil { selected = calls.first { $1.state == "active" } }
+        if selected == nil { selected = calls.first { $1.state == "held" } }
+        if selected == nil { selected = calls.first { $1.incoming && !$1.connected } }
+        if selected == nil { selected = calls.first }
         guard let (card, call) = selected else {
             switch previous {
-            case .ringing: return (.ended("对方挂断了"), nil, nil)
-            case .active, .assistant, .connecting, .elsewhere: return (.ended("通话结束"), nil, nil)
-            case .idle, .ended: return (previous, nil, nil)
+            case .ringing: return (.ended("对方挂断了"), nil, nil, nil)
+            case .active, .assistant, .connecting, .elsewhere: return (.ended("通话结束"), nil, nil, nil)
+            case .idle, .ended: return (previous, nil, nil, nil)
             }
         }
 
         let id = CallID(card.id, call)
-        let other = calls.first { $0.id != card.id && $1.incoming && !$1.connected }?.1
-        let ours = local?.matches(id, call) == true
+        let ours = local?.matches(id, call) == true || owned.contains(id)
         let ai = card.assistant
         let phase: Phase
         if !(ours && local?.action == .takeover) && call.connected && ai.active && (ai.recordId == 0 || ai.recordId == call.recordId) {
             phase = .assistant(cardID: card.id, call: call, ai: ai)
         } else if ours {
-            if call.connected && local?.confirmed == true && !ai.active {
+            if call.connected && (local?.matches(id, call) != true || local?.confirmed == true) && !ai.active {
                 phase = .active(cardID: card.id, call: call)
             } else {
                 phase = .connecting(cardID: card.id, number: call.number)
             }
         } else if call.incoming && !call.connected && call.state != "answering" {
-            let immediate = call.startedAt.flatMap { start in ai.answerAt.map { $0.timeIntervalSince(start) <= 3 } } ?? false
-            phase = .ringing(cardID: card.id, call: call, aiAt: ai.answerAt, silent: (call.silent ?? quiet) || immediate)
+            let r = ringingOf(card, call, false)
+            phase = .ringing(cardID: r.cardID, call: r.call, aiAt: r.aiAt, silent: r.silent)
         } else {
             phase = .elsewhere(cardID: card.id, call: call)
         }
-        return (phase, id, other)
+
+        let holdingPrev = local?.action == .answer && local?.holdCurrent == true
+        let held = calls.first {
+            let cid = CallID($0.0.id, $0.1)
+            return cid != id && owned.contains(cid) && ($0.1.state == "held" || (holdingPrev && $0.1.state == "active"))
+        }.map { HeldCall(cardID: $0.0.id, call: $0.1) }
+        let waiting = calls.first { CallID($0.0.id, $0.1) != id && $0.1.incoming && !$0.1.connected && $0.1.state != "answering" }
+            .map { ringingOf($0.0, $0.1, $0.0.id == card.id) }
+        return (phase, id, held, waiting)
     }
 
     private func confirmLocalCall() {
         local?.uncertain = false
         local?.confirmed = true
+        if let id = local?.call { owned.insert(id) }
         if let local, local.action == .dial { onDialConfirmed?(local.number) }
+    }
+
+    public func liveCall(cardID: String, recordID: Int) -> LiveCall? {
+        cards.first(where: { $0.id == cardID })?.calls.first(where: { $0.recordId == recordID })
+    }
+
+    private func enqueueControl<T: Sendable>(_ work: @escaping @MainActor () async -> T) -> Task<T, Never> {
+        let previous = controlChain
+        let task = Task { @MainActor in
+            _ = await previous?.value
+            return await work()
+        }
+        controlChain = Task { _ = await task.value }
+        return task
+    }
+
+    private func beginSwitch() {
+        switchingOps += 1
+        if !switching { switching = true }
+    }
+
+    private func endSwitch() {
+        switchingOps = max(0, switchingOps - 1)
+        if switchingOps == 0 && switching { switching = false }
     }
 
     public func update(_ cards: [Card]) {
         self.cards = cards
+        let liveIDs = Set(cards.flatMap { card in card.calls.map { CallID(card.id, $0) } })
+        owned.formIntersection(liveIDs)
+        endingCalls.formIntersection(liveIDs)
         if let control = local, control.uncertain, ending == nil,
            cards.contains(where: { card in card.calls.contains { control.matches(CallID(card.id, $0), $0) } }) {
             notice = nil
@@ -180,19 +268,45 @@ func callPath(_ cardID: String) -> String {
                 await startAudio(control.card, mic: true)
             }
         }
-        let next = Self.derive(cards, focus: focus, local: local, previous: phase, quiet: rules()?.isQuiet(now()) ?? true)
+        let prevPhase = phase
+        let next = Self.derive(cards, focus: focus, local: local, owned: owned, previous: phase, quiet: rules()?.isQuiet(now()) ?? true)
+        if let id = next.id,
+           let matched = cards.first(where: { $0.id == id.card })?.calls.first(where: { CallID(id.card, $0) == id }),
+           local?.matches(id, matched) == true {
+            local?.call = id
+            if local?.audioStarted == true && activeAudioCall == nil { activeAudioCall = id }
+            if local?.confirmed == true { owned.insert(id) }
+        }
         let changedCall = focus != nil && focus != next.id
+        let switchingAudio = changedCall && next.id.map { id in
+            if owned.contains(id) { return true }
+            if let matched = cards.first(where: { $0.id == id.card })?.calls.first(where: { CallID(id.card, $0) == id }) {
+                return local?.matches(id, matched) == true
+            }
+            return false
+        } == true
         if changedCall {
             ringerSilenced = false
-            cancelControls()
-            local = nil
-            stopAudio()
+            if !switchingAudio && (local?.confirmed == true || activeAudioCall != nil) {
+                cancelControls()
+                local = nil
+                stopAudio()
+            } else if let control = local, let callID = control.call, !liveIDs.contains(callID) {
+                cancelControls()
+                local = nil
+                if !switchingAudio { stopAudio() }
+            }
         }
         focus = next.id
-        otherRinging = next.secondary
+        heldCall = next.held
+        waitingCall = next.waiting
+        otherRinging = next.waiting?.call
         if let id = next.id, local?.call == nil {
             switch next.phase {
-            case .connecting, .active: local?.call = id
+            case .connecting, .active:
+                local?.call = id
+                if local?.audioStarted == true && activeAudioCall == nil { activeAudioCall = id }
+                if local?.confirmed == true { owned.insert(id) }
             default:
                 if local?.confirmed == true || local?.appAudio == true { stopAudio() }
                 local = nil
@@ -202,6 +316,28 @@ func callPath(_ cardID: String) -> String {
             local = nil
             if control.confirmed || control.appAudio { stopAudio() }
         }
+        if case let .active(cardID, call) = next.phase {
+            let id = CallID(cardID, call)
+            if claimTask == nil && local?.matches(id, call) == true && local?.confirmed == true {
+                local = nil
+            }
+            if call.state == "held" {
+                if activeAudioCall == id { stopAudio() }
+                // Cross-card active call ended while our call was held on another card: auto-resume.
+                if next.held == nil && next.waiting == nil && local == nil && autoResuming != id,
+                   case let .active(prevCard, prevCall) = prevPhase, prevCall.state == "active", prevCard != cardID,
+                   owned.contains(id) {
+                    autoResuming = id
+                    _ = setHeld(false, cardID: cardID, generation: call.generation)
+                }
+            } else if call.state == "active" && owned.contains(id) && activeAudioCall != id && local == nil && ending == nil {
+                autoResuming = nil
+                Task { [weak self] in
+                    guard let self, case let .active(c, l) = phase, CallID(c, l) == id, l.state == "active", ending == nil else { return }
+                    await startAudio(c, mic: true)
+                }
+            }
+        }
         if local?.call != nil || local == nil { reconcileTask?.cancel(); reconcileTask = nil }
         if case .elsewhere = next.phase, listening { stopAudio() }
         guard phase != next.phase else { return }
@@ -209,7 +345,10 @@ func callPath(_ cardID: String) -> String {
         phase = next.phase
         if case .ended = phase {
             local = nil
-            if !changedCall { stopAudio() }
+            owned.removeAll()
+            switchingOps = 0
+            switching = false
+            if !changedCall || activeAudioCall != nil { stopAudio() }
             endTimer = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
                 self?.phase = .idle
@@ -235,6 +374,80 @@ func callPath(_ cardID: String) -> String {
     public func beginAnswer(prepare: @escaping @MainActor () async throws -> Void = {}) -> Task<Void, Never>? {
         guard case let .ringing(cardID, call, _, _) = phase else { return nil }
         return begin(LocalCall(action: .answer, card: cardID, number: call.number, call: focus), prepare: prepare)
+    }
+
+    public func beginAnswerWaiting(holdCurrent: Bool,
+                                   prepare: @escaping @MainActor () async throws -> Void = {}) -> Task<Void, Never>? {
+        guard let waiting = waitingCall else { return beginAnswer(prepare: prepare) }
+        let prev: (cardID: String, call: LiveCall, assistant: Bool)? = {
+            switch phase {
+            case let .active(cid, c): return (cid, c, false)
+            case let .assistant(cid, c, _): return (cid, c, true)
+            default: return nil
+            }
+        }()
+        var control = LocalCall(action: .answer, card: waiting.cardID, number: waiting.call.number,
+                                call: CallID(waiting.cardID, waiting.call))
+        control.holdCurrent = holdCurrent
+        control.previous = prev
+        return begin(control, prepare: prepare)
+    }
+
+    public func declineWaiting() async {
+        guard let waiting = waitingCall else { return }
+        let id = CallScope(generation: waiting.call.generation, operation: nil, state: "ringing", stream: stream)
+        await post("decline", cardID: waiting.cardID, identity: id)
+    }
+
+    public func setHeld(_ held: Bool, cardID: String? = nil, generation: String? = nil) -> Task<Bool, Never> {
+        let resolved: (cardID: String, call: LiveCall)? = {
+            if let cardID, let generation {
+                if let c = cards.first(where: { $0.id == cardID })?.calls.first(where: { $0.generation == generation }) {
+                    return (cardID, c)
+                }
+            }
+            if case let .active(cid, c) = phase { return (cid, c) }
+            if let h = heldCall, !held { return (h.cardID, h.call) }
+            return nil
+        }()
+        guard let (cid, live) = resolved else { return Task { false } }
+        beginSwitch()
+        return enqueueControl { [weak self] in
+            guard let self else { return false }
+            defer { self.endSwitch() }
+            // Cross-card resume: hold any other active card first.
+            if !held, case let .active(otherCard, otherCall) = phase, otherCard != cid, otherCall.state == "active" {
+                let otherScope = CallScope(generation: otherCall.generation, operation: nil, state: "owned", stream: stream)
+                _ = await postBool("hold", cardID: otherCard, identity: otherScope, body: ["held": true])
+            }
+            let scope = CallScope(generation: live.generation, operation: nil, state: "owned", stream: stream)
+            let ok = await postBool("hold", cardID: cid, identity: scope, body: ["held": held])
+            if ok {
+                let targetID = CallID(cid, live)
+                if held, activeAudioCall == targetID {
+                    stopAudio()
+                }
+            }
+            return ok
+        }
+    }
+
+    public func swapCalls() -> Task<Bool, Never> {
+        guard let held = heldCall else { return Task { false } }
+        if case let .active(activeCard, activeCall) = phase, activeCard != held.cardID, activeCall.state == "active" {
+            let activeGen = activeCall.generation
+            let heldCard = held.cardID, heldGen = held.call.generation
+            beginSwitch()
+            return enqueueControl { [weak self] in
+                guard let self else { return false }
+                defer { self.endSwitch() }
+                let s1 = CallScope(generation: activeGen, operation: nil, state: "owned", stream: stream)
+                guard await postBool("hold", cardID: activeCard, identity: s1, body: ["held": true]) else { return false }
+                let s2 = CallScope(generation: heldGen, operation: nil, state: "owned", stream: stream)
+                return await postBool("hold", cardID: heldCard, identity: s2, body: ["held": false])
+            }
+        }
+        return setHeld(false, cardID: held.cardID, generation: held.call.generation)
     }
 
     public func dial(_ number: String, cardID: String) async {
@@ -274,6 +487,17 @@ func callPath(_ cardID: String) -> String {
         endTimer?.cancel()
         local = control
         notice = nil
+        if control.action == .answer, control.previous != nil {
+            if let prev = control.previous, control.holdCurrent, !prev.assistant,
+               owned.contains(CallID(prev.cardID, prev.call)) {
+                heldCall = HeldCall(cardID: prev.cardID, call: prev.call)
+            }
+            if let waiting = waitingCall, let target = control.call,
+               CallID(waiting.cardID, waiting.call) == target {
+                waitingCall = nil
+                otherRinging = nil
+            }
+        }
         phase = .connecting(cardID: control.card, number: control.number)
         let task = Task { await claim(control, prepare: prepare) }
         claimTask = task
@@ -304,16 +528,45 @@ func callPath(_ cardID: String) -> String {
     private func claim(_ control: LocalCall, prepare: @MainActor () async throws -> Void) async {
         guard local?.request == control.request else { return }
         defer { if local?.request == control.request { claimTask = nil } }
+        if control.action != .takeover && listening {
+            stopAudio()
+        }
         do {
             try await prepare()
             try Task.checkCancellation()
             // A replacement call or AI pickup can arrive during permission.
             guard local?.request == control.request else { return }
-            let body = control.action == .dial ? ["to": control.number] : nil
+            // Cross-card Answer Waiting: hold or hang up the other card first.
+            // Keep an AI assistant call running uninterrupted when answering on the other card.
+            let prevEnding: Bool = {
+                if control.action == .answer, let prev = control.previous {
+                    return endingCalls.contains(CallID(prev.cardID, prev.call))
+                }
+                return false
+            }()
+            if control.action == .answer, let prev = control.previous, prev.cardID != control.card, !prevEnding {
+                let prevScope = CallScope(generation: prev.call.generation, operation: nil,
+                                          state: prev.assistant ? "assistant" : "owned", stream: stream)
+                if control.holdCurrent && prev.call.state == "active" && !prev.assistant {
+                    let _: OK = try await api.send("POST", callPath(prev.cardID) + "hold", ["held": true],
+                                                   timeout: 15, call: prevScope)
+                } else if !control.holdCurrent {
+                    let _: OK = try await api.send("POST", callPath(prev.cardID) + "hangup", nil,
+                                                   timeout: 15, call: prevScope)
+                }
+            }
+            let body: (any Encodable & Sendable)? = switch control.action {
+            case .dial: ["to": control.number]
+            case .answer where control.previous != nil: ["hold": control.holdCurrent && !prevEnding]
+            default: nil
+            }
             local?.submitted = true
+            let answerScope = CallScope(generation: control.call?.generation ?? focus?.generation,
+                                        operation: control.action == .dial ? control.request.uuidString : nil,
+                                        state: control.expectedState, stream: stream)
             let _: OK = try await api.send("POST", callPath(control.card) + control.action.rawValue, body,
                                           timeout: control.action == .takeover ? 15 : 30,
-                                          call: scope(control.expectedState))
+                                          call: answerScope)
         } catch {
             guard local?.request == control.request else { return }
             if ending != nil || Task.isCancelled && local?.submitted == true { return }
@@ -342,15 +595,17 @@ func callPath(_ cardID: String) -> String {
         confirmLocalCall()
         if control.action == .dial { reconcileDial(control) }
         if focus != nil { update(cards) }
-        if listening {
+        if control.action == .takeover && listening {
             if let startingAudio { _ = await startingAudio.result }
             guard local?.request == control.request else { return }
-        }
-        if listening {
             listening = false
             audio.setMic(!muted)
         } else {
+            listening = false
             await startAudio(control.card, mic: true)
+        }
+        if local?.request == control.request, local?.confirmed == true, local?.call != nil, case .active = phase {
+            local = nil
         }
     }
 
@@ -383,7 +638,7 @@ func callPath(_ cardID: String) -> String {
     }
 
     private func scope(_ state: String) -> CallScope {
-        CallScope(generation: focus?.generation,
+        CallScope(generation: local?.call?.generation ?? focus?.generation,
                   operation: local?.action == .dial ? local?.request.uuidString : nil, state: state, stream: stream)
     }
 
@@ -391,7 +646,10 @@ func callPath(_ cardID: String) -> String {
         audioRevision += 1
         let revision = audioRevision
         let previous = startingAudio
+        let targetCall = local?.call ?? focus
         let identity = scope(mic ? "owned" : "assistant")
+        activeAudioCall = targetCall
+        if mic && local?.confirmed == true { local?.audioStarted = true }
         let task = Task { [audio] in
             // An engine waiting for permission may finish starting even after stop().
             // Finish its teardown before the next call can open the same engine.
@@ -417,6 +675,7 @@ func callPath(_ cardID: String) -> String {
 
     private func stopAudio() {
         audioRevision += 1
+        activeAudioCall = nil
         startingAudio?.cancel()
         audio.stop()
         muted = false
@@ -434,7 +693,8 @@ func callPath(_ cardID: String) -> String {
     }
 
     public func setMuted(_ on: Bool) {
-        guard local?.confirmed == true else { return }
+        let isActive: Bool = if case .active = phase { true } else { false }
+        guard local?.confirmed == true || isActive else { return }
         requestedMute = on
         if on || !systemMuteEnabled { applyMute(on) }
     }
@@ -471,6 +731,19 @@ func callPath(_ cardID: String) -> String {
         }
     }
 
+    @discardableResult private func postBool(_ action: String, cardID: String, identity: CallScope,
+                                              body: [String: Bool]) async -> Bool {
+        let revision = actionRevision
+        notice = nil
+        do {
+            let _: OK = try await api.send("POST", callPath(cardID) + action, body, call: identity)
+            return true
+        } catch {
+            if revision == actionRevision { notice = callError(error) }
+            return false
+        }
+    }
+
     public func decline() async {
         guard case let .ringing(cardID, _, _, _) = phase else { return }
         await post("decline", cardID: cardID, identity: scope("ringing"))
@@ -485,9 +758,30 @@ func callPath(_ cardID: String) -> String {
 
     @discardableResult public func hangup() async -> Bool { await endCall().value }
 
+    public func endCall(cardID targetCard: String?, generation targetGen: String?) -> Task<Bool, Never> {
+        guard let targetCard, let targetGen else { return endCall() }
+        if let call = cards.first(where: { $0.id == targetCard })?.calls.first(where: { $0.generation == targetGen }) {
+            let state: String = call.incoming && !call.connected ? "ringing"
+                : (cards.first(where: { $0.id == targetCard })?.assistant.active == true ? "assistant" : "owned")
+            if let sysID = systemCalls.systemID(cardID: targetCard, recordID: call.recordId) {
+                systemCalls.requestedHangup(sysID)
+            }
+            let callID = CallID(targetCard, call)
+            endingCalls.insert(callID)
+            let identity = CallScope(generation: targetGen, operation: nil, state: state, stream: stream)
+            return enqueueControl { [weak self] in
+                guard let self else { return false }
+                let ok = await post("hangup", cardID: targetCard, identity: identity)
+                if !ok { endingCalls.remove(callID) }
+                return ok
+            }
+        }
+        return endCall()
+    }
+
     public func endCall() -> Task<Bool, Never> {
         if let ending { return ending }
-        guard let cardID = focus?.card ?? local?.card else { return Task { false } }
+        guard let cardID = local?.card ?? focus?.card else { return Task { false } }
         let state: String
         switch phase {
         case .assistant: state = "assistant"

@@ -4,7 +4,9 @@
 
 这个仓库是开源项目 [号小助 haobot](https://github.com/f0rmatting/haobot)（MIT）的二次开发版本，在它的基础上加了：
 
-- **原生 iOS App**（`handoff-ios/`，SwiftUI）：扫码配对、短信和验证码一键复制、短信分类和筛选、彩信查看和手动下载、没网时也能看以前的短信、通话记录和 AI 代接小结、录音回放、在 App 里接打电话（CallKit）、锁屏来电（手机锁着也像普通电话一样响铃、接听）、加密通知（验证码长按就能复制）、App 里选铃声、来电规则和免打扰。
+- **原生 iOS App**（`handoff-ios/`，SwiftUI）：扫码配对、短信和验证码一键复制、短信分类和筛选、彩信查看和手动下载、没网时也能看以前的短信、通话记录和 AI 代接小结、录音回放、在 App 里接打电话（CallKit）、通话中来电呼叫等待 / 保持 / 切换通话、锁屏来电（手机锁着也像普通电话一样响铃、接听）、加密通知（验证码长按就能复制）、App 里选铃声、来电规则和免打扰、通话编码和采样率显示、按卡切换主机 / 模组语音线路、重整后的设置页。
+- **主机直连 IMS 高清语音**：支持由主机通过 QMI 数据连接和用户态网络栈直接登记运营商 IMS（16 kHz AMR-WB，App/网页通话经 Opus 传输；也预留可选的自编 EVS 32 kHz 接口，仓库不包含任何 EVS 源码或二进制）。
+- **掉线与恢复提醒**：某张卡连续 5 分钟接不到电话以及恢复时主动推送提醒。
 - **群晖 NAS 部署**（`deploy/`）：Docker 镜像，只通过 USB 连接模组，限制 CPU 和内存，不改宿主机。
 - **苹果推送**（也保留 Bark）、按卡设置 AI 代接、按号码的拒接规则、录音保留期限等。
 - **模拟模组**（`sim` 连接方式）：没有硬件也能跑起后端和 App，用来开发和演示。
@@ -30,7 +32,13 @@
 
 ## 从零构建
 
-需要 macOS、Go 1.25 以上、带 iOS 18 SDK 和 Swift 6 的 Xcode（作者用 Xcode 27）。在 Mac 上用 USB 直连模组还要 `brew install libusb pkg-config`；只用模拟模组可以不装。
+需要 macOS、Go 1.27 以上、带 iOS 18 SDK 和 Swift 6 的 Xcode（作者用 Xcode 27）。在 Mac 上用 USB 直连模组和编解码库需要：
+
+```sh
+brew install libusb pkg-config opencore-amr vo-amrwbenc opus
+```
+
+只用 `CGO_ENABLED=0` 构建静态 Linux 版本或只跑模组线路时，Opus 会自动退回 PCM、主机 IMS 的 AMR 不可用，其他功能不受影响。可选的 EVS 32 kHz 需要按 [deploy/README.md](deploy/README.md) 自行提供并编译。
 
 **1. 后端**
 

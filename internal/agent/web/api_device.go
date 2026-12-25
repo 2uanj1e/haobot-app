@@ -53,6 +53,7 @@ type deviceJSON struct {
 	Calls      []callJSON    `json:"calls"`
 	Audio      audioJSON     `json:"audio"`
 	Assistant  assistantJSON `json:"assistant"`
+	Voice      voiceJSON     `json:"voice"` // handoff: see api_voice_line.go
 }
 
 type recoveryJSON struct {
@@ -249,9 +250,12 @@ func (s *Server) devices(r *http.Request, unread map[string]int) ([]deviceJSON, 
 			Modem: toModemJSON(modem.Status{PINRetries: -1, PUKRetries: -1, CSQ: 99, StorageUsed: -1, StorageTotal: -1, Functionality: -1, PINLock: -1, Attached: -1, ScanMode: -1}),
 		}
 		j.Health = healthJSON{Level: "bad", Summary: "离线", Recoveries: []recoveryJSON{}}
-		if snap, ok := live[d.ID]; ok {
+		snap, ok := live[d.ID]
+		if ok {
 			s.liveDevice(&j, snap)
 		}
+		snap.Device = d
+		j.Voice = s.voice(r.Context(), snap) // handoff: see api_voice_line.go
 		j.Health.SelfTestTarget, _ = s.Settings.SelfTestTarget(r.Context(), d.ID)
 		if j.Health.SelfTestTarget == "" {
 			j.Health.SelfTestTarget = j.Identity.Number

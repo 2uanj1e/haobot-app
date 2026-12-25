@@ -376,6 +376,12 @@ func (a *Apple) alert(ctx context.Context, n Note) (alertContents, string, bool)
 		c.T, c.Title, c.Open, level = "assistant", "AI 正在替你接", "phonehandoff://assistant", "time-sensitive"
 	case n.Event == EventRinging && n.Quiet:
 		c.T, c.Title, level = "quiet", "来电（免打扰）", "passive"
+	case n.Event == EventOutage: // handoff: see outage_note.go
+		c = alertContents{V: 1, T: "outage", Title: n.CardName + " " + n.Title, Body: n.Body, Card: n.CardID,
+			Open: "phonehandoff://cards?" + url.Values{"card": {n.CardID}}.Encode(), Thread: "outage"}
+		if n.Quiet {
+			level = "passive"
+		}
 	case n.Event == EventTest:
 		c = alertContents{V: 1, T: "test", Title: appleTitle, Body: "推送正常", Open: "phonehandoff://home"}
 	default:

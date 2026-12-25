@@ -164,6 +164,26 @@ struct CardSettingsTests {
         #expect(server.requests.compactMap(\.httpMethod) == ["PUT", "PUT"])
     }
 
+    @Test func switchesTheLine() async throws {
+        defer { server.close() }
+        let store = store
+        let put = server.exchange()
+        let task = Task { await store.setLine(.module) }
+        try await waitUntil { server.requests.count == 1 }
+        #expect(store.switchingLine)
+        #expect(await store.setLine(.host) == false) // one at a time
+        finish(put, 200, "{}")
+        #expect(await task.value)
+        #expect(!store.switchingLine && store.notice == nil)
+        let request = try #require(server.requests.first)
+        #expect(server.requests.count == 1 && request.httpMethod == "PUT" && request.url?.path == "/api/devices/sim/voice-line")
+        #expect(try body(request) == ["line": "module"])
+
+        server.reply(422, #"{"error":"正在通话，挂断后才能切换"}"#)
+        #expect(await store.setLine(.host) == false)
+        #expect(store.notice == "正在通话，挂断后才能切换" && !store.switchingLine)
+    }
+
     @Test func switchGoesBackOnFailure() async throws {
         defer { server.close() }
         let store = store

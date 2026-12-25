@@ -42,6 +42,31 @@ private func card(_ fields: [String: Any] = [:], modem: [String: Any] = [:], hea
     try check(card(modem: ["registered": false], health: ["level": "warn"]), .warning, "未注册网络")
     try check(card(health: ["level": "warn"]), .warning, "需要留意")
     try check(card(), .good, "正常")
+    func voice(_ state: String, using: String = "host") -> [String: Any] {
+        ["voice": ["line": "host", "using": using, "state": state, "detail": "主机没登记上"]]
+    }
+    try check(card(voice("ok")), .good, "正常")
+    try check(card(voice("ok", using: "module")), .good, "正常") // calls work, so it may dial
+    try check(card(voice("down"), health: ["level": "warn"]), .bad, "接不到电话")
+    try check(card(voice("switching")), .warning, "切换中")
+    try check(card(voice("starting")), .warning, "准备中")
+    try check(card(voice("down"), modem: ["registered": false]), .warning, "未注册网络")
+    try check(card(voice("something new")), .good, "正常")
+}
+
+@Test func cardVoice() throws {
+    func voice(_ fields: [String: Any]) throws -> CardVoice { try #require(try card(["voice": fields]).voice) }
+    #expect(try card().voice == nil)
+    let down = try voice(["line": "host", "using": "host", "state": "down", "detail": "网络拒绝", "since": "2026-12-23T09:41:00+08:00", "retry": true])
+    #expect(down.line == .host && down.state == .down && down.label == "接不到电话" && down.canRetry && down.blocked.isEmpty)
+    #expect(down.since == ISO8601DateFormatter().date(from: "2026-12-23T01:41:00Z"))
+    let fallback = try voice(["line": "host", "using": "module", "state": "ok", "detail": "数据口打不开", "since": NSNull(), "retry": true])
+    #expect(fallback.label == "暂走模组" && fallback.canRetry && fallback.since == nil)
+    let module = try voice(["line": "module", "using": "module", "state": "ok", "detail": ""])
+    #expect(module.label == "正常" && !module.canRetry)
+    let unknown = try voice(["line": "", "using": "", "state": "down", "detail": "模组没连上", "retry": true, "blocked": "连上后才能切换"])
+    #expect(unknown.line == nil && unknown.using == nil && !unknown.canRetry && unknown.blocked == "连上后才能切换")
+    #expect(try voice(["line": "module", "state": "ok", "detail": "VoLTE 还没就绪"]).label == "留意")
 }
 
 @Test func signalBars() throws {

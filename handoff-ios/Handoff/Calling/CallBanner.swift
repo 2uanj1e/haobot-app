@@ -16,9 +16,9 @@ struct CallBanner: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let other = center.otherRinging, let cards = model.session.library?.cards, cards.count > 1,
-               let card = cards.first(where: { $0.calls.contains(other) }) {
-                strip { Text("\(card.smsLabel)来电，交给 AI 接") }
+            if !insideCall, let waiting = center.waitingCall {
+                waitingBanner(waiting)
+                Divider()
             }
             if !insideCall {
                 switch center.phase {
@@ -29,7 +29,11 @@ struct CallBanner: View {
                 case .connecting:
                     reopen { Text("正在接通…") }
                 case let .active(_, call):
-                    reopen { CallDuration(call: call, prefix: "通话中 ") }
+                    if call.state == "held" {
+                        reopen { Text("已保持") }
+                    } else {
+                        reopen { CallDuration(call: call, prefix: "通话中 ") }
+                    }
                 case let .assistant(_, call, _):
                     let name = model.names.name(call.number, server: call.name)
                     reopen(.assistant) { Text("AI 正在替你接 \(name)") }
@@ -38,6 +42,50 @@ struct CallBanner: View {
                 default: EmptyView()
                 }
             }
+        }
+    }
+
+    private func waitingBanner(_ waiting: CallCenter.WaitingCall) -> some View {
+        let name = model.names.name(waiting.call.number, server: waiting.call.name)
+        let unavailable = !model.freshStatus || model.isOffline
+        return strip {
+            HStack(spacing: 12) {
+                Button {
+                    model.callPage = .phone
+                } label: {
+                    Text("新来电：\(name)")
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityHint("打开通话界面")
+                .accessibilityIdentifier("waiting.banner")
+                Button {
+                    guard !declining else { return }
+                    declining = true
+                    Task {
+                        defer { declining = false }
+                        await model.declineWaiting(center)
+                    }
+                } label: {
+                    bannerIcon("phone.down.fill", color: .red)
+                }
+                .accessibilityLabel("拒接新来电")
+                .accessibilityIdentifier("waiting.banner.decline")
+                .disabled(unavailable)
+                Button {
+                    model.answerWaiting(center, holdCurrent: true)
+                    model.callPage = .phone
+                } label: {
+                    bannerIcon("phone.fill", color: .green)
+                }
+                .accessibilityLabel("保持并接听")
+                .accessibilityIdentifier("waiting.banner.holdAccept")
+                .disabled(unavailable)
+            }
+            .buttonStyle(.plain)
+            .disabled(declining)
         }
     }
 
@@ -113,7 +161,7 @@ struct CallBanner: View {
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal)
-            .padding(.vertical, 6)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity, minHeight: 44)
             .background(.bar, ignoresSafeAreaEdges: [])
             .contentShape(Rectangle())

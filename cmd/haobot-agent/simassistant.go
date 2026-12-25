@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"math"
 	"time"
 
+	"github.com/f0rmatting/haobot/internal/agent/pcm"
 	"github.com/f0rmatting/haobot/internal/agent/service"
 )
 
@@ -15,7 +15,7 @@ type simAssistant struct {
 	delay func(context.Context) time.Duration
 }
 
-func (a simAssistant) AnswerAfter(ctx context.Context, _, _ string) (time.Duration, bool) {
+func (a simAssistant) AnswerAfter(ctx context.Context, _, _ string, _ service.AssistantRates) (time.Duration, bool) {
 	return a.delay(ctx), true
 }
 
@@ -32,7 +32,7 @@ func (simAssistant) Handle(ctx context.Context, call *service.AssistantCall) {
 		{service.RoleCaller, "东西放门口可以吗？"},
 		{service.RoleAssistant, "好的，我会转告他。"},
 	}
-	tone := simTone()
+	tone := simTone(call.Rates().Speaks)
 	call.SetPhase(service.AssistantTalking)
 	for _, line := range lines {
 		select {
@@ -72,13 +72,11 @@ func (simAssistant) Handle(ctx context.Context, call *service.AssistantCall) {
 	}
 }
 
-// Half a second at 660 Hz, in the service's 8 kHz little-endian PCM format.
-func simTone() []byte {
-	const samples = 8000 / 2
-	pcm := make([]byte, 2*samples)
-	for i := 0; i < samples; i++ {
-		v := int16(6000 * math.Sin(2*math.Pi*660*float64(i)/8000))
-		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(v))
+// Half a second at 660 Hz, as PCM of rate.
+func simTone(rate int) []byte {
+	x := make([]int16, rate/2)
+	for i := range x {
+		x[i] = int16(6000 * math.Sin(2*math.Pi*660*float64(i)/float64(rate)))
 	}
-	return pcm
+	return pcm.Encode(x)
 }

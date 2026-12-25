@@ -3,12 +3,14 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,12 +22,14 @@ import (
 // and hangs up.
 type fakeAssistant struct {
 	delay    time.Duration
-	readyErr error // the model cannot be reached
+	rates    atomic.Value // told of the call that rang
+	readyErr error        // the model cannot be reached
 	heard    chan []byte
 	done     chan struct{}
 }
 
-func (a *fakeAssistant) AnswerAfter(context.Context, string, string) (time.Duration, bool) {
+func (a *fakeAssistant) AnswerAfter(_ context.Context, _, _ string, rates AssistantRates) (time.Duration, bool) {
+	a.rates.Store(rates)
 	return a.delay, true
 }
 
@@ -34,7 +38,7 @@ func (a *fakeAssistant) Ready(string) (bool, error) { return a.readyErr == nil, 
 func (a *fakeAssistant) Handle(ctx context.Context, c *AssistantCall) {
 	defer close(a.done)
 	c.SetPhase(AssistantTalking)
-	c.Play(bytes.Repeat([]byte{0x22, 0x11}, audioFrame/2))
+	c.Play(bytes.Repeat([]byte{0x22, 0x11}, c.Rates().Speaks/50)) // one frame
 	c.EndSpeech()
 	select {
 	case f := <-c.Frames():
@@ -142,6 +146,9 @@ func TestAssistantAnswersAndTalks(t *testing.T) {
 	wav, err := os.ReadFile(filepath.Join(recDir, c.Recording))
 	if err != nil || len(wav) < 44+16000 || string(wav[:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
 		t.Fatalf("recording %q: %d bytes, %v", c.Recording, len(wav), err)
+	}
+	if rate := binary.LittleEndian.Uint32(wav[24:]); rate != 8000 || ai.rates.Load() != (AssistantRates{8000, 8000}) {
+		t.Fatalf("the recording says %d Hz, the assistant was told %v", rate, ai.rates.Load())
 	}
 	// Both sides are in it, alone or mixed: 0x1122 is the assistant, 0x0800
 	// the caller.

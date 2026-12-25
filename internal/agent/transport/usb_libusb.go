@@ -286,6 +286,7 @@ func (p *usbPort) Write(b []byte) (int, error) {
 
 func (p *usbPort) Close() error {
 	p.closeOnce.Do(func() {
+		closeBorrowers(p) // handoff: the host voice QMI port on this handle, see qmi.go
 		p.closed.Store(true)
 		// Wait for in-flight transfers; reads give up within usbReadTimeoutMS.
 		p.readMu.Lock()

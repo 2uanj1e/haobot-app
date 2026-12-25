@@ -40,7 +40,7 @@ else
 fi
 xcodebuild -project Handoff.xcodeproj -scheme Handoff -configuration "$configuration" \
 	-destination 'generic/platform=iOS' -allowProvisioningUpdates \
-	-derivedDataPath "$derived_data" build "$@"
+	-derivedDataPath "$derived_data" build $(dev/version.sh) "$@"
 
 devices=$(xcrun devicectl list devices --filter "$filter" \
 	--hide-default-columns --columns 'CoreDevice ID' --hide-headers)

@@ -43,20 +43,25 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         let id: UUID
         let name: String
         var started = false
+        var startHeld = false
         var connectedAt: Date?
+        var held = false
+        var holdRequest: UUID?
+        var obsoleteHolds: Set<UUID> = []
         var muted = false
         var muteRequest: UUID?
         var obsoleteMutes: Set<UUID> = []
         let start = SystemCallStart()
     }
-    /// The call the app and the system share once it is started or answered.
-    private var call: Call?
+    /// Calls the app and the system share once started or answered (up to 2).
+    private var calls: [UUID: Call] = [:]
     /// Incoming calls the system shows and still rings.
     private var ringing: Set<UUID> = []
-    /// An answer or decline on the system's screen, waiting for the live status to show the call.
+    /// Answers or declines on the system's screen, waiting for live status.
     private enum Action { case answer, decline }
-    private var pending: (id: UUID, action: Action)?
-    private var pendingTimer: Task<Void, Never>?
+    private var pending: [UUID: Action] = [:]
+    private var pendingHoldCurrent: [UUID: Bool] = [:]
+    private var pendingTimers: [UUID: Task<Void, Never>] = [:]
     private var expiry: Task<Void, Never>?
     private var expiryDate: Date?
     private var background = UIBackgroundTaskIdentifier.invalid
@@ -64,17 +69,31 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
     private var pushedSound: String?
     /// Focus or a block list kept the system from ringing the last call: the app doesn't ring it either.
     private(set) var refusedQuietly = false
+    /// Whether CallKit currently holds an activated audio session.
+    private var audioActivated = false
+
+    private func shortID(_ id: UUID) -> String {
+        String(id.uuidString.prefix(4))
+    }
+
+    private func trace(_ message: String, error: Bool = false) {
+        if error {
+            Self.log.error("\(message, privacy: .public)")
+        } else {
+            Self.log.notice("\(message, privacy: .public)")
+        }
+    }
 
     /// A call ringing on the system's screen, or answered or declined there
     /// and not yet sent home, needs live status even in the background.
     /// Calls under way keep it by their phase.
-    var holdsCall: Bool { !ringing.isEmpty || pending != nil }
+    var holdsCall: Bool { !ringing.isEmpty || !pending.isEmpty }
 
     init(names: NameBook) {
         self.names = names
         let config = CXProviderConfiguration()
         config.supportsVideo = false
-        config.maximumCallGroups = 1
+        config.maximumCallGroups = 2
         config.maximumCallsPerCallGroup = 1
         config.includesCallsInRecents = true
         config.supportedHandleTypes = [.phoneNumber]
@@ -109,8 +128,9 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
     func detach() {
         for id in ringing { provider.reportCall(with: id, endedAt: Date(), reason: .failed) }
         ringing.removeAll()
-        if let call { end(call.id, reason: .failed) }
+        for id in Array(calls.keys) { end(id, reason: .failed) }
         dropPending()
+        audioActivated = false
         center = nil
         voice = nil
         settle(notify: false)
@@ -138,8 +158,14 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         }
         let commands = center.systemCalls.pushed(pushed, now: Date())
         // Naming a call reported from an unreadable push is only an update.
-        if !commands.reportsCall, let current = center.systemCalls.currentID {
-            if ringing.contains(current) || call?.id == current && call?.started == true {
+        let matched: UUID? = {
+            if case let .call(push) = pushed {
+                return center.systemCalls.systemID(cardID: push.cardID, recordID: push.recordID)
+            }
+            return center.systemCalls.currentID
+        }()
+        if !commands.reportsCall, let current = matched {
+            if ringing.contains(current) || calls[current]?.started == true {
                 // Already on the system's screen. Reporting it again is refused as a
                 // duplicate, and that still counts as reporting this push.
                 report(current, number: number, name: name, again: true)
@@ -158,10 +184,16 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         update.localizedCallerName = number.isEmpty ? name : names.name(number, server: name)
         update.hasVideo = false
         update.supportsDTMF = true
-        update.supportsHolding = false
+        update.supportsHolding = true
         update.supportsGrouping = false
         update.supportsUngrouping = false
         return update
+    }
+
+    private func observerSummary() -> String {
+        let obs = controller.callObserver.calls
+        let items = obs.map { "o:\($0.isOutgoing ? 1 : 0)/c:\($0.hasConnected ? 1 : 0)/h:\($0.isOnHold ? 1 : 0)/e:\($0.hasEnded ? 1 : 0)" }
+        return "count=\(obs.count)[\(items.joined(separator: ","))]"
     }
 
     private func report(_ id: UUID, number: String, name: String, again: Bool = false) {
@@ -170,6 +202,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
             ringing.insert(id)
             refusedQuietly = false
         }
+        trace("report incoming id=\(shortID(id)) again=\(again) calls=\(calls.count) ringing=\(ringing.count) observer=\(observerSummary())")
         #if targetEnvironment(simulator)
         // The simulator has no incoming-call screen: iOS ends every call reported
         // to it two seconds later, which would read as a decline. There the app
@@ -193,7 +226,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
             return
         }
         guard !again, code != .callUUIDAlreadyExists else { return }
-        Self.log.error("incoming refused domain=\(failure.domain, privacy: .public) code=\(failure.code)")
+        trace("incoming refused id=\(shortID(id)) domain=\(failure.domain) code=\(failure.code)", error: true)
         guard ringing.remove(id) != nil else { return }
         refusedQuietly = code == .filteredByDoNotDisturb || code == .filteredByBlockList
         dropPending(id)
@@ -204,6 +237,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
     /// The push's ringtone, else the owner's setting. A sound missing from the
     /// app leaves the iPhone's own ringtone.
     private func useRingtone(_ pushed: String?) {
+        guard calls.isEmpty else { return }
         let setting = pushed ?? UserDefaults.standard.string(forKey: Self.ringtoneKey) ?? ""
         let file = Ringtone.callFile(setting).flatMap { Bundle.main.url(forResource: $0, withExtension: nil) != nil ? $0 : nil }
         let config = provider.configuration
@@ -220,6 +254,96 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
             return true
         } catch {
             Self.log.error("decline request refused code=\((error as NSError).code)")
+            return false
+        }
+    }
+
+    func requestAnswer(_ id: UUID, holdCurrent: Bool = true) async -> Bool {
+        guard ringing.contains(id) else { return false }
+        pendingHoldCurrent[id] = holdCurrent
+        do {
+            try await controller.request(CXTransaction(action: CXAnswerCallAction(call: id)))
+            return true
+        } catch {
+            pendingHoldCurrent.removeValue(forKey: id)
+            Self.log.error("answer request refused code=\((error as NSError).code)")
+            return false
+        }
+    }
+
+    func requestHoldAndAccept(activeID: UUID, waitingID: UUID) async -> Bool {
+        guard ringing.contains(waitingID), calls[activeID]?.started == true else { return false }
+        let holdAction = CXSetHeldCallAction(call: activeID, onHold: true)
+        registerHoldRequest(holdAction.uuid, callID: activeID)
+        let tx = CXTransaction(actions: [
+            holdAction,
+            CXAnswerCallAction(call: waitingID),
+        ])
+        do {
+            try await controller.request(tx)
+            return true
+        } catch {
+            clearHoldRequest(holdAction.uuid, callID: activeID)
+            trace("hold+accept refused active=\(shortID(activeID)) waiting=\(shortID(waitingID)) code=\((error as NSError).code)", error: true)
+        }
+        guard calls[activeID]?.started == true, ringing.contains(waitingID) else { return false }
+        trace("hold+accept fallback sequential active=\(shortID(activeID)) waiting=\(shortID(waitingID))")
+        let seqHold = CXSetHeldCallAction(call: activeID, onHold: true)
+        registerHoldRequest(seqHold.uuid, callID: activeID)
+        do {
+            try await controller.request(CXTransaction(action: seqHold))
+        } catch {
+            clearHoldRequest(seqHold.uuid, callID: activeID)
+            trace("hold+accept sequential hold refused active=\(shortID(activeID)) code=\((error as NSError).code)", error: true)
+            return false
+        }
+        guard ringing.contains(waitingID) else { return false }
+        do {
+            try await controller.request(CXTransaction(action: CXAnswerCallAction(call: waitingID)))
+            return true
+        } catch {
+            trace("hold+accept sequential answer refused waiting=\(shortID(waitingID)) code=\((error as NSError).code)", error: true)
+            return false
+        }
+    }
+
+    func requestEndAndAccept(activeID: UUID, waitingID: UUID) async -> Bool {
+        guard ringing.contains(waitingID), calls[activeID]?.started == true else { return false }
+        let tx = CXTransaction(actions: [
+            CXEndCallAction(call: activeID),
+            CXAnswerCallAction(call: waitingID),
+        ])
+        do {
+            try await controller.request(tx)
+            return true
+        } catch {
+            trace("end+accept refused active=\(shortID(activeID)) waiting=\(shortID(waitingID)) code=\((error as NSError).code)", error: true)
+        }
+        guard calls[activeID]?.started == true, ringing.contains(waitingID) else { return false }
+        trace("end+accept fallback sequential active=\(shortID(activeID)) waiting=\(shortID(waitingID))")
+        do {
+            try await controller.request(CXTransaction(action: CXEndCallAction(call: activeID)))
+        } catch {
+            trace("end+accept sequential end refused active=\(shortID(activeID)) code=\((error as NSError).code)", error: true)
+            return false
+        }
+        guard ringing.contains(waitingID) else { return false }
+        do {
+            try await controller.request(CXTransaction(action: CXAnswerCallAction(call: waitingID)))
+            return true
+        } catch {
+            trace("end+accept sequential answer refused waiting=\(shortID(waitingID)) code=\((error as NSError).code)", error: true)
+            return false
+        }
+    }
+
+    func requestEnd(id: UUID) async -> Bool {
+        guard calls[id]?.started == true else { return false }
+        do {
+            try await controller.request(CXTransaction(action: CXEndCallAction(call: id)))
+            return true
+        } catch {
+            Self.log.error("end request refused code=\((error as NSError).code)")
             return false
         }
     }
@@ -245,7 +369,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
 
     /// Home could not answer: the system's call ends and the app rings it as in phase 3.
     private func answerFailed(_ id: UUID) {
-        if call?.id == id { end(id, reason: .failed) }
+        if calls[id] != nil { end(id, reason: .failed) }
         center?.systemCalls.reportFailed(id)
         settle()
     }
@@ -260,7 +384,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         let microphone = host?.microphoneAllowed == true
         do {
             guard microphone else { throw APIError.rejected("没有麦克风权限") }
-            try voice.prepareSystemCall()
+            if !audioActivated { try voice.prepareSystemCall() }
         } catch {
             Self.log.error("system answer failed before reaching home microphone=\(microphone)")
             action.fail()
@@ -270,71 +394,119 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
             if !microphone { host?.microphoneMissing() }
             return
         }
-        call = Call(id: id, name: "", started: true)
+        let entry = Call(id: id, name: "", started: true)
+        calls[id] = entry
         action.fulfill()
-        call?.start.accept()
+        let update = CXCallUpdate()
+        update.supportsHolding = true
+        update.supportsDTMF = true
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        provider.reportCall(with: id, updated: update)
+        trace("perform answer id=\(shortID(id)) calls=\(calls.count) ringing=\(ringing.count) audioActivated=\(audioActivated) observer=\(observerSummary())")
+        entry.start.accept()
+        if audioActivated { entry.start.activate() }
         host?.systemAnswering()
         wait(id, .answer)
     }
 
     private func wait(_ id: UUID, _ action: Action) {
-        pending = (id, action)
-        pendingTimer?.cancel()
-        pendingTimer = Task { [weak self] in
+        pending[id] = action
+        pendingTimers[id]?.cancel()
+        pendingTimers[id] = Task { [weak self] in
             do { try await Task.sleep(for: Self.pendingLimit) } catch { return }
-            guard let self, let pending = self.pending, pending.id == id else { return }
-            Self.log.notice("no live status for a system \(pending.action == .answer ? "answer" : "decline", privacy: .public)")
-            self.dropPending()
-            if pending.action == .answer { self.answerFailed(id) } else { self.settle() }
+            guard let self, let pendingAction = self.pending[id] else { return }
+            Self.log.notice("no live status for a system \(pendingAction == .answer ? "answer" : "decline", privacy: .public)")
+            self.dropPending(id)
+            if pendingAction == .answer { self.answerFailed(id) } else { self.settle() }
         }
         resumePending()
         settle()
     }
 
     private func dropPending(_ id: UUID? = nil) {
-        guard let pending, id == nil || pending.id == id else { return }
-        self.pending = nil
-        pendingTimer?.cancel()
-        pendingTimer = nil
+        if let id {
+            pending.removeValue(forKey: id)
+            pendingHoldCurrent.removeValue(forKey: id)
+            pendingTimers.removeValue(forKey: id)?.cancel()
+            return
+        }
+        pending.removeAll()
+        pendingHoldCurrent.removeAll()
+        for timer in pendingTimers.values { timer.cancel() }
+        pendingTimers.removeAll()
     }
 
     /// Sends an answer or decline from the system's screen home once the live
     /// status shows that call ringing. A push can wake the app well before that.
     private func resumePending() {
-        guard let pending, let center else { return }
-        guard center.systemCalls.currentID == pending.id else {
-            dropPending()
-            if call?.id == pending.id { end(pending.id, reason: .failed) }
-            return
-        }
-        guard case .ringing = center.phase else { return }
-        dropPending()
-        switch pending.action {
-        case .answer:
-            let id = pending.id
-            let task = center.beginAnswer { [weak self] in
-                guard let self else { throw CancellationError() }
-                try await self.waitForStart()
+        guard let center else { return }
+        for (id, action) in Array(pending) {
+            let isWaiting: Bool = {
+                guard let waiting = center.waitingCall else { return false }
+                return center.systemCalls.systemID(cardID: waiting.cardID, recordID: waiting.call.recordId) == id
+            }()
+            let isPrimaryRinging: Bool = {
+                guard case let .ringing(cardID, call, _, _) = center.phase else { return false }
+                if let key = center.systemCalls.callKey(for: id) {
+                    return key.cardID == cardID && key.recordID == call.recordId
+                }
+                return center.systemCalls.ringingID == id
+            }()
+            guard isWaiting || isPrimaryRinging else {
+                if center.systemCalls.callKey(for: id) == nil && center.systemCalls.currentID != id {
+                    dropPending(id)
+                    if calls[id] != nil { end(id, reason: .failed) }
+                }
+                continue
             }
-            guard let task else {
-                answerFailed(id)
-                return
-            }
-            Task { [weak self] in
-                await task.value
-                // Home refused the answer and the call still rings there.
-                guard let self, self.center === center, case .ringing = center.phase,
-                      center.systemCalls.currentID == id else { return }
-                self.answerFailed(id)
-            }
-        case .decline:
-            // The declined call no longer holds background time for the app.
-            // Hold some until home has heard, or iOS may suspend the app with
-            // the request unsent and home keeps ringing.
-            let awake = BackgroundTime(name: "system-decline")
-            Task {
-                await center.decline()
-                awake.end()
+            let hold = pendingHoldCurrent.removeValue(forKey: id) ?? true
+            dropPending(id)
+            switch action {
+            case .answer:
+                let task: Task<Void, Never>?
+                if isWaiting {
+                    task = center.beginAnswerWaiting(holdCurrent: hold) { [weak self] in
+                        guard let self else { throw CancellationError() }
+                        try await self.waitForStart(id)
+                    }
+                } else {
+                    task = center.beginAnswer { [weak self] in
+                        guard let self else { throw CancellationError() }
+                        try await self.waitForStart(id)
+                    }
+                }
+                guard let task else {
+                    answerFailed(id)
+                    continue
+                }
+                Task { [weak self] in
+                    await task.value
+                    // Home refused the answer and the call still rings there.
+                    guard let self, self.center === center else { return }
+                    let stillRinging: Bool = {
+                        if let waiting = center.waitingCall,
+                           center.systemCalls.systemID(cardID: waiting.cardID, recordID: waiting.call.recordId) == id {
+                            return true
+                        }
+                        if case let .ringing(cardID, call, _, _) = center.phase,
+                           center.systemCalls.systemID(cardID: cardID, recordID: call.recordId) == id {
+                            return true
+                        }
+                        return false
+                    }()
+                    if stillRinging { self.answerFailed(id) }
+                }
+            case .decline:
+                // The declined call no longer holds background time for the app.
+                // Hold some until home has heard, or iOS may suspend the app with
+                // the request unsent and home keeps ringing.
+                let awake = BackgroundTime(name: "system-decline")
+                Task {
+                    if isWaiting { await center.declineWaiting() }
+                    else { await center.decline() }
+                    awake.end()
+                }
             }
         }
     }
@@ -383,7 +555,29 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
     // MARK: Commands
 
     func apply(_ commands: [SystemCallCommand]) {
+        var holdsFirst: [(UUID, Bool)] = []
+        var holdsForStarting: [UUID] = []
+        var unholdsAfter: [(UUID, Bool)] = []
+        var rest: [SystemCallCommand] = []
         for command in commands {
+            switch command {
+            case let .setHeld(id, true):
+                if calls[id]?.started == true {
+                    holdsFirst.append((id, true))
+                } else {
+                    holdsForStarting.append(id)
+                }
+            case let .setHeld(id, false):
+                unholdsAfter.append((id, false))
+            default:
+                rest.append(command)
+            }
+        }
+        // Dispatch holds before any start/unhold commands so CallKit frees the active leg first.
+        if !holdsFirst.isEmpty {
+            syncHolds(holdsFirst)
+        }
+        for command in rest {
             switch command {
             case let .incoming(id, number, name):
                 report(id, number: number, name: name)
@@ -395,7 +589,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
                 // Even a call answered in the app after the system refused it is
                 // registered as a start. The provider never initiates a second
                 // dial or answer at the gateway.
-                call = Call(id: id, name: names.name(number, server: name))
+                calls[id] = Call(id: id, name: names.name(number, server: name))
                 #if targetEnvironment(simulator)
                 // With the voip background mode the simulator tries to open a
                 // system call screen it doesn't have, then ends the call. Calls the
@@ -408,16 +602,18 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
                     guard let error else { return }
                     let code = (error as NSError).code
                     Task { @MainActor in
-                        Self.log.error("start refused code=\(code)")
+                        self?.trace("start refused id=\(self?.shortID(id) ?? "?") code=\(code)", error: true)
                         self?.failed(id)
                     }
                 }
                 #endif
             case let .connected(id):
-                guard call?.id == id else { continue }
+                guard calls[id] != nil else { continue }
                 let date = Date()
-                call?.connectedAt = date
-                if call?.started == true { provider.reportOutgoingCall(with: id, connectedAt: date) }
+                calls[id]?.connectedAt = date
+                if calls[id]?.started == true { provider.reportOutgoingCall(with: id, connectedAt: date) }
+            case .setHeld:
+                break
             case let .end(id, reason):
                 // CXCallEndedReason has no local case. The gateway is already
                 // done here, so don't submit a second hangup transaction.
@@ -434,111 +630,163 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
                 }
             }
         }
+        var lateHolds: [(UUID, Bool)] = []
+        for id in holdsForStarting {
+            if let entry = calls[id] {
+                if entry.started {
+                    lateHolds.append((id, true))
+                } else {
+                    calls[id]?.startHeld = true
+                }
+            }
+        }
+        if !lateHolds.isEmpty {
+            syncHolds(lateHolds)
+        }
+        if !unholdsAfter.isEmpty {
+            syncHolds(unholdsAfter)
+        }
         syncMute()
         resumePending()
         settle()
     }
 
     // Keep the decision even when CallKit refuses before permission returns.
-    func waitForStart() async throws {
-        guard let call, let center else { throw CancellationError() }
-        try await center.prepareAudio(using: call.start) {
+    func waitForStart(_ targetID: UUID? = nil) async throws {
+        guard let center else { throw CancellationError() }
+        let entry: Call? = targetID.flatMap { calls[$0] } ?? calls.values.first { $0.start.route == nil } ?? calls.values.first
+        guard let entry else { throw CancellationError() }
+        try await center.prepareAudio(using: entry.start) {
             // Retire a call that never activated system audio. SystemCalls
             // retains the UUID until end, so .active cannot submit another start.
-            Self.log.notice("call fell back to app audio started=\(self.call?.started == true)")
-            self.end(call.id, reason: .failed)
+            self.trace("waitForStart fallback id=\(self.shortID(entry.id)) started=\(self.calls[entry.id]?.started == true)")
+            self.end(entry.id, reason: .failed)
         }
-        guard call.start.route == .app || owns(call.id) else { throw CancellationError() }
+        guard entry.start.route == .app || owns(entry.id) else { throw CancellationError() }
     }
 
     private func owns(_ id: UUID) -> Bool {
-        guard call?.id == id, call?.start.route != .app else { return false }
-        switch center?.phase {
-        case .connecting, .active: return true
-        default: return false
-        }
+        guard let entry = calls[id], entry.start.route != .app else { return false }
+        return center?.systemCalls.contains(id) == true
     }
 
     private func end(_ id: UUID, reason: CXCallEndedReason) {
-        guard let call, call.id == id else { return }
-        self.call = nil
-        call.start.cancel()
-        voice?.didDeactivate()
-        if call.started { provider.reportCall(with: id, endedAt: Date(), reason: reason) }
+        guard let entry = calls.removeValue(forKey: id) else { return }
+        entry.start.cancel()
+        if calls.isEmpty {
+            audioActivated = false
+            voice?.didDeactivate()
+        }
+        if entry.started { provider.reportCall(with: id, endedAt: Date(), reason: reason) }
     }
 
     private func failed(_ id: UUID) {
-        guard let call, call.id == id else { return }
-        call.start.refuse()
+        guard let entry = calls[id] else { return }
+        entry.start.refuse()
     }
 
     func providerDidReset(_ provider: CXProvider) {
+        trace("providerDidReset calls=\(calls.count) ringing=\(ringing.count) pending=\(pending.count)")
         let lost = ringing
         ringing.removeAll()
         for id in lost { center?.systemCalls.reportFailed(id) }
-        if let pending, pending.action == .answer { center?.systemCalls.reportFailed(pending.id) }
+        for (id, action) in pending where action == .answer { center?.systemCalls.reportFailed(id) }
         dropPending()
+        audioActivated = false
         defer { settle() }
-        guard let call else { return }
-        guard call.start.providerReset() else {
-            self.call?.started = false
-            return
+        let existing = Array(calls.values)
+        guard !existing.isEmpty else { return }
+        var toEnd: [UUID] = []
+        for entry in existing {
+            guard entry.start.providerReset() else {
+                calls[entry.id]?.started = false
+                continue
+            }
+            entry.start.cancel()
+            calls.removeValue(forKey: entry.id)
+            toEnd.append(entry.id)
         }
-        call.start.cancel()
-        self.call = nil
-        voice?.didDeactivate()
-        if let center { Task { await center.providerReset(call.id) } }
+        if calls.isEmpty { voice?.didDeactivate() }
+        if let center {
+            for id in toEnd { Task { await center.providerReset(id) } }
+        }
     }
 
     func provider(_ provider: CXProvider, timedOutPerforming action: CXAction) {
         if let start = action as? CXStartCallAction { failed(start.callUUID) }
-        if let mute = action as? CXSetMutedCallAction { rejectMute(mute.uuid) }
+        if let mute = action as? CXSetMutedCallAction { rejectMute(mute.uuid, callID: mute.callUUID) }
+        if let hold = action as? CXSetHeldCallAction { clearHoldRequest(hold.uuid, callID: hold.callUUID) }
     }
 
     func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
         let id = action.callUUID
-        guard let call, let voice, owns(id), !call.started else { action.fail(); return }
-        do { try voice.prepareSystemCall() }
+        guard let entry = calls[id], let voice, owns(id), !entry.started else { action.fail(); return }
+        do { if !audioActivated { try voice.prepareSystemCall() } }
         catch {
             action.fail()
             failed(id)
             return
         }
-        self.call?.started = true
+        calls[id]?.started = true
         action.fulfill()
-        call.start.accept()
+        trace("perform start id=\(shortID(id)) calls=\(calls.count) audioActivated=\(audioActivated) startHeld=\(calls[id]?.startHeld == true) observer=\(observerSummary())")
+        entry.start.accept()
+        if audioActivated { entry.start.activate() }
         let update = CXCallUpdate()
-        update.localizedCallerName = call.name
+        update.localizedCallerName = entry.name
         update.supportsDTMF = true
-        update.supportsHolding = false
+        update.supportsHolding = true
         update.supportsGrouping = false
         update.supportsUngrouping = false
         provider.reportCall(with: id, updated: update)
-        provider.reportOutgoingCall(with: id, startedConnectingAt: call.connectedAt)
+        provider.reportOutgoingCall(with: id, startedConnectingAt: entry.connectedAt)
         // Taking over from the assistant can produce start + connected in one update.
-        if let date = call.connectedAt { provider.reportOutgoingCall(with: id, connectedAt: date) }
+        if let date = entry.connectedAt { provider.reportOutgoingCall(with: id, connectedAt: date) }
+        if calls[id]?.startHeld == true {
+            calls[id]?.startHeld = false
+            syncHolds([(id, true)])
+        }
         syncMute()
     }
 
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         let id = action.callUUID
+        trace("perform end id=\(shortID(id)) calls=\(calls.count) ringing=\(ringing.count) isRinging=\(ringing.contains(id)) observer=\(observerSummary())")
         if ringing.remove(id) != nil {
             // Declined on the system's screen. Home hands it to the AI or hangs up.
             action.fulfill()
             if center?.systemCalls.systemDeclined(id) == true { wait(id, .decline) } else { settle() }
             return
         }
-        if let pending, pending.id == id, pending.action == .answer, let call, call.id == id {
+        if pending[id] == .answer, let entry = calls.removeValue(forKey: id) {
             // Hung up before the answer reached home: decline it there instead.
-            self.call = nil
-            call.start.cancel()
-            voice?.didDeactivate()
+            entry.start.cancel()
+            if calls.isEmpty {
+                audioActivated = false
+                voice?.didDeactivate()
+            }
             action.fulfill()
             wait(id, .decline)
             return
         }
-        guard let center, owns(id) else { action.fail(); return }
-        let result = center.endCall()
+        guard let center, let entry = calls[id], entry.start.route != .app else { action.fail(); return }
+        let result: Task<Bool, Never>
+        if let key = center.systemCalls.callKey(for: id),
+           let live = center.liveCall(cardID: key.cardID, recordID: key.recordID) {
+            result = center.endCall(cardID: key.cardID, generation: live.generation)
+        } else if center.systemCalls.contains(id) && center.systemCalls.callKey(for: id) == nil {
+            result = center.endCall()
+        } else {
+            trace("perform end stale id=\(shortID(id)) ignored")
+            calls.removeValue(forKey: id)
+            entry.start.cancel()
+            if calls.isEmpty {
+                audioActivated = false
+                voice?.didDeactivate()
+            }
+            action.fulfill()
+            return
+        }
         Task {
             let success = await result.value
             guard !action.isComplete else { return }
@@ -546,49 +794,158 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         }
     }
 
-    private func rejectMute(_ request: UUID) {
-        guard call?.muteRequest == request else { return }
-        call?.muteRequest = nil
-        call?.obsoleteMutes.insert(request)
+    private func clearHoldRequest(_ request: UUID, callID: UUID) {
+        guard calls[callID]?.holdRequest == request else { return }
+        calls[callID]?.holdRequest = nil
+        calls[callID]?.obsoleteHolds.insert(request)
+    }
+
+    /// Syncs one or more hold transitions to CallKit with holds always preceding
+    /// unholds. Bundled swaps run in a single transaction first and fall back to
+    /// strict sequential hold-then-unhold if CallKit refuses the combined transaction.
+    private func syncHolds(_ raw: [(UUID, Bool)]) {
+        let ordered = raw.filter { $0.1 } + raw.filter { !$0.1 }
+        var actions: [CXSetHeldCallAction] = []
+        for (id, onHold) in ordered {
+            guard let entry = calls[id], entry.started else { continue }
+            if entry.held == onHold {
+                center?.systemCalls.systemHeld(id, onHold: onHold)
+                if !onHold && audioActivated { voice?.ensureSystemActive() }
+                continue
+            }
+            let action = CXSetHeldCallAction(call: id, onHold: onHold)
+            registerHoldRequest(action.uuid, callID: id)
+            actions.append(action)
+        }
+        guard !actions.isEmpty else { return }
+        let submitted = actions.map { (uuid: $0.uuid, callID: $0.callUUID) }
+        let hasUnhold = actions.contains { !$0.isOnHold }
+        let tx = CXTransaction(actions: actions)
+        controller.request(tx) { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                if let error {
+                    self.trace("syncHolds refused count=\(submitted.count) code=\((error as NSError).code)", error: true)
+                    for item in submitted {
+                        self.clearHoldRequest(item.uuid, callID: item.callID)
+                    }
+                    // If a combined [hold, unhold] transaction was refused, apply sequentially
+                    // (hold first, await completion, then unhold) so CallKit never rejects unhold.
+                    if submitted.count > 1 {
+                        await self.syncHoldsSequentially(ordered)
+                    }
+                } else if hasUnhold && self.audioActivated {
+                    self.voice?.ensureSystemActive()
+                }
+            }
+        }
+    }
+
+    private func registerHoldRequest(_ request: UUID, callID: UUID) {
+        calls[callID]?.holdRequest = request
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            self?.clearHoldRequest(request, callID: callID)
+        }
+    }
+
+    private func syncHoldsSequentially(_ ordered: [(UUID, Bool)]) async {
+        for (id, onHold) in ordered {
+            guard let entry = calls[id], entry.started, entry.held != onHold else { continue }
+            let action = CXSetHeldCallAction(call: id, onHold: onHold)
+            registerHoldRequest(action.uuid, callID: id)
+            do {
+                try await controller.request(CXTransaction(action: action))
+                if !onHold && audioActivated { voice?.ensureSystemActive() }
+            } catch {
+                trace("syncHold sequential refused id=\(shortID(id)) onHold=\(onHold) code=\((error as NSError).code)", error: true)
+                clearHoldRequest(action.uuid, callID: id)
+            }
+        }
+    }
+
+    private func hasPendingAnswer(excluding id: UUID) -> Bool {
+        provider.pendingTransactions.contains { tx in
+            tx.actions.contains { ($0 as? CXAnswerCallAction).map { $0.callUUID != id } ?? false }
+        }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
+        let id = action.callUUID
+        guard let center, owns(id) else { action.fail(); return }
+        guard calls[id]?.obsoleteHolds.contains(action.uuid) != true else { action.fail(); return }
+        let external = calls[id]?.holdRequest != action.uuid
+        if external, let previous = calls[id]?.holdRequest { calls[id]?.obsoleteHolds.insert(previous) }
+        calls[id]?.holdRequest = nil
+        calls[id]?.held = action.isOnHold
+        center.systemCalls.systemHeld(id, onHold: action.isOnHold)
+        let pairedWithAnswer = action.isOnHold && hasPendingAnswer(excluding: id)
+        action.fulfill()
+        trace("perform setHeld id=\(shortID(id)) onHold=\(action.isOnHold) external=\(external) paired=\(pairedWithAnswer) calls=\(calls.count) observer=\(observerSummary())")
+        if !action.isOnHold && audioActivated {
+            voice?.ensureSystemActive()
+        }
+        if pairedWithAnswer {
+            return
+        }
+        guard external, let key = center.systemCalls.callKey(for: id),
+              let live = center.liveCall(cardID: key.cardID, recordID: key.recordID) else { return }
+        if (live.state == "held") != action.isOnHold {
+            _ = center.setHeld(action.isOnHold, cardID: key.cardID, generation: live.generation)
+        }
+    }
+
+    private func activeCallID() -> UUID? {
+        calls.values.first { $0.start.route == .system && !$0.held }?.id
+            ?? calls.values.first { $0.start.route == .system }?.id
+    }
+
+    private func rejectMute(_ request: UUID, callID: UUID) {
+        guard calls[callID]?.muteRequest == request else { return }
+        calls[callID]?.muteRequest = nil
+        calls[callID]?.obsoleteMutes.insert(request)
         center?.rejectSystemMute()
     }
 
     private func syncMute() {
-        guard let center, let call, call.start.route == .system, call.muteRequest == nil else { return }
-        if call.muted == center.requestedMute {
-            if center.muted != call.muted { center.confirmSystemMute(call.muted) }
+        guard let center, let id = activeCallID(), let entry = calls[id],
+              entry.start.route == .system, entry.muteRequest == nil else { return }
+        if entry.muted == center.requestedMute {
+            if center.muted != entry.muted { center.confirmSystemMute(entry.muted) }
             return
         }
-        let action = CXSetMutedCallAction(call: call.id, muted: center.requestedMute)
+        let action = CXSetMutedCallAction(call: id, muted: center.requestedMute)
         let request = action.uuid
-        self.call?.muteRequest = request
+        calls[id]?.muteRequest = request
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            self?.rejectMute(request)
+            self?.rejectMute(request, callID: id)
         }
         controller.request(CXTransaction(action: action)) { [weak self] error in
             if error != nil {
                 Task { @MainActor in
-                    self?.rejectMute(request)
+                    self?.rejectMute(request, callID: id)
                 }
             }
         }
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
-        guard let center, owns(action.callUUID) else { action.fail(); return }
-        guard call?.obsoleteMutes.contains(action.uuid) != true else { action.fail(); return }
-        let external = call?.muteRequest != action.uuid
-        if external, let previous = call?.muteRequest { call?.obsoleteMutes.insert(previous) }
-        call?.muteRequest = nil
-        call?.muted = action.isMuted
+        let id = action.callUUID
+        guard let center, owns(id) else { action.fail(); return }
+        guard calls[id]?.obsoleteMutes.contains(action.uuid) != true else { action.fail(); return }
+        let external = calls[id]?.muteRequest != action.uuid
+        if external, let previous = calls[id]?.muteRequest { calls[id]?.obsoleteMutes.insert(previous) }
+        calls[id]?.muteRequest = nil
+        calls[id]?.muted = action.isMuted
         center.confirmSystemMute(action.isMuted, external: external)
         action.fulfill()
         syncMute()
     }
 
     func provider(_ provider: CXProvider, perform action: CXPlayDTMFCallAction) {
-        guard let center, owns(action.callUUID), !action.digits.isEmpty,
+        guard let center, owns(action.callUUID), calls[action.callUUID]?.held != true,
+              !action.digits.isEmpty,
               action.digits.allSatisfy({ "0123456789*#".contains($0) }) else { action.fail(); return }
         let result = center.sendDigits(action.digits)
         Task {
@@ -601,15 +958,23 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
     // An answered call activates audio before home has answered, while the
     // app still shows it ringing. Only a fallback to app audio ignores it.
     func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
-        guard let call, call.started, call.start.route != .app else { return }
-        call.start.activate()
-        guard call.start.route == .system else { return }
+        audioActivated = true
+        trace("didActivate calls=\(calls.count) observer=\(observerSummary())")
+        var systemReady = false
+        for id in Array(calls.keys) {
+            guard let entry = calls[id], entry.started, entry.start.route != .app else { continue }
+            entry.start.activate()
+            if entry.start.route == .system { systemReady = true }
+        }
+        guard systemReady else { return }
         voice?.didActivate()
         syncMute()
     }
 
     func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
-        guard call?.start.route == .system else { return }
+        audioActivated = false
+        trace("didDeactivate calls=\(calls.count) observer=\(observerSummary())")
+        guard calls.values.contains(where: { $0.start.route == .system }) else { return }
         voice?.didDeactivate()
     }
 }

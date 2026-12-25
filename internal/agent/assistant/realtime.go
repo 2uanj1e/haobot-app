@@ -18,6 +18,7 @@ import (
 type conn struct {
 	ws  *websocket.Conn
 	seq atomic.Int64
+	end error // why events ended; only to be read once its channel is closed
 }
 
 func dial(ctx context.Context, endpoint, apiKey string) (*conn, error) {
@@ -109,6 +110,7 @@ func (c *conn) events(ctx context.Context) (<-chan serverEvent, <-chan error) {
 		for {
 			_, data, err := c.ws.Read(ctx)
 			if err != nil {
+				c.end = err
 				errc <- err
 				return
 			}
@@ -129,13 +131,34 @@ func (c *conn) events(ctx context.Context) (<-chan serverEvent, <-chan error) {
 // errServerGone means the connection closed: retrying on it is pointless.
 var errServerGone = errors.New("实时语音接口断开了连接")
 
+// errSilent means the server did not answer in time.
+var errSilent = errors.New("实时语音接口没有响应")
+
+// gone is errServerGone with what the server said as it closed the connection,
+// such as "Model not found".
+func (c *conn) gone() error {
+	var frame websocket.CloseError
+	if errors.As(c.end, &frame) && frame.Reason != "" {
+		return fmt.Errorf("%w：%s", errServerGone, frame.Reason)
+	}
+	return errServerGone
+}
+
+// telling is err, unless first already says more than that the server hung up.
+func telling(first, err error) error {
+	if first == nil || first == errServerGone {
+		return err
+	}
+	return first
+}
+
 // waitFor returns the first event of the given type, failing on an error
 // event.
 func waitFor(ctx context.Context, events <-chan serverEvent, kind string) (serverEvent, error) {
 	for {
 		select {
 		case <-ctx.Done():
-			return serverEvent{}, errors.New("实时语音接口没有响应")
+			return serverEvent{}, errSilent
 		case e, ok := <-events:
 			if !ok {
 				return e, errServerGone

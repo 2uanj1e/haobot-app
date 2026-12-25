@@ -3,7 +3,7 @@ import XCTest
 @MainActor extension WalkCase {
     func openRecordingConfirmation() throws {
         try tab("设置")
-        try openRow(row("AI 代接"), "assistant settings")
+        try openRow(row("通话录音"), "recording settings")
         let usage = matches(app.staticTexts, ["录音共 2 个，占用"])
         try reveal(usage, "the recording storage total")
         try shot("settings-recordings")

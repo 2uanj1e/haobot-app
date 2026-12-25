@@ -245,9 +245,9 @@ func (c *Client) token(cred Credentials) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now() // under the lock, or a token signed meanwhile looks to be from the future
 	if t, ok := c.tokens[id]; ok && !now.Before(t.issued) && now.Sub(t.issued) < tokenLifetime {
 		return t.value, nil
 	}

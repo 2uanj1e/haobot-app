@@ -10,6 +10,7 @@ import (
 	"net"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -126,6 +127,8 @@ func TestSyncStoresTextAndMMSDropsBinaryAndClearsModem(t *testing.T) {
 			0: textPDU(t, "10010", "您的话费余额为 12.34 元"),
 			1: binaryPDU(t, "1064899100000", []byte{0x30, 0xEB, 0x1F, 0xFF}, 0),
 			2: binaryPDU(t, "+8613800000000", mmsPush(), 2948),
+			3: "0006D60B911326880736F4111011719551401110117195714000", // a status report stays
+			5: "00040506",                                             // cut short
 		},
 		"SM": {4: textPDU(t, "95588", "SIM 卡里的短信")},
 	}}
@@ -167,10 +170,19 @@ func TestSyncStoresTextAndMMSDropsBinaryAndClearsModem(t *testing.T) {
 	}
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	if got := strings.Join(fake.deleted, " "); got != "ME:0 ME:1 ME:2 SM:4" {
+	if got := strings.Join(fake.deleted, " "); got != "ME:0 ME:1 ME:2 ME:5 SM:4" {
 		t.Fatalf("deleted %q", got)
 	}
 	if fake.selected != "ME" {
 		t.Fatalf("read storage left at %q, want ME", fake.selected)
+	}
+	events, err := st.RecentEvents(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(events, func(e store.Event) bool {
+		return strings.HasPrefix(e.Text, "无法解码 ME 第 5 条短信，已从模组删除：") && strings.HasSuffix(e.Text, "；原始 PDU：00040506")
+	}) {
+		t.Fatalf("events %+v", events)
 	}
 }

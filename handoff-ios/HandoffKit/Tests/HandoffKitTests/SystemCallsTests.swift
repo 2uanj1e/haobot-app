@@ -395,7 +395,7 @@ import Testing
                                                                        number: "13800001001", name: "张师傅")])
     }
 
-    // Every push must reach the system, even one it cannot keep ringing.
+    // A second incoming call rings as call waiting; a third is reported and ended at once.
     @Test func pushWhileBusy() throws {
         let system = SystemCalls()
         let call = try live(state: "active")
@@ -404,12 +404,168 @@ import Testing
             Issue.record("expected a start")
             return
         }
-        let commands = system.pushed(try push(record: 43), now: Self.start)
-        let extra = try incomingID(commands)
-        #expect(extra != current)
-        #expect(commands == [.incoming(extra, number: "13800001001", name: "张师傅"), .end(extra, reason: .unanswered)])
+        let second = systemCallID(cardID: "c1", recordID: 43)
+        let waitingCmds = system.pushed(try push(record: 43), now: Self.start)
+        #expect(waitingCmds == [.incoming(second, number: "13800001001", name: "张师傅")])
         #expect(system.currentID == current)
+        #expect(system.ringingID == second)
+        // Third incoming push while one is active and one is ringing is reported and ended.
+        let commands = system.pushed(try push(record: 44), now: Self.start)
+        let extra = try incomingID(commands)
+        #expect(extra != current && extra != second)
+        #expect(commands == [.incoming(extra, number: "13800001001", name: "张师傅"), .end(extra, reason: .unanswered)])
         #expect(system.pushed(.unreadable, now: Self.start).isEmpty)
+    }
+
+    @Test func holdAndAcceptAndSwap() throws {
+        let system = SystemCalls()
+        let call1 = try live(record: 42, state: "active")
+        let call1Held = try live(record: 42, state: "held")
+        let call2Ringing = try live(record: 43, state: "waiting", name: "李四")
+        let call2Active = try live(record: 43, state: "active", name: "李四")
+        let call2Held = try live(record: 43, state: "held", name: "李四")
+        let id1 = systemCallID(cardID: "c1", recordID: 42)
+        let id2 = systemCallID(cardID: "c1", recordID: 43)
+
+        let started = system.sync(phase: .active(cardID: "c1", call: call1), held: nil, waiting: nil)
+        #expect(started.contains { if case .start = $0 { true } else { false } })
+        let sys1 = try #require(system.systemID(cardID: "c1", recordID: 42))
+        #expect(sys1 != id1) // started call uses generated UUID
+
+        // Second call arrives as waiting
+        let waitCmds = system.sync(
+            phase: .active(cardID: "c1", call: call1),
+            held: nil,
+            waiting: CallCenter.WaitingCall(cardID: "c1", call: call2Ringing, aiAt: nil, silent: false)
+        )
+        #expect(waitCmds == [.incoming(id2, number: "13800001001", name: "李四")])
+        #expect(system.ringingID == id2)
+
+        // Hold & Accept
+        #expect(system.systemAnswered(id2))
+        let holdCmds = system.sync(
+            phase: .active(cardID: "c1", call: call2Active),
+            held: CallCenter.HeldCall(cardID: "c1", call: call1Held),
+            waiting: nil
+        )
+        #expect(holdCmds == [.setHeld(sys1, onHold: true)])
+
+        // Swap back to call 1: hold ALWAYS precedes unhold.
+        let swapCmds = system.sync(
+            phase: .active(cardID: "c1", call: call1),
+            held: CallCenter.HeldCall(cardID: "c1", call: call2Held),
+            waiting: nil
+        )
+        #expect(swapCmds == [.setHeld(id2, onHold: true), .setHeld(sys1, onHold: false)])
+
+        // Remote hangup of call 1 auto-unholds call 2
+        let resumeCmds = system.sync(phase: .active(cardID: "c1", call: call2Active), held: nil, waiting: nil)
+        #expect(resumeCmds.contains(.end(sys1, reason: .remote)))
+        #expect(resumeCmds.contains(.setHeld(id2, onHold: false)))
+    }
+
+    @Test func endAndAcceptAndDeclineWaiting() throws {
+        let system = SystemCalls()
+        let call1 = try live(record: 42, state: "active")
+        let call2Ringing = try live(record: 43, state: "waiting", name: "李四")
+        let call2Active = try live(record: 43, state: "active", name: "李四")
+        let id2 = systemCallID(cardID: "c1", recordID: 43)
+
+        _ = system.sync(phase: .active(cardID: "c1", call: call1), held: nil, waiting: nil)
+        let sys1 = try #require(system.systemID(cardID: "c1", recordID: 42))
+        _ = system.sync(
+            phase: .active(cardID: "c1", call: call1),
+            held: nil,
+            waiting: CallCenter.WaitingCall(cardID: "c1", call: call2Ringing, aiAt: nil, silent: false)
+        )
+
+        // Decline waiting leaves active call intact
+        let declineCmds = system.sync(phase: .active(cardID: "c1", call: call1), held: nil, waiting: nil)
+        #expect(declineCmds == [.end(id2, reason: .unanswered)])
+
+        // Another waiting call arrives, then End & Accept
+        let call3Ringing = try live(record: 44, state: "waiting", name: "王五")
+        let id3 = systemCallID(cardID: "c1", recordID: 44)
+        _ = system.sync(
+            phase: .active(cardID: "c1", call: call1),
+            held: nil,
+            waiting: CallCenter.WaitingCall(cardID: "c1", call: call3Ringing, aiAt: nil, silent: false)
+        )
+        #expect(system.systemAnswered(id3))
+        let endAcceptCmds = system.sync(phase: .active(cardID: "c1", call: call2Active), held: nil, waiting: nil)
+        #expect(endAcceptCmds.contains(.end(sys1, reason: .remote)))
+        #expect(system.systemID(cardID: "c1", recordID: 43) != nil)
+    }
+
+    @Test func loneHoldAndResume() throws {
+        let system = SystemCalls()
+        let active = try live(record: 42, state: "active")
+        let held = try live(record: 42, state: "held")
+        _ = system.sync(phase: .active(cardID: "c1", call: active), held: nil, waiting: nil)
+        let sys1 = try #require(system.systemID(cardID: "c1", recordID: 42))
+        #expect(system.sync(phase: .active(cardID: "c1", call: held), held: nil, waiting: nil)
+                == [.setHeld(sys1, onHold: true)])
+        #expect(system.sync(phase: .active(cardID: "c1", call: active), held: nil, waiting: nil)
+                == [.setHeld(sys1, onHold: false)])
+    }
+
+    @Test func holdAndAcceptConnectingKeepsBothCalls() throws {
+        let system = SystemCalls()
+        let call1Ringing = try live(record: 42, state: "incoming")
+        let call1Active = try live(record: 42, state: "active")
+        let call2Waiting = try live(record: 43, state: "waiting", name: "李四")
+        let id1 = systemCallID(cardID: "c1", recordID: 42)
+        let id2 = systemCallID(cardID: "c1", recordID: 43)
+
+        // Incoming Call 1 answered and connected
+        _ = system.sync(phase: .ringing(cardID: "c1", call: call1Ringing, aiAt: nil, silent: false), held: nil, waiting: nil)
+        #expect(system.systemAnswered(id1))
+        _ = system.sync(phase: .active(cardID: "c1", call: call1Active), held: nil, waiting: nil)
+
+        // Waiting Call 2 arrives and is answered on the system screen
+        let waitCmds = system.sync(
+            phase: .active(cardID: "c1", call: call1Active),
+            held: nil,
+            waiting: CallCenter.WaitingCall(cardID: "c1", call: call2Waiting, aiAt: nil, silent: false)
+        )
+        #expect(waitCmds == [.incoming(id2, number: "13800001001", name: "李四")])
+        #expect(system.systemAnswered(id2))
+
+        // While Call 2 is .connecting, Call 1 is still "active" in heldCall: keep both, emit no .end or premature .setHeld.
+        let connectingCmds = system.sync(
+            phase: .connecting(cardID: "c1", number: "13800001001"),
+            held: CallCenter.HeldCall(cardID: "c1", call: call1Active),
+            waiting: nil
+        )
+        #expect(connectingCmds.isEmpty)
+        #expect(system.systemID(cardID: "c1", recordID: 42) == id1)
+        #expect(system.systemID(cardID: "c1", recordID: 43) == id2)
+    }
+
+    @Test func switchingSuppressesHoldSync() throws {
+        let system = SystemCalls()
+        let call1 = try live(record: 42, state: "active")
+        let call1Held = try live(record: 42, state: "held")
+        let call2 = try live(record: 43, state: "active", name: "李四")
+        let call2Held = try live(record: 43, state: "held", name: "李四")
+
+        _ = system.sync(phase: .active(cardID: "c1", call: call1), held: nil, waiting: nil)
+        let sys1 = try #require(system.systemID(cardID: "c1", recordID: 42))
+        _ = system.sync(phase: .active(cardID: "c1", call: call2),
+                        held: CallCenter.HeldCall(cardID: "c1", call: call1Held), waiting: nil)
+        let sys2 = try #require(system.systemID(cardID: "c1", recordID: 43))
+
+        // While switching is in flight, intermediate snapshots must not emit .setHeld.
+        let suppressed = system.sync(phase: .active(cardID: "c1", call: call1),
+                                     held: CallCenter.HeldCall(cardID: "c1", call: call2Held),
+                                     waiting: nil, switching: true)
+        #expect(suppressed.isEmpty)
+
+        // Once switching completes, hold precedes unhold.
+        let settled = system.sync(phase: .active(cardID: "c1", call: call1),
+                                  held: CallCenter.HeldCall(cardID: "c1", call: call2Held),
+                                  waiting: nil, switching: false)
+        #expect(settled == [.setHeld(sys2, onHold: true), .setHeld(sys1, onHold: false)])
     }
 
     // Suspended right after a decline on the lock screen, the app never heard
@@ -489,5 +645,95 @@ import Testing
         let extra = try incomingID(commands)
         #expect(extra != id)
         #expect(commands == [.incoming(extra, number: "13800001001", name: "张师傅"), .end(extra, reason: .unanswered)])
+    }
+
+    @Test func holdPrecedesStartWhenActiveCallIsReplaced() throws {
+        let system = SystemCalls()
+        let call1Active = try live(record: 42, state: "active")
+        let call1Held = try live(record: 42, state: "held")
+        let call2Active = try live(record: 43, state: "active", name: "李四")
+
+        _ = system.sync(phase: .active(cardID: "c1", call: call1Active), held: nil, waiting: nil)
+        let sys1 = try #require(system.systemID(cardID: "c1", recordID: 42))
+
+        // Call 2 appears active while Call 1 simultaneously transitions to held.
+        let cmds = system.sync(
+            phase: .active(cardID: "c1", call: call2Active),
+            held: CallCenter.HeldCall(cardID: "c1", call: call1Held),
+            waiting: nil
+        )
+        let holdIdx = try #require(cmds.firstIndex { $0 == .setHeld(sys1, onHold: true) })
+        let startIdx = try #require(cmds.firstIndex { if case .start = $0 { true } else { false } })
+        #expect(holdIdx < startIdx)
+    }
+
+    @Test func heldCallNeverStartsWhileAnotherCallActive() throws {
+        let system = SystemCalls()
+        let call1Held = try live(record: 42, state: "held")
+        let call2Active = try live(record: 43, state: "active", name: "李四")
+
+        // Call 1 is missing from SystemCalls while Call 2 is active: only Call 2 may start.
+        let cmds = system.sync(
+            phase: .active(cardID: "c1", call: call2Active),
+            held: CallCenter.HeldCall(cardID: "c1", call: call1Held),
+            waiting: nil
+        )
+        let starts = cmds.filter { if case .start = $0 { true } else { false } }
+        #expect(starts.count == 1)
+        #expect(system.systemID(cardID: "c1", recordID: 43) != nil)
+        #expect(system.systemID(cardID: "c1", recordID: 42) == nil)
+    }
+
+    @Test func loneHeldCallStartsBeforeHold() throws {
+        let system = SystemCalls()
+        let call1Held = try live(record: 42, state: "held")
+
+        let cmds = system.sync(phase: .active(cardID: "c1", call: call1Held), held: nil, waiting: nil)
+        let sys1 = try #require(system.systemID(cardID: "c1", recordID: 42))
+        #expect(system.contains(sys1))
+        let startIdx = try #require(cmds.firstIndex { if case .start(sys1, _, _, _) = $0 { true } else { false } })
+        let holdIdx = try #require(cmds.firstIndex { $0 == .setHeld(sys1, onHold: true) })
+        #expect(startIdx < holdIdx)
+    }
+
+    @Test func containsTracksUUIDs() throws {
+        let system = SystemCalls()
+        let id = systemCallID(cardID: "c1", recordID: 42)
+        #expect(!system.contains(id))
+        _ = system.update(try ringing())
+        #expect(system.contains(id))
+        #expect(!system.contains(UUID()))
+        _ = system.update(.idle)
+        #expect(!system.contains(id))
+    }
+
+    @Test func refusedWaitingCallStartsFreshInConnectingWhileCall1Active() throws {
+        let system = SystemCalls()
+        let call1Active = try live(record: 42, state: "active")
+        let call2Waiting = try live(record: 43, state: "waiting", name: "老王")
+        let id2 = systemCallID(cardID: "c1", recordID: 43)
+
+        _ = system.sync(phase: .active(cardID: "c1", call: call1Active), held: nil, waiting: nil)
+        let sys1 = try #require(system.systemID(cardID: "c1", recordID: 42))
+
+        _ = system.sync(
+            phase: .active(cardID: "c1", call: call1Active),
+            held: nil,
+            waiting: CallCenter.WaitingCall(cardID: "c1", call: call2Waiting, aiAt: nil, silent: false)
+        )
+        // CallKit refuses Call 2 (e.g. Simulator or DND on device)
+        system.reportFailed(id2)
+
+        let cmds = system.sync(
+            phase: .connecting(cardID: "c1", number: "13900000004"),
+            held: CallCenter.HeldCall(cardID: "c1", call: call1Active),
+            waiting: nil
+        )
+        let holdIdx = try #require(cmds.firstIndex { $0 == .setHeld(sys1, onHold: true) })
+        let startIdx = try #require(cmds.firstIndex {
+            if case let .start(id, _, _, _) = $0 { id != sys1 } else { false }
+        })
+        #expect(holdIdx < startIdx)
+        #expect(system.systemID(cardID: "c1", recordID: 42) == sys1)
     }
 }

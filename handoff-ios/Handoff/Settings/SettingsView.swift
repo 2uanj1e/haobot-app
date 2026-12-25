@@ -2,7 +2,8 @@ import HandoffKit
 import SwiftUI
 
 enum SettingsPage: Hashable {
-    case assistant, callRules, notifications, about, ringDelay, recordings
+    case callRules, assistant, recordings, notifications, connection, advanced, about
+    case ringDelay, retention, log
     case text(AssistantTextField), limit(AssistantLimit), sound(SoundKind)
 }
 
@@ -10,7 +11,6 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
     @State private var store: SettingsStore
-    @State private var confirmingUnpair = false
     let library: Library
 
     init(api: API, library: Library) {
@@ -23,21 +23,19 @@ struct SettingsView: View {
         NavigationStack(path: $model.settingsPath) {
             List {
                 Section {
+                    link("来电处理", icon: "phone.fill", color: .green, page: .callRules)
+                        .disabled(model.callRules == nil || (model.isOffline && model.callRules?.rules == nil))
                     remoteRow("AI 代接", icon: "waveform", color: .indigo, page: .assistant,
                               loaded: store.assistant != nil, value: store.assistant.map { $0.enabled ? "开" : "关" })
-                    NavigationLink(value: SettingsPage.callRules) {
-                        Label {
-                            Text("来电处理")
-                        } icon: {
-                            SettingsIcon(symbol: "phone.fill", color: .green)
-                        }
-                    }
-                    .disabled(model.callRules == nil || (model.isOffline && model.callRules?.rules == nil))
-                    remoteRow("通知", icon: "bell.fill", color: .red, page: .notifications, loaded: store.rules != nil)
+                    remoteRow("通话录音", icon: "record.circle", color: .orange, page: .recordings,
+                              loaded: store.assistant != nil, value: store.assistant.map { RecordingSettingsView.label($0.record) })
+                } header: {
+                    Text("电话")
                 } footer: {
                     OfflineEditFooter()
                 }
-                Section {
+                Section("通知和显示") {
+                    remoteRow("通知", icon: "bell.fill", color: .red, page: .notifications, loaded: store.rules != nil)
                     Toggle(isOn: Binding(get: { model.contacts.enabled }, set: { on in
                         Task { await model.run { try await model.contacts.setEnabled(on) } }
                     })) {
@@ -54,23 +52,10 @@ struct SettingsView: View {
                         }
                     }
                 }
-                Section {
-                    NavigationLink(value: SettingsPage.about) {
-                        Label {
-                            Text("关于")
-                        } icon: {
-                            SettingsIcon(symbol: "info", color: .gray)
-                        }
-                    }
-                }
-                Section {
-                    Button(role: .destructive) { confirmingUnpair = true } label: {
-                        Label {
-                            Text("断开这台手机")
-                        } icon: {
-                            SettingsIcon(symbol: "minus.circle.fill", color: .red)
-                        }
-                    }
+                Section("通用") {
+                    link("连接", icon: "house.fill", color: .blue, page: .connection, value: ConnectionView.label(model.link))
+                    link("高级", icon: "slider.horizontal.3", color: .gray, page: .advanced)
+                    link("关于", icon: "info", color: .gray, page: .about)
                 }
             }
             .listStyle(.insetGrouped)
@@ -78,15 +63,6 @@ struct SettingsView: View {
             .toolbarTitleDisplayMode(.inlineLarge)
             .modifier(PageFeedback())
             .navigationDestination(for: SettingsPage.self, destination: destination)
-        }
-        .alert("断开这台手机？", isPresented: $confirmingUnpair) {
-            Button("断开", role: .destructive) {
-                confirmingUnpair = false
-                Task { await model.session.unpair() }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("手机上存的短信和通话记录会删掉，家里的还在")
         }
         .task(id: model.link) { if !model.isOffline { await store.load() } }
         // For calls whose push can't be opened (before the first unlock), or
@@ -102,19 +78,23 @@ struct SettingsView: View {
         }
     }
 
+    private func link(_ title: String, icon: String, color: Color, page: SettingsPage, value: String? = nil) -> some View {
+        NavigationLink(value: page) {
+            Label {
+                if let value { FieldRow(label: title, value: value) }
+                else { Text(title) }
+            } icon: {
+                SettingsIcon(symbol: icon, color: color)
+            }
+        }
+    }
+
     @ViewBuilder private func remoteRow(_ title: String, icon: String, color: Color, page: SettingsPage,
                                         loaded: Bool, value: String? = nil) -> some View {
         if loaded || model.isOffline {
             let canPreviewSounds = page == .notifications && store.bark?.sounds.isEmpty == false
-            NavigationLink(value: page) {
-                Label {
-                    if let value { FieldRow(label: title, value: value) }
-                    else { Text(title) }
-                } icon: {
-                    SettingsIcon(symbol: icon, color: color)
-                }
-            }
-            .disabled(model.isOffline && !canPreviewSounds)
+            link(title, icon: icon, color: color, page: page, value: value)
+                .disabled(model.isOffline && !canPreviewSounds)
         } else {
             Label {
                 FieldRow(label: title) { MissingSetting(store: store) }
@@ -128,14 +108,18 @@ struct SettingsView: View {
     @ViewBuilder private func destination(_ page: SettingsPage) -> some View {
         switch page {
         case .assistant: AssistantSettingsView(store: store)
-        case .recordings: RecordingRetentionView(store: store)
+        case .recordings: RecordingSettingsView(store: store)
+        case .retention: RecordingRetentionView(store: store)
         case .callRules:
             if let rules = model.callRules {
                 CallRulesView(store: rules, assistantEnabled: store.assistant?.enabled)
             }
         case .notifications: NotifySettingsView(store: store)
         case .sound(let kind): SoundPicker(store: store, kind: kind)
-        case .about: AboutView(store: store)
+        case .connection: ConnectionView()
+        case .advanced: AdvancedView()
+        case .log: LogView(store: store)
+        case .about: AboutView()
         case .ringDelay:
             if let settings = store.assistant {
                 NumberSettingPicker.ringDelay(settings.ringDelaySec, hasMultipleCards: library.cards.count >= 2) {

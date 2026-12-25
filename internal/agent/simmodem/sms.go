@@ -11,6 +11,8 @@ import (
 	"github.com/warthog618/sms"
 	"github.com/warthog618/sms/encoding/pdumode"
 	"github.com/warthog618/sms/encoding/tpdu"
+
+	"github.com/f0rmatting/haobot/internal/agent/simims"
 )
 
 const storageCapacity = 255
@@ -54,20 +56,17 @@ func (d *Device) ReceiveSMS(from, text string) error {
 	return d.receiveLocked(from, text)
 }
 
-func (d *Device) receiveLocked(from, text string) error {
+// segments encodes a message to the device as SMS-DELIVER TPDUs, one per
+// part; d.mu is held.
+func (d *Device) segments(from, text string) ([][]byte, error) {
 	if text == "" {
-		return errors.New("短信内容不能为空")
+		return nil, errors.New("短信内容不能为空")
 	}
 	parts, err := d.encoder.Encode([]byte(text), sms.From(from))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(d.inbox)+len(parts) > storageCapacity {
-		return errors.New("模拟模组短信存储空间不足")
-	}
-
-	// Prepare all PDUs before publishing any part of the message.
-	added := make([]storedPDU, 0, len(parts))
+	out := make([][]byte, 0, len(parts))
 	now := time.Now().In(smsZone)
 	for _, part := range parts {
 		part.SCTS.Time = now
@@ -76,8 +75,48 @@ func (d *Device) receiveLocked(from, text string) error {
 		}
 		raw, err := part.MarshalBinary()
 		if err != nil {
+			return nil, err
+		}
+		out = append(out, raw)
+	}
+	return out, nil
+}
+
+// smsCentre is the service centre of messages that come over IMS.
+var smsCentre = []byte{0x91, 0x68, 0x31, 0x08, 0x00, 0x00, 0x00, 0xf0}
+
+// receiveByIMS has the core send a message to the host, as an operator does
+// once the host has registered: the module sees nothing of it.
+func (d *Device) receiveByIMS(core *simims.Core, from, text string) error {
+	d.mu.Lock()
+	parts, err := d.segments(from, text)
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, part := range parts {
+		cause, err := core.DeliverSMS(d.Number(), smsCentre, part)
+		if err != nil {
 			return err
 		}
+		if cause != 0 {
+			return fmt.Errorf("主机退回了短信，原因 %d", cause)
+		}
+	}
+	return nil
+}
+
+func (d *Device) receiveLocked(from, text string) error {
+	// Prepare all PDUs before publishing any part of the message.
+	parts, err := d.segments(from, text)
+	if err != nil {
+		return err
+	}
+	if len(d.inbox)+len(parts) > storageCapacity {
+		return errors.New("模拟模组短信存储空间不足")
+	}
+	added := make([]storedPDU, 0, len(parts))
+	for _, raw := range parts {
 		added = append(added, storedPDU{
 			index: d.nextIndex + len(added) + 1,
 			hex:   "00" + strings.ToUpper(hex.EncodeToString(raw)),
@@ -121,7 +160,13 @@ func (d *Device) submitSMS(payload string, length int) (byte, error) {
 	if err != nil || len(frame.TPDU) != length {
 		return 0, errors.New("短信 PDU 长度或格式有误")
 	}
-	part, err := sms.Unmarshal(frame.TPDU, sms.AsMO)
+	return d.submit(frame.TPDU, d.ReceiveSMS)
+}
+
+// submit takes one part of an outgoing message. Once all are there it is
+// sent, with toSelf when it is to the device's own number.
+func (d *Device) submit(raw []byte, toSelf func(from, text string) error) (byte, error) {
+	part, err := sms.Unmarshal(raw, sms.AsMO)
 	if err != nil || part.SmsType() != tpdu.SmsSubmit {
 		return 0, errors.New("短信 PDU 类型或格式有误")
 	}
@@ -134,14 +179,47 @@ func (d *Device) submitSMS(payload string, length int) (byte, error) {
 		return 0, err
 	}
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	msg := SentSMS{To: part.DA.Number(), Text: string(text), At: time.Now()}
 	if msg.To == d.Number() {
-		if err := d.receiveLocked(msg.To, msg.Text); err != nil {
+		if err := toSelf(msg.To, msg.Text); err != nil {
 			return 0, err
 		}
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.sent = append(d.sent, msg)
 	return part.MR, nil
+}
+
+// submitByIMS takes a message the host sent through the core.
+func (d *Device) submitByIMS(core *simims.Core, raw []byte) error {
+	_, err := d.submit(raw, func(from, text string) error {
+		go d.receiveByIMS(core, from, text)
+		return nil
+	})
+	return err
+}
+
+// smsHang is how long a real EC20 (R08A03M4G) answered nothing after it was
+// to send an SMS while its own VoLTE was off: it takes the PDU, does not send
+// it, and comes back by itself. Resetting its USB port does not help.
+const smsHang = 230 * time.Second
+
+// hang starts such a hang when the module's own VoLTE is off, and reports
+// whether it did.
+func (d *Device) hang() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.imsHeldLocked() {
+		return false
+	}
+	d.hungUntil = time.Now().Add(smsHang)
+	return true
+}
+
+// Hung reports whether the module answers no AT command, see smsHang.
+func (d *Device) Hung() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return time.Now().Before(d.hungUntil)
 }

@@ -193,7 +193,15 @@ func (s *Server) testAssistant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "AI 接听助手不可用")
 		return
 	}
-	latency, format, err := s.Assistant.Test(r.Context(), cfg)
+	// With a host line in use its format is the one to know: the module's has
+	// long been in use, and the model may refuse this one.
+	rates := service.Snapshot{}.AssistantRates()
+	for _, svc := range s.Devices.Services() {
+		if own := svc.Snapshot().AssistantRates(); own.Speaks > rates.Speaks {
+			rates = own
+		}
+	}
+	latency, format, err := s.Assistant.Test(r.Context(), cfg, rates)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return

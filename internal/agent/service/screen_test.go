@@ -17,7 +17,7 @@ import (
 
 type waitingAssistant struct{ delay time.Duration }
 
-func (a waitingAssistant) AnswerAfter(context.Context, string, string) (time.Duration, bool) {
+func (a waitingAssistant) AnswerAfter(context.Context, string, string, AssistantRates) (time.Duration, bool) {
 	return a.delay, true
 }
 func (waitingAssistant) Ready(string) (bool, error)                 { return true, nil }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
+	"github.com/f0rmatting/haobot/internal/agent/pcm"
 	"github.com/f0rmatting/haobot/internal/agent/store"
 )
 
@@ -15,7 +16,8 @@ import (
 type Assistant interface {
 	// AnswerAfter reports how long an incoming call rings before the
 	// assistant picks up; ok is false while the assistant is off.
-	AnswerAfter(ctx context.Context, deviceID, number string) (delay time.Duration, ok bool)
+	// rates are what AssistantCall.Rates will be.
+	AnswerAfter(ctx context.Context, deviceID, number string, rates AssistantRates) (delay time.Duration, ok bool)
 	// Ready reports whether the assistant can talk on deviceID's ringing
 	// call yet. An error means it cannot: the call is left to the owner.
 	Ready(deviceID string) (bool, error)
@@ -58,18 +60,18 @@ const (
 
 const (
 	// maxAssistantAudio caps the speech waiting for the uplink.
-	maxAssistantAudio = 120 * bytesPerSecond
+	maxAssistantAudio = 120 * time.Second
 	// publishEvery limits status pushes for partial transcript lines.
 	publishEvery = 300 * time.Millisecond
 	// speechPrebuffer is how much of a reply is collected before it plays,
 	// and again after the model fell behind: one short pause instead of
 	// speech chopped by every network hiccup.
-	speechPrebuffer = 300 * bytesPerSecond / 1000
+	speechPrebuffer = 300 * time.Millisecond
 	// Each underrun lengthens the prebuffer by speechPrebufferStep, up to
 	// speechPrebufferMax: a slow link then gets a longer pause before a
 	// reply instead of one stutter after another.
-	speechPrebufferStep = 200 * bytesPerSecond / 1000
-	speechPrebufferMax  = 2 * bytesPerSecond
+	speechPrebufferStep = 200 * time.Millisecond
+	speechPrebufferMax  = 2 * time.Second
 )
 
 // AssistantCall is the assistant's end of a call: caller audio in, speech
@@ -80,38 +82,53 @@ type AssistantCall struct {
 	RecordID   int64
 	Number     string
 
-	svc  *Service
-	in   chan []byte
-	done chan struct{}
-	once sync.Once
+	svc   *Service
+	rates AssistantRates // handoff: see Rates
+	in    chan []byte
+	done  chan struct{}
+	once  sync.Once
 
 	mu        sync.Mutex
-	out       []byte // speech waiting for the uplink pacer
-	playing   bool   // out is being played; false while buffering
-	complete  bool   // the reply in out is whole: play it to the end
-	underruns int    // times a reply ran dry while playing
-	prebuffer int    // bytes collected before playing; grows on underruns
+	out       []byte        // speech waiting for the uplink pacer
+	playing   bool          // out is being played; false while buffering
+	complete  bool          // the reply in out is whole: play it to the end
+	underruns int           // times a reply ran dry while playing
+	prebuffer time.Duration // collected before playing; grows on underruns
 	phase     string
 	err       string
 	lines     []TranscriptLine
 	published time.Time
 }
 
-// Frames delivers the caller's audio: 20 ms frames of 8 kHz, 16-bit
-// little-endian mono PCM.
+// Rates are the sample rates of Frames and of Play: 16 kHz on the host line, 8
+// from a module, and 24 for Play where the other side can hear it.
+func (c *AssistantCall) Rates() AssistantRates {
+	if c.rates == (AssistantRates{}) {
+		return AssistantRates{pcm.Narrow, pcm.Narrow}
+	}
+	return c.rates
+}
+
+// lasts is how long speech given to Play lasts.
+func (c *AssistantCall) lasts(bytes int) time.Duration {
+	return time.Duration(bytes) * time.Second / time.Duration(2*c.Rates().Speaks)
+}
+
+// Frames delivers the caller's audio: 20 ms frames of 16-bit little-endian
+// mono PCM.
 func (c *AssistantCall) Frames() <-chan []byte { return c.in }
 
 // Done is closed when the call ends or the owner takes over.
 func (c *AssistantCall) Done() <-chan struct{} { return c.done }
 
-// Play queues speech in the same format as Frames.
-func (c *AssistantCall) Play(pcm []byte) {
+// Play queues speech, PCM like that of Frames but at its own rate.
+func (c *AssistantCall) Play(speech []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.out)+len(pcm) > maxAssistantAudio {
+	if c.lasts(len(c.out)+len(speech)) > maxAssistantAudio {
 		return
 	}
-	c.out = append(c.out, pcm...)
+	c.out = append(c.out, speech...)
 	c.complete = false
 }
 
@@ -141,7 +158,7 @@ func (c *AssistantCall) Flush() {
 func (c *AssistantCall) Queued() time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return time.Duration(len(c.out)) * time.Second / bytesPerSecond
+	return c.lasts(len(c.out))
 }
 
 // next takes one frame of speech for the pacer, or nil.
@@ -152,7 +169,7 @@ func (c *AssistantCall) next() []byte {
 		c.prebuffer = speechPrebuffer
 	}
 	if !c.playing {
-		if len(c.out) < c.prebuffer && !(c.complete && len(c.out) > 0) {
+		if c.lasts(len(c.out)) < c.prebuffer && !(c.complete && len(c.out) > 0) {
 			return nil
 		}
 		c.playing = true
@@ -165,7 +182,7 @@ func (c *AssistantCall) next() []byte {
 		}
 		return nil
 	}
-	frame := make([]byte, audioFrame)
+	frame := make([]byte, pcm.FrameBytes(c.Rates().Speaks))
 	n := copy(frame, c.out)
 	c.out = c.out[n:]
 	if len(c.out) == 0 {
@@ -189,7 +206,22 @@ func (c *AssistantCall) Hangup(ctx context.Context) error {
 		s.audioMu.Lock()
 		valid := s.ai == c && s.media.Generation == c.generation
 		s.audioMu.Unlock()
-		if !valid || len(s.calls.tracked) != 1 {
+		if !valid {
+			return nil
+		}
+		if len(s.calls.tracked) > 1 {
+			hl, ok := s.line(m).(CallHoldLine)
+			if !ok {
+				return nil
+			}
+			for _, t := range s.calls.tracked {
+				if t.info.Generation == c.generation {
+					if err := hl.HangupCall(ctx, t.info.ID); err != nil {
+						return friendly(err)
+					}
+					return s.updateCalls(ctx, m)
+				}
+			}
 			return nil
 		}
 		return s.hangupNow(ctx, m)
@@ -333,7 +365,7 @@ func (s *Service) scheduleAssistant(ctx context.Context, t *trackedCall) {
 	if s.opts.Assistant == nil || len(s.calls.tracked) != 1 {
 		return
 	}
-	delay, ok := s.opts.Assistant.AnswerAfter(ctx, s.DeviceID(), t.info.Number)
+	delay, ok := s.opts.Assistant.AnswerAfter(ctx, s.DeviceID(), t.info.Number, assistantRates(s.audioRate(), t.superWideband))
 	if !ok {
 		return
 	}
@@ -371,7 +403,7 @@ func (s *Service) autoAnswer(ctx context.Context, m *modem.Modem) {
 
 func (s *Service) assistantAnswer(ctx context.Context, m *modem.Modem, t *trackedCall) error {
 	s.enableVoice(ctx, m)
-	if err := m.Answer(ctx); err != nil {
+	if err := s.line(m).Answer(ctx); err != nil { // handoff: host voice, see host_voice.go
 		// The call rings on for the owner; the UI stops saying the
 		// assistant is picking up.
 		t.aiAt = time.Time{}
@@ -396,7 +428,7 @@ func (s *Service) startAssistant(ctx context.Context, t *trackedCall) {
 	t.aiStarted = true
 	c := &AssistantCall{generation: t.info.Generation,
 		DeviceID: s.DeviceID(), RecordID: t.info.RecordID, Number: t.info.Number,
-		svc: s, in: make(chan []byte, 100), done: make(chan struct{}), phase: AssistantConnecting,
+		svc: s, rates: assistantRates(s.audioRate(), t.superWideband), in: make(chan []byte, 100), done: make(chan struct{}), phase: AssistantConnecting,
 	}
 	s.audioMu.Lock()
 	s.ai = c

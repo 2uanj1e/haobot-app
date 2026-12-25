@@ -39,3 +39,7 @@ SELECT device, peer, peer, direction, status, unixepoch() - minutes * 60,
 		'[{"role":"assistant","text":"您好，请问是哪位？","final":true,"at":"2026-12-11T05:20:01Z"},{"role":"caller","text":"你好，我是送冰箱的张师傅。明天上午十点送过去，家里有人吗？","final":true,"at":"2026-12-11T05:20:07Z"},{"role":"assistant","text":"好的，我转告他，让他给您回电话。","final":true,"at":"2026-12-11T05:20:15Z"}]'
 	UNION ALL SELECT 7, '866000000001001', '075512345678', 'in', 'missed', 18, 8, 0, 0, '', '', '', ''
 ) ORDER BY n;
+-- One of each kind; the others are from before it was kept.
+UPDATE calls SET codec = 'EVS', rate = 32000 WHERE direction = 'out' AND status = 'completed';
+UPDATE calls SET codec = 'AMR-WB', rate = 16000 WHERE peer = '13900000003' AND status = 'completed';
+UPDATE calls SET rate = 8000 WHERE peer = '17000000005' AND status = 'completed';

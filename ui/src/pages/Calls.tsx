@@ -1,13 +1,14 @@
 import clsx from "clsx";
 import { useEffect, useMemo, useState } from "react";
-import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Bot, ChevronDown, Delete, MessageSquare, Mic, Phone, PhoneIncoming, PhoneMissed, PhoneOff, PhoneOutgoing, Trash2, UserPlus, X } from "lucide-react";
 import { api, type CallRecord, type CallSummary, type Page, type TranscriptLine } from "../lib/api";
 import { useStatus } from "../lib/hooks";
-import { dateTime, shortTime } from "../lib/format";
+import { dateTime, shortTime, soundLabel } from "../lib/format";
 import { deviceHealth, deviceName, knownDevices } from "../lib/devices";
 import { callAudio, callID } from "../lib/callAudio";
+import { playTime, recordingLength } from "../lib/recording";
 import { Badge, Button, Card, CardBody, CardHeader, Collapsible, ConfirmModal, Dot, Empty, IconButton, Input, PeerAvatar, Segmented, Select, Spinner, useToast } from "../components/ui";
 import { callAction } from "../components/CallCenter";
 import { MicCheck } from "../components/MicCheck";
@@ -225,6 +226,7 @@ function CallLog({ filter, multi }: { filter: Filter; multi: boolean }) {
                 {c.name && `${c.number} · `}
                 {c.direction === "in" ? "来电" : "去电"} · {shortTime(c.startedAt)}
                 {c.status === "completed" ? ` · 通话 ${talkTime(c.durationSec)}` : <span className={meta.tone}> · {meta.label}</span>}
+                {soundLabel(c) && <span title="对方声音的编码和采样率"> · {soundLabel(c)}</span>}
               </p>
             </div>
             <div className="flex items-center gap-0.5 opacity-70 transition group-hover:opacity-100">
@@ -324,11 +326,18 @@ export function AssistantNote({ summary, transcript, pending, className = "mt-2 
   );
 }
 
-// Recording plays a call's recording; it loads only when played.
+// Recording plays a call's recording; it loads only when played, but says how
+// long it is before that.
 export function Recording({ id }: { id: number }) {
+  const length = useQuery({ queryKey: ["recording-length", id], queryFn: () => recordingLength(id), staleTime: Infinity, retry: 1 });
   return (
     <div className="mt-2 ml-13 flex items-center gap-2">
       <audio controls preload="none" src={`/api/calls/${id}/recording`} className="h-9 w-full max-w-md" />
+      {length.data !== undefined && (
+        <span className="shrink-0 text-xs text-muted tabular-nums" title="录音总时长">
+          {playTime(length.data)}
+        </span>
+      )}
     </div>
   );
 }

@@ -112,6 +112,8 @@ import SwiftUI
 struct RecordingPlayer: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// Read ahead of playing; the recording itself is downloaded on the first play.
+    @State private var length: TimeInterval?
     let playback: RecordingPlayback
     let api: API
     let call: CallRecord
@@ -121,7 +123,7 @@ struct RecordingPlayer: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
             : AnyLayout(HStackLayout(spacing: 8))
         let needsConnection = model.isOffline && playback.duration == nil
-        let total = playback.duration
+        let total = playback.duration ?? length
         VStack(alignment: .leading, spacing: 4) {
             layout {
                 Button {
@@ -159,6 +161,11 @@ struct RecordingPlayer: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+        }
+        // By link, not isOffline: a drop too short to count as offline can fail this too.
+        .task(id: model.link) {
+            guard !model.isOffline, length == nil else { return }
+            length = try? await api.recordingLength(call: call.id)
         }
     }
 

@@ -64,11 +64,13 @@ public struct Card: Decodable, Sendable, Equatable, Identifiable {
     public let modem: CardModem
     public let calls: [LiveCall]
     public let assistant: AssistantLive
+    /// Which way its calls go; nil from a server that doesn't say.
+    public let voice: CardVoice?
 
     private enum CodingKeys: CodingKey {
         case id, name, model, imei, enabled, online, connected
         case smsReady, lastError, lastSeen, lastSync, unread, identity, health
-        case modem, calls, assistant
+        case modem, calls, assistant, voice
     }
 
     public init(from decoder: Decoder) throws {
@@ -90,6 +92,7 @@ public struct Card: Decodable, Sendable, Equatable, Identifiable {
         modem = try fields.value(.modem, default: CardModem())
         calls = try fields.value(.calls, default: [])
         assistant = try fields.value(.assistant, default: AssistantLive())
+        voice = try fields.value(.voice, default: nil)
     }
 }
 
@@ -99,9 +102,11 @@ public struct LiveCall: Decodable, Sendable, Equatable, Identifiable {
     public let silent: Bool?
     public let startedAt: Date?, answeredAt: Date?, recordId: Int
     public let name: String?, nameSource: String?, avatar: String?
+    public let codec: String?, rate: Int?
 
     private enum CodingKeys: CodingKey {
         case generation, operation, silent, id, incoming, state, number, startedAt, answeredAt, recordId, name, nameSource, avatar
+        case codec, rate
     }
 
     public init(from decoder: Decoder) throws {
@@ -119,6 +124,8 @@ public struct LiveCall: Decodable, Sendable, Equatable, Identifiable {
         name = try fields.optional(.name)
         nameSource = try fields.optional(.nameSource)
         avatar = try fields.optional(.avatar)
+        codec = try fields.optional(.codec)
+        rate = try fields.optional(.rate)
     }
 
     var connected: Bool { answeredAt != nil || state == "active" || state == "held" }
@@ -331,11 +338,15 @@ public struct CallRecord: Decodable, Sendable, Equatable, Identifiable {
     public let avatar: String?
     public let summary: CallSummary?
     public let transcript: [TranscriptLine]?
+    /// What the call's voice came in, "EVS" at 32000 Hz: no codec on a
+    /// module's call, neither on one that was not answered or is older.
+    public let codec: String?
+    public let rate: Int?
 
     private enum CodingKeys: CodingKey {
         case id, deviceId, peer, number, direction, startedAt, answeredAt
         case endedAt, durationSec, seen, handledBy, status, hasRecording, name
-        case nameSource, avatar, summary, transcript
+        case nameSource, avatar, summary, transcript, codec, rate
     }
 
     public init(from decoder: Decoder) throws {
@@ -358,6 +369,8 @@ public struct CallRecord: Decodable, Sendable, Equatable, Identifiable {
         avatar = try fields.optional(.avatar)
         summary = try fields.optional(.summary)
         transcript = try fields.decodeIfPresent(Rows<TranscriptLine>.self, forKey: .transcript)?.elements
+        codec = try fields.optional(.codec)
+        rate = try fields.optional(.rate)
     }
 }
 
@@ -549,5 +562,50 @@ public struct LogEvent: Decodable, Sendable, Equatable, Identifiable {
         at = try fields.date(.at)
         level = try fields.value(.level, default: "")
         text = try fields.value(.text, default: "")
+    }
+}
+
+/// Which way a card's calls go and whether they can come in.
+public struct CardVoice: Decodable, Sendable, Equatable {
+    public enum State: String, Sendable { case ok, starting, switching, down, off }
+
+    /// The chosen line; nil while the server doesn't know it.
+    public let line: VoiceLine?
+    /// The line in use; the module's while the host's could not start.
+    public let using: VoiceLine?
+    public let state: State
+    /// Why it isn't as it should be; empty when all is well.
+    public let detail: String
+    /// Calls cannot come in since.
+    public let since: Date?
+    /// Choosing the same line again may help.
+    public let canRetry: Bool
+    /// Why the line can't be switched now; empty when it can.
+    public let blocked: String
+
+    private enum CodingKeys: CodingKey { case line, using, state, detail, since, retry, blocked }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        line = VoiceLine(rawValue: try fields.value(.line, default: ""))
+        using = VoiceLine(rawValue: try fields.value(.using, default: "")) ?? line
+        let retry: Bool = try fields.value(.retry, default: false)
+        canRetry = retry && line != nil
+        blocked = try fields.value(.blocked, default: "")
+        // A state this version doesn't know must not keep the owner from dialing.
+        state = State(rawValue: try fields.value(.state, default: "")) ?? .ok
+        detail = try fields.value(.detail, default: "")
+        since = try fields.optionalDate(.since)
+    }
+
+    /// In a word, beside the line.
+    public var label: String {
+        switch state {
+        case .ok: using == line ? (detail.isEmpty ? "正常" : "留意") : "暂走模组"
+        case .starting: "准备中"
+        case .switching: "切换中"
+        case .down: "接不到电话"
+        case .off: "已关闭"
+        }
     }
 }

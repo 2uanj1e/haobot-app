@@ -14,12 +14,23 @@ import (
 const CallEventAssistant = "assistant"
 
 // rejectByRule runs on the modem's service goroutine. CHUP ends the entire
-// line, so it is safe only for a lone ringing call.
+// line, so when another call is present it requires CallHoldLine to reject
+// only the waiting call.
 func (s *Service) rejectByRule(ctx context.Context, m *modem.Modem, t *trackedCall) bool {
 	if s.opts.Screen == nil || !s.opts.Screen(ctx, s.DeviceID(), t.info.Number) {
 		return false
 	}
-	if err := m.Hangup(ctx); err != nil {
+	var err error
+	if len(s.calls.tracked) > 1 {
+		hl, ok := s.line(m).(CallHoldLine)
+		if !ok {
+			return false
+		}
+		err = hl.HangupCall(ctx, t.info.ID)
+	} else {
+		err = s.line(m).Hangup(ctx) // handoff: host voice, see host_voice.go
+	}
+	if err != nil {
 		s.note(ctx, "warn", "按规则挂断失败")
 		return false
 	}
@@ -50,9 +61,21 @@ func (s *Service) Decline(ctx context.Context, toAssistant bool) (string, error)
 				return err
 			}
 		}
-		t := s.ringingCall()
-		if t == nil || !s.allowed(ctx, t, "ringing") || t.rejected || t.byAI || len(s.calls.tracked) != 1 {
+		t := s.ringingTarget(ctx)
+		if t == nil || !s.allowed(ctx, t, "ringing") || t.rejected || t.byAI {
 			return errors.New("没有正在响铃的来电")
+		}
+		if len(s.calls.tracked) > 1 {
+			hl, err := s.holdLine(m)
+			if err != nil {
+				return err
+			}
+			if err := hl.HangupCall(ctx, t.info.ID); err != nil {
+				return friendly(err)
+			}
+			t.rejected = true
+			t.aiAt = time.Time{}
+			return s.updateCalls(ctx, m)
 		}
 		if toAssistant {
 			err := s.assistantAnswer(ctx, m, t)
@@ -61,7 +84,7 @@ func (s *Service) Decline(ctx context.Context, toAssistant bool) (string, error)
 				return err
 			}
 		}
-		if err := m.Hangup(ctx); err != nil {
+		if err := s.line(m).Hangup(ctx); err != nil { // handoff: host voice, see host_voice.go
 			return friendly(err)
 		}
 		t.rejected = true

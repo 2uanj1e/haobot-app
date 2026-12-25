@@ -17,6 +17,11 @@ ui/node_modules/
 *.pcm
 haobot-backup-*.tar.gz
 
+# The EVS codec, which may not be passed on, and images, which may have it
+# inside (deploy/README.md)
+libevsshim.*
+/phone-handoff-backend-*.tar.gz*
+
 # Editors and OS
 .DS_Store
 .idea/

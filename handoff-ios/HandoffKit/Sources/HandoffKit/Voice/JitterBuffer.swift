@@ -9,13 +9,15 @@ public final class JitterBuffer: Sendable {
         var underruns = 0
     }
 
-    private static let silence = Data(repeating: 0, count: PCM.frameBytes)
     private let queue: Mutex<Queue>
     private let start: Int
     private let limit: Int
+    private let silence: Data
 
-    public init(start: Int = 3, limit: Int = 10) {
+    /// `silence` is what `pull` gives while there is nothing to play.
+    public init(start: Int = 3, limit: Int = 10, silence: Data) {
         precondition(start > 0 && start <= limit)
+        self.silence = silence
         self.start = start
         self.limit = limit
         var initial = Queue()
@@ -39,11 +41,11 @@ public final class JitterBuffer: Sendable {
 
     public func pull() -> Data {
         queue.withLock {
-            guard $0.playing else { return Self.silence }
+            guard $0.playing else { return silence }
             guard !$0.frames.isEmpty else {
                 $0.playing = false
                 $0.underruns += 1
-                return Self.silence
+                return silence
             }
             return $0.frames.removeFirst()
         }

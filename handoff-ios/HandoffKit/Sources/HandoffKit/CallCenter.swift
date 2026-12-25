@@ -7,6 +7,7 @@ import Observation
     func restoreListening()
     func prepareAppCall() throws
     func start(cardID: String, mic: Bool) async throws
+    func startMuted(cardID: String) async throws
     func setMic(_ on: Bool)
     func stop()
 }
@@ -15,6 +16,10 @@ public extension CallAudio {
     var audioNotice: String? { nil }
     func bind(_ scope: CallScope) {}
     func restoreListening() {}
+    func startMuted(cardID: String) async throws {
+        try await start(cardID: cardID, mic: false)
+        setMic(false)
+    }
 }
 
 func callPath(_ cardID: String) -> String {
@@ -63,9 +68,12 @@ func callPath(_ cardID: String) -> String {
         let startedAt: Date?
         init(_ cardID: String, _ call: LiveCall) {
             card = cardID
-            record = call.recordId
             generation = call.generation
-            startedAt = call.recordId == 0 ? call.startedAt : nil
+            // A retry has a new history entry, but uses the same audio stream
+            // and CallKit call until the gateway ends the whole operation.
+            let retrying = !call.incoming && call.redial != nil && !call.generation.isEmpty
+            record = retrying ? 0 : call.recordId
+            startedAt = !retrying && call.recordId == 0 ? call.startedAt : nil
         }
     }
 
@@ -82,6 +90,7 @@ func callPath(_ cardID: String) -> String {
         }
         let card: String
         let number: String
+        var redial = false
         var call: CallID?
         var holdCurrent = true
         var previous: (cardID: String, call: LiveCall, assistant: Bool)?
@@ -102,6 +111,37 @@ func callPath(_ cardID: String) -> String {
     public let systemCalls = SystemCalls()
     @ObservationIgnored public var onDialConfirmed: (@MainActor (String) -> Void)?
     public private(set) var phase: Phase = .idle
+    public private(set) var connectingRedial: RedialProgress?
+    public var redialing: Bool {
+        if case .connecting = phase { return local?.redial == true || connectingRedial != nil }
+        return false
+    }
+    public private(set) var changingQueue = false
+    // A lost response after starting may mean the gateway is already waiting.
+    // Keep the local mic closed until a queue status or explicit takeover.
+    private var queueLocks: Set<CallID> = []
+    public var queuePending: Bool {
+        guard case let .active(card, call) = phase, call.queue == nil else { return false }
+        return queueLocks.contains(CallID(card, call))
+    }
+    public private(set) var continuingRedial = false
+    private var previousAttempts = 0
+
+    /// A new gateway operation counts from one. Carry over only attempts
+    /// that belong to the same explicitly continued redial.
+    public func displayedRedialAttempt(_ actual: Int) -> Int {
+        let (sum, overflow) = previousAttempts.addingReportingOverflow(actual)
+        return overflow ? Int.max : sum
+    }
+
+    // Retain the locally requested number rather than trusting the number
+    // returned by a later line snapshot. The operation is unique to this dial.
+    private struct RedialOrigin {
+        let operation, card, number: String
+    }
+    @ObservationIgnored private var redialOrigin: RedialOrigin?
+    @ObservationIgnored private var pendingRedial: (token: UUID, id: CallID)?
+    private var protectedVoicemail: Set<String> = []
     public private(set) var ringerSilenced = false
     public private(set) var muted = false
     public var systemMuteEnabled = false
@@ -127,6 +167,7 @@ func callPath(_ cardID: String) -> String {
     @ObservationIgnored private var local: LocalCall?
     @ObservationIgnored private var owned: Set<CallID> = []
     @ObservationIgnored private var endingCalls: Set<CallID> = []
+    @ObservationIgnored private var mutedInQueue: Set<CallID> = []
     @ObservationIgnored private var activeAudioCall: CallID?
     @ObservationIgnored private var autoResuming: CallID?
     @ObservationIgnored private var controlChain: Task<Void, Never>?
@@ -227,7 +268,11 @@ func callPath(_ cardID: String) -> String {
         local?.uncertain = false
         local?.confirmed = true
         if let id = local?.call { owned.insert(id) }
-        if let local, local.action == .dial { onDialConfirmed?(local.number) }
+        if let local, local.action == .dial {
+            redialOrigin = local.redial
+                ? RedialOrigin(operation: local.request.uuidString, card: local.card, number: local.number) : nil
+            onDialConfirmed?(local.number)
+        }
     }
 
     public func liveCall(cardID: String, recordID: Int) -> LiveCall? {
@@ -245,6 +290,8 @@ func callPath(_ cardID: String) -> String {
     }
 
     private func beginSwitch() {
+        if let focus { protectFromVoicemail(generation: focus.generation) }
+        cancelContinuedRedial()
         switchingOps += 1
         if !switching { switching = true }
     }
@@ -259,6 +306,9 @@ func callPath(_ cardID: String) -> String {
         let liveIDs = Set(cards.flatMap { card in card.calls.map { CallID(card.id, $0) } })
         owned.formIntersection(liveIDs)
         endingCalls.formIntersection(liveIDs)
+        mutedInQueue.formIntersection(liveIDs)
+        queueLocks.formIntersection(liveIDs)
+        updateRedialProtection(liveIDs)
         if let control = local, control.uncertain, ending == nil,
            cards.contains(where: { card in card.calls.contains { control.matches(CallID(card.id, $0), $0) } }) {
             notice = nil
@@ -270,6 +320,11 @@ func callPath(_ cardID: String) -> String {
         }
         let prevPhase = phase
         let next = Self.derive(cards, focus: focus, local: local, owned: owned, previous: phase, quiet: rules()?.isQuiet(now()) ?? true)
+        var progress: RedialProgress?
+        if case .connecting = next.phase, let id = next.id {
+            progress = cards.first { $0.id == id.card }?.calls.first { CallID(id.card, $0) == id }?.redial
+        }
+        if connectingRedial != progress { connectingRedial = progress }
         if let id = next.id,
            let matched = cards.first(where: { $0.id == id.card })?.calls.first(where: { CallID(id.card, $0) == id }),
            local?.matches(id, matched) == true {
@@ -318,6 +373,17 @@ func callPath(_ cardID: String) -> String {
         }
         if case let .active(cardID, call) = next.phase {
             let id = CallID(cardID, call)
+            // The gateway blocks the uplink from the moment it starts waiting.
+            // Stop capture here too, independently of the owner's mute choice.
+            if call.queue != nil { queueLocks.remove(id) }
+            if call.state == "active", call.queue != nil || queueLocks.contains(id) {
+                if muted || requestedMute { mutedInQueue.insert(id) }
+                if mutedInQueue.contains(id) && !muted { muted = true; requestedMute = true }
+                if activeAudioCall == id && (!queueActive || changedCall) { audio.setMic(false) }
+            } else if call.state == "active", queueActive, activeAudioCall == id, !changedCall {
+                mutedInQueue.remove(id)
+                if !muted && !requestedMute && ending == nil { audio.setMic(true) }
+            }
             if claimTask == nil && local?.matches(id, call) == true && local?.confirmed == true {
                 local = nil
             }
@@ -379,13 +445,26 @@ func callPath(_ cardID: String) -> String {
     public func beginAnswerWaiting(holdCurrent: Bool,
                                    prepare: @escaping @MainActor () async throws -> Void = {}) -> Task<Void, Never>? {
         guard let waiting = waitingCall else { return beginAnswer(prepare: prepare) }
+        if let focus { protectFromVoicemail(generation: focus.generation) }
+        cancelContinuedRedial()
         let prev: (cardID: String, call: LiveCall, assistant: Bool)? = {
             switch phase {
             case let .active(cid, c): return (cid, c, false)
             case let .assistant(cid, c, _): return (cid, c, true)
+            case let .connecting(cid, _) where redialing:
+                guard let focus, let call = cards.first(where: { $0.id == cid })?.calls.first(where: {
+                    CallID(cid, $0) == focus && $0.redial != nil
+                }) else { return nil }
+                return (cid, call, false)
             default: return nil
             }
         }()
+        // An unanswered redial cannot be put on hold. Never abandon its
+        // operation while switching the same audio engine to a second card.
+        if redialing && (prev == nil || holdCurrent) {
+            notice = "请先停止重拨，再接听来电"
+            return nil
+        }
         var control = LocalCall(action: .answer, card: waiting.cardID, number: waiting.call.number,
                                 call: CallID(waiting.cardID, waiting.call))
         control.holdCurrent = holdCurrent
@@ -454,7 +533,7 @@ func callPath(_ cardID: String) -> String {
         await beginDial(number, cardID: cardID)?.value
     }
 
-    public func beginDial(_ number: String, cardID: String,
+    public func beginDial(_ number: String, cardID: String, redial: Bool = false,
                           prepare: @escaping @MainActor () async throws -> Void = {}) -> Task<Void, Never>? {
         switch phase {
         case .idle, .ended: break
@@ -464,7 +543,12 @@ func callPath(_ cardID: String) -> String {
             notice = "请输入 3 到 20 位数字，国际号码以 + 开头"
             return nil
         }
-        return begin(LocalCall(action: .dial, card: cardID, number: to), prepare: prepare)
+        guard !redial || to.count(where: \.isNumber) >= 5 else {
+            notice = "自动重拨仅支持 5 位及以上号码"
+            return nil
+        }
+        previousAttempts = 0
+        return begin(LocalCall(action: .dial, card: cardID, number: to, redial: redial), prepare: prepare)
     }
 
     public func takeOver(prepare: @escaping @MainActor () async throws -> Void = {}) async {
@@ -484,6 +568,7 @@ func callPath(_ cardID: String) -> String {
 
     private func begin(_ control: LocalCall,
                        prepare: @escaping @MainActor () async throws -> Void = {}) -> Task<Void, Never> {
+        cancelContinuedRedial()
         endTimer?.cancel()
         local = control
         notice = nil
@@ -564,7 +649,9 @@ func callPath(_ cardID: String) -> String {
             let answerScope = CallScope(generation: control.call?.generation ?? focus?.generation,
                                         operation: control.action == .dial ? control.request.uuidString : nil,
                                         state: control.expectedState, stream: stream)
-            let _: OK = try await api.send("POST", callPath(control.card) + control.action.rawValue, body,
+            // A gateway without redial must reject this, never silently dial once.
+            let endpoint = control.redial ? "redial" : control.action.rawValue
+            let _: OK = try await api.send("POST", callPath(control.card) + endpoint, body,
                                           timeout: control.action == .takeover ? 15 : 30,
                                           call: answerScope)
         } catch {
@@ -588,7 +675,7 @@ func callPath(_ cardID: String) -> String {
             }
             if control.action == .dial && focus == nil { phase = .idle }
             update(cards)
-            notice = callError(error)
+            notice = control.redial ? assistanceError(error) : callError(error)
             return
         }
         guard local?.request == control.request, ending == nil, !Task.isCancelled else { return }
@@ -657,7 +744,11 @@ func callPath(_ cardID: String) -> String {
             try Task.checkCancellation()
             defer { if Task.isCancelled { audio.stop() } }
             audio.bind(identity)
-            try await audio.start(cardID: cardID, mic: mic)
+            if mic && (muted || requestedMute || queueActive) {
+                try await audio.startMuted(cardID: cardID)
+            } else {
+                try await audio.start(cardID: cardID, mic: mic)
+            }
         }
         startingAudio = task
         do { try await task.value }
@@ -669,7 +760,7 @@ func callPath(_ cardID: String) -> String {
         }
         if revision == audioRevision {
             startingAudio = nil
-            if mic && muted { audio.setMic(false) }
+            if mic && (muted || queueActive) { audio.setMic(false) }
         }
     }
 
@@ -693,6 +784,7 @@ func callPath(_ cardID: String) -> String {
     }
 
     public func setMuted(_ on: Bool) {
+        guard !queueActive || on else { return }
         let isActive: Bool = if case .active = phase { true } else { false }
         guard local?.confirmed == true || isActive else { return }
         requestedMute = on
@@ -704,10 +796,11 @@ func callPath(_ cardID: String) -> String {
         muted = on
         // CallKit can change mute while takeover is pending. claim() applies
         // the final state once the gateway has actually granted the mic.
-        if !listening { audio.setMic(!on) }
+        if !listening && !queueActive { audio.setMic(!on) }
     }
 
     public func confirmSystemMute(_ on: Bool, external: Bool = false) {
+        if queueActive && !on { return }
         if external { requestedMute = on }
         applyMute(on || requestedMute)
     }
@@ -759,7 +852,10 @@ func callPath(_ cardID: String) -> String {
     @discardableResult public func hangup() async -> Bool { await endCall().value }
 
     public func endCall(cardID targetCard: String?, generation targetGen: String?) -> Task<Bool, Never> {
+        cancelContinuedRedial()
         guard let targetCard, let targetGen else { return endCall() }
+        protectFromVoicemail(generation: targetGen)
+        if let ending, focus?.card == targetCard, focus?.generation == targetGen { return ending }
         if let call = cards.first(where: { $0.id == targetCard })?.calls.first(where: { $0.generation == targetGen }) {
             let state: String = call.incoming && !call.connected ? "ringing"
                 : (cards.first(where: { $0.id == targetCard })?.assistant.active == true ? "assistant" : "owned")
@@ -776,10 +872,18 @@ func callPath(_ cardID: String) -> String {
                 return ok
             }
         }
-        return endCall()
+        // A delayed action for a retired system UUID must not hang up a
+        // new dial that has already reused its card.
+        return Task { false }
     }
 
     public func endCall() -> Task<Bool, Never> {
+        cancelContinuedRedial()
+        if let focus { protectFromVoicemail(generation: focus.generation) }
+        return beginEnd()
+    }
+
+    private func beginEnd() -> Task<Bool, Never> {
         if let ending { return ending }
         guard let cardID = local?.card ?? focus?.card else { return Task { false } }
         let state: String
@@ -792,6 +896,13 @@ func callPath(_ cardID: String) -> String {
         cancelControls()
         let revision = actionRevision
         let request = local
+        // A lost hangup request must not leave a live audio socket authorizing
+        // more retries. Keep the UI until the gateway confirms the call ended.
+        if redialing {
+            local?.uncertain = false
+            local?.audioStarted = false
+            stopAudio()
+        }
         systemCalls.requestedHangup()
         claimTask?.cancel()
         reconcileTask?.cancel()
@@ -813,10 +924,113 @@ func callPath(_ cardID: String) -> String {
     }
 
     public func providerReset(_ id: UUID) async -> Bool {
+        cancelContinuedRedial()
         guard systemCalls.invalidate(id) else { return false }
         let success = await hangup()
         if !success { notice = "系统通话已重置，没能确认挂断，请重试" }
         return success
+    }
+
+    // MARK: Continue an answered automatic dial
+
+    public func protectFromVoicemail(generation: String) {
+        guard !generation.isEmpty, !protectedVoicemail.contains(generation),
+              cards.contains(where: { $0.calls.contains { $0.generation == generation && $0.redial != nil } }) else { return }
+        protectedVoicemail.insert(generation)
+    }
+
+    private func updateRedialProtection(_ liveIDs: Set<CallID>) {
+        if !protectedVoicemail.isEmpty {
+            let stillLive = protectedVoicemail.intersection(liveIDs.map(\.generation))
+            if stillLive != protectedVoicemail { protectedVoicemail = stillLive }
+        }
+        for card in cards {
+            for call in card.calls where call.redial != nil {
+                if liveIDs.count > 1 || call.state == "held" || call.queue != nil || card.assistant.active {
+                    protectFromVoicemail(generation: call.generation)
+                }
+            }
+        }
+
+        // Once any other leg has appeared, even very briefly, an eventual
+        // empty status must not resurrect this request.
+        if let pending = pendingRedial {
+            guard let card = cards.first(where: { $0.id == pending.id.card }), !card.assistant.active,
+                  let origin = redialOrigin, liveIDs.isEmpty ||
+                    (liveIDs == [pending.id] && card.calls.count == 1 &&
+                     card.calls[0].operation == origin.operation && card.calls[0].state == "active" &&
+                     !card.calls[0].incoming && card.calls[0].queue == nil &&
+                     dialNumber(from: card.calls[0].number) == origin.number) else {
+                cancelContinuedRedial()
+                return
+            }
+        } else if let origin = redialOrigin, local?.request.uuidString != origin.operation,
+                  !cards.contains(where: { $0.calls.contains { $0.operation == origin.operation } }) {
+            redialOrigin = nil
+        }
+    }
+
+    public func canContinueRedial(cardID: String, generation: String) -> Bool {
+        guard !generation.isEmpty, !continuingRedial, !changingQueue, !switching, ending == nil,
+              waitingCall == nil, heldCall == nil, case let .active(cid, call) = phase,
+              cid == cardID, call.generation == generation, !call.incoming, call.state == "active",
+              call.redial != nil, call.queue == nil, !queuePending, let origin = redialOrigin,
+              origin.card == cid, call.operation == origin.operation, dialNumber(from: call.number) == origin.number,
+              let focus, focus == CallID(cid, call), owned.contains(focus), !endingCalls.contains(focus) else { return false }
+        return cards.allSatisfy { $0.id == cid ? $0.calls == [call] : $0.calls.isEmpty }
+    }
+
+    public func allowsVoicemailDetection(cardID: String, generation: String) -> Bool {
+        !protectedVoicemail.contains(generation) && canContinueRedial(cardID: cardID, generation: generation)
+    }
+
+    public func cancelContinuedRedial() {
+        guard pendingRedial != nil else { return }
+        pendingRedial = nil
+        continuingRedial = false
+    }
+
+    /// The gateway retires the old redial operation at answer. Both the
+    /// scoped hangup ACK and a subsequent empty snapshot are required to
+    /// start another one. Either may arrive first. Explicit End always wins.
+    @discardableResult public func continueRedial(
+        cardID: String, generation: String, ready: @escaping @MainActor () -> Bool,
+        restart: @escaping @MainActor (String, String) -> Void
+    ) async -> Bool {
+        guard !Task.isCancelled, ready(), canContinueRedial(cardID: cardID, generation: generation),
+              let focus, let origin = redialOrigin, case let .active(_, call) = phase,
+              let progress = call.redial else { return false }
+        let attempts = displayedRedialAttempt(progress.attempt)
+        let token = UUID()
+        protectFromVoicemail(generation: generation)
+        pendingRedial = (token, focus)
+        continuingRedial = true
+        defer { if pendingRedial?.token == token { cancelContinuedRedial() } }
+        let keepMuted = muted || requestedMute
+        let deadline = ContinuousClock.now + .seconds(8)
+        guard await beginEnd().value else { return false }
+        while pendingRedial?.token == token, !Task.isCancelled, ready(), ContinuousClock.now < deadline {
+            if self.focus == nil && cards.allSatisfy({ $0.calls.isEmpty }) {
+                guard cards.contains(where: { $0.id == cardID }) else { return false }
+                switch phase {
+                case .ended, .idle: break
+                default: return false
+                }
+                cancelContinuedRedial()
+                redialOrigin = nil
+                restart(origin.number, origin.card)
+                if let local, local.redial, local.card == origin.card, local.number == origin.number {
+                    previousAttempts = attempts
+                    if keepMuted {
+                        requestedMute = true
+                        muted = true
+                    }
+                }
+                return true
+            }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return false
     }
 
     public func skipAssistant() async {
@@ -829,15 +1043,134 @@ func callPath(_ cardID: String) -> String {
         await post("assistant", cardID: cardID, identity: scope("ringing"))
     }
 
+    private var queueActive: Bool {
+        if case let .active(_, call) = phase { return call.queue != nil || queuePending }
+        return false
+    }
+
+    private func assistanceError(_ error: any Error) -> String? {
+        switch error as? APIError {
+        case .rejected("家里的号小助出错了（404）"), .rejected("家里的号小助出错了（405）"):
+            return "家里的号小助还不支持此功能，请先更新服务端"
+        default: return callError(error)
+        }
+    }
+
+    private struct QueueControl: Encodable, Sendable {
+        let enabled: Bool
+        let speakOnHuman: Bool?
+        let initialKey: String?
+        let initialKeyExpiresAt: Int64?
+        let queueRevision: Int?
+    }
+
+    /// Close capture synchronously on the tap. Never retry a key-bearing
+    /// request, even if the network loses the response.
+    @discardableResult public func beginQueue(_ enabled: Bool, cardID: String, generation: String,
+                                                speakOnHuman: Bool = false,
+                                                initialKey: QueueKeyOffer? = nil) -> Task<Bool, Never>? {
+        guard case let .active(card, call) = phase, cardID == card, !generation.isEmpty,
+              generation == call.generation, !call.incoming, call.state == "active",
+              enabled != queueActive, !changingQueue, ending == nil, !switching,
+              !continuingRedial, !endingCalls.contains(CallID(card, call)) else { return nil }
+        let id = CallID(card, call)
+        if let offer = initialKey {
+            guard enabled, call.queueFeatures == true, offer.isCurrent(for: generation),
+                  offer.key.count == 1, "0123456789*#".contains(offer.key) else { return nil }
+        }
+        if enabled {
+            guard waitingCall == nil, heldCall?.cardID != card else { return nil }
+            queueLocks.insert(id)
+            if muted || requestedMute { mutedInQueue.insert(id) }
+            audio.setMic(false)
+        }
+        protectFromVoicemail(generation: generation)
+        changingQueue = true
+        let identity = CallScope(generation: generation, operation: nil, state: "owned", stream: stream)
+        let revision = actionRevision
+        notice = nil
+        return Task { [weak self] in
+            guard let self else { return false }
+            defer { changingQueue = false }
+            guard actionRevision == revision, case let .active(liveCard, live) = phase,
+                  id == CallID(liveCard, live), live.state == "active", !switching,
+                  !endingCalls.contains(id), ending == nil, live.queueRevision == call.queueRevision,
+                  !enabled || (live.queue == nil && waitingCall == nil && heldCall?.cardID != card),
+                  initialKey?.isCurrent(for: generation) != false else {
+                if enabled { releaseLocalLock(id) }
+                return false
+            }
+            let request = QueueControl(enabled: enabled,
+                                       speakOnHuman: enabled && call.queueFeatures == true ? speakOnHuman : nil,
+                                       initialKey: initialKey?.key, initialKeyExpiresAt: initialKey?.expiresAt(),
+                                       queueRevision: call.queueFeatures == true ? call.queueRevision : nil)
+            do {
+                let _: OK = try await api.send("POST", callPath(card) + "queue", request, call: identity)
+                // This may be an explicit cancellation of a start whose reply
+                // was lost. If queue status arrived, update() owns the gate.
+                if !enabled { releaseLocalLock(id) }
+                return true
+            } catch {
+                if revision == actionRevision {
+                    if enabled {
+                        switch error as? APIError {
+                        case .rejected, .unreachable, .untrusted, .unpaired:
+                            releaseLocalLock(id)
+                        default: break
+                        }
+                    }
+                    notice = assistanceError(error)
+                }
+                return false
+            }
+        }
+    }
+
+    private func releaseLocalLock(_ id: CallID) {
+        guard queueLocks.remove(id) != nil, case let .active(card, live) = phase,
+              id == CallID(card, live), live.state == "active", live.queue == nil,
+              activeAudioCall == id, ending == nil, !endingCalls.contains(id) else { return }
+        mutedInQueue.remove(id)
+        if !muted && !requestedMute { audio.setMic(true) }
+    }
+
+    @discardableResult public func setQueue(_ enabled: Bool, cardID: String, generation: String,
+                                              speakOnHuman: Bool = false,
+                                              initialKey: QueueKeyOffer? = nil) async -> Bool {
+        await beginQueue(enabled, cardID: cardID, generation: generation,
+                         speakOnHuman: speakOnHuman, initialKey: initialKey)?.value ?? false
+    }
+
+    public func queueReplay(cardID: String, generation: String) async throws -> QueueReplay {
+        func valid() -> Bool {
+            guard case let .active(card, live) = phase, !live.incoming, card == cardID,
+                  live.generation == generation, live.state == "active", !changingQueue,
+                  live.queue?.needsOwner == true, live.queue?.canReplay == true,
+                  !switching, ending == nil, waitingCall == nil, !generation.isEmpty else { return false }
+            return !endingCalls.contains(CallID(card, live))
+        }
+        guard valid() else { throw CancellationError() }
+        let identity = CallScope(generation: generation, operation: nil, state: "owned", stream: stream)
+        let revision = actionRevision
+        let replay: QueueReplay = try await api.send("POST", callPath(cardID) + "queue/replay", OKBody(),
+                                                    timeout: 5, call: identity)
+        guard !Task.isCancelled, revision == actionRevision, valid() else { throw CancellationError() }
+        return replay
+    }
+
+    private struct OKBody: Encodable, Sendable {}
+
     public func sendDigits(_ digits: String) -> Task<Bool, Never> {
-        guard case let .active(cardID, _) = phase, ending == nil else { return Task { false } }
+        guard case let .active(cardID, call) = phase, call.state == "active", !queueActive,
+              !changingQueue, !continuingRedial, ending == nil else { return Task { false } }
+        protectFromVoicemail(generation: call.generation)
         let previous = lastDigit
         let revision = actionRevision
         let identity = scope("owned")
         let task = Task { () -> Bool in
             _ = await previous?.value
             for digit in digits {
-                guard actionRevision == revision, !Task.isCancelled else { return false }
+                guard actionRevision == revision, !Task.isCancelled, !queueActive, !changingQueue else { return false }
                 guard await post("dtmf", cardID: cardID, identity: identity, body: ["key": String(digit)]) else { return false }
             }
             return true

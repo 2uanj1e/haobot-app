@@ -9,7 +9,11 @@ interface Prefs {
   theme: Theme;
   setTheme: (t: Theme) => void;
   pro: boolean;
+  speakOnHuman: boolean;
+  setSpeakOnHuman: (enabled: boolean) => void;
 }
+
+const greetingKey = "haobot.queue.speakOnHuman";
 
 const PrefsContext = createContext<Prefs | null>(null);
 
@@ -35,6 +39,16 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<Mode>(() => load("haobot.mode", "simple", ["simple", "pro"] as const));
   const [theme, setThemeState] = useState<Theme>(() => load("haobot.theme", "system", ["system", "dark", "light"] as const));
 
+  const [speakOnHuman, setGreeting] = useState(() => load(greetingKey, "off", ["on", "off"] as const) === "on");
+
+  useEffect(() => {
+    const update = (event: StorageEvent) => {
+      if (event.key === null || event.key === greetingKey) setGreeting(event.newValue === "on");
+    };
+    window.addEventListener("storage", update);
+    return () => window.removeEventListener("storage", update);
+  }, []);
+
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
@@ -47,6 +61,11 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
   }, [theme]);
 
   const value: Prefs = {
+    speakOnHuman,
+    setSpeakOnHuman: (enabled) => {
+      setGreeting(enabled);
+      save(greetingKey, enabled ? "on" : "off");
+    },
     mode,
     pro: mode === "pro",
     setMode: (m) => {

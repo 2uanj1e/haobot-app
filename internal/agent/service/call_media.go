@@ -17,7 +17,7 @@ func (s *Service) attachLocked(a CallTarget, speak bool, best int) *AudioStream 
 	if a.Phone != 0 || a.Stream != "" {
 		for old := range s.listeners {
 			if a.sameOwner(old.target) {
-				s.dropLocked(old)
+				s.removeListenerLocked(old, true)
 			}
 		}
 	}
@@ -38,6 +38,10 @@ func (s *Service) publishListeners() {
 }
 
 func (s *Service) dropLocked(l *AudioStream) {
+	s.removeListenerLocked(l, false)
+}
+
+func (s *Service) removeListenerLocked(l *AudioStream, replacing bool) {
 	if !s.listeners[l] {
 		return
 	}
@@ -45,6 +49,13 @@ func (s *Service) dropLocked(l *AudioStream) {
 	if s.speaker == l {
 		s.speaker = nil
 		if s.audio != nil {
+			// Never resume an automated utterance after losing its owner.
+			if !replacing {
+				s.audio.greeting = nil
+				if q := s.audio.queue; q != nil {
+					q.cancel()
+				}
+			}
 			for {
 				select {
 				case <-s.audio.up:

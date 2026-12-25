@@ -50,6 +50,7 @@ type subscriber struct {
 	calls        []*simCall // the first is the one the test methods act on
 	responses    []string   // what the UE answered the network's requests
 	lastResponse int        // the UE's last final answer to an INVITE
+	busyInvites  int        // remaining outgoing INVITEs to answer with 486
 	inviteURI    string     // Request-URI of the UE's last INVITE
 	dtmf         []byte
 	updContact   string // Contact of the UE's last UPDATE

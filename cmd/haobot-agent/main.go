@@ -357,7 +357,9 @@ func runServe(args []string) error {
 		now:       time.Now,
 		usable:    func(ctx context.Context) bool { return assistantConfigured(ctx, conf) },
 	}
+	var queue service.QueueListener = aide
 	if sim.assistant {
+		queue = simAssistant{}
 		calls.Assistant = simAssistant{delay: func(ctx context.Context) time.Duration {
 			cfg, err := conf.Assistant(ctx)
 			if err != nil {
@@ -389,6 +391,7 @@ func runServe(args []string) error {
 		AudioDebugDir: audioDebugDir(*debugAudio, *dataDir),
 		AutoRecover:   func(deviceID string) bool { return conf.AutoRecover(ctx, deviceID) },
 		Assistant:     calls,
+		Queue:         queue,
 		RecordingDir:  recordings,
 		KeepRecording: func(ctx context.Context, _ string, byAssistant bool) bool {
 			cfg, err := conf.Assistant(ctx)

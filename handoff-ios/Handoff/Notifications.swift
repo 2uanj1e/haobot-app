@@ -46,6 +46,20 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().add(request) { @Sendable _ in }
     }
 
+    private static let queueID = "call-queue"
+
+    static func queueAlert(_ title: String?) {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [queueID])
+        center.removeDeliveredNotifications(withIdentifiers: [queueID])
+        guard let title else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = "打开通话页并点「接手」。麦克风仍已关闭。"
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: queueID, content: content, trigger: nil)) { @Sendable _ in }
+    }
+
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         let note = NoteInfo(notification.request.content.userInfo)
@@ -53,6 +67,10 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        if response.notification.request.identifier == Self.queueID {
+            if case let .active(_, call) = model.callCenter?.phase, call.queue != nil { model.callPage = .phone }
+            return
+        }
         let note = NoteInfo(response.notification.request.content.userInfo)
         switch response.actionIdentifier {
         case NoteKey.copyAction:

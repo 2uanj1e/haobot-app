@@ -140,7 +140,7 @@ export function Layout({ live }: { live: boolean }) {
         </main>
       </div>
 
-      <CallCenter />
+      <CallCenter liveUpdates={live} />
 
       {/* Bottom nav (mobile) */}
       <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-bg/85 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl lg:hidden">

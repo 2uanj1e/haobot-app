@@ -223,6 +223,38 @@ func (u *UA) activate(c *call) {
 	c.activeOnce.Do(func() { close(c.active) })
 }
 
+// CanRedial is false after an answered call even when its activation and BYE
+// coalesced into a single change notification. A new registration starts fresh.
+func (u *UA) CanRedial() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return !u.stopping && len(u.calls) == 0 && u.unanswered != 0 && u.unanswered == u.callSeq
+}
+
+// Only a busy line, temporary unavailability or an unanswered INVITE can
+// trigger another attempt. A provider refusal, a Retry-After, a local CANCEL
+// and a rapid answer followed by BYE must all end the operation.
+func (u *UA) unansweredInvite(c *call, res *sip.Response) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if c.Incoming || c.acked || c.cancelled || !u.hasCall(c) || (c.State != Alerting && c.State != Dialing) {
+		return
+	}
+	if res == nil {
+		if c.State == Alerting {
+			u.unanswered = c.ID
+		}
+		return
+	}
+	if sipnet.Value(res, "Retry-After") != "" {
+		return
+	}
+	switch res.StatusCode {
+	case 408, 480, 486, 487, 504, 600:
+		u.unanswered = c.ID
+	}
+}
+
 // endCall forgets the call and stops its media. If it was active and another
 // call is held by us, that call is resumed automatically.
 func (u *UA) endCall(c *call) {
@@ -372,8 +404,18 @@ func (u *UA) Audio() (io.ReadWriteCloser, error) {
 
 // SendDTMF sends key presses over RFC 4733 on the active call.
 func (u *UA) SendDTMF(ctx context.Context, keys string) error {
+	return u.SendDTMFFor(ctx, 0, keys)
+}
+
+// SendDTMFFor binds an automatic key to a specific active call. Verify
+// ownership and select its RTP stream under the same lock.
+func (u *UA) SendDTMFFor(ctx context.Context, id int, keys string) error {
 	u.mu.Lock()
 	c := u.activeCall()
+	if id != 0 && (c == nil || c.ID != id || len(u.calls) != 1) {
+		u.mu.Unlock()
+		return ErrNoCall
+	}
 	var s *media.Stream
 	if c != nil {
 		s = c.stream
@@ -533,6 +575,7 @@ func (u *UA) outgoing(c *call, tx sip.ClientTransaction) {
 				c.reset() // before endCall, or the next request may still go over it
 			}
 			if !acked {
+				u.unansweredInvite(c, nil)
 				u.log.Info("呼出没有接通", "err", tx.Err())
 				u.endCall(c)
 			}
@@ -600,6 +643,7 @@ func (u *UA) inviteResponse(c *call, res *sip.Response) {
 			go u.keepSession(c, secs, "uac")
 		}
 	default:
+		u.unansweredInvite(c, res)
 		u.log.Info("呼出被拒", "status", code, "reason", res.Reason)
 		u.endCall(c)
 	}

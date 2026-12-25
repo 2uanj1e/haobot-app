@@ -116,14 +116,15 @@ type UA struct {
 	ep     *sipnet.Endpoint
 	client *sipgo.Client
 
-	mu       sync.Mutex
-	holdMu   sync.Mutex // held outside mu for hold/resume/answer-with-hold
-	state    State
-	reg      *registration
-	ending   Ending
-	calls    []*call // at most two calls: active/dialing/held and/or waiting
-	callSeq  int
-	stopping bool
+	mu         sync.Mutex
+	holdMu     sync.Mutex // held outside mu for hold/resume/answer-with-hold
+	state      State
+	reg        *registration
+	ending     Ending
+	calls      []*call // at most two calls: active/dialing/held and/or waiting
+	callSeq    int
+	unanswered int // most recent unconnected outgoing call, see CanRedial
+	stopping   bool
 	// The short messages of ours without a report yet, by the Call-ID of
 	// their MESSAGE, and the last RP message reference used.
 	submissions map[string]*submission

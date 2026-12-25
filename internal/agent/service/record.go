@@ -93,11 +93,7 @@ func (r *recorder) length() time.Duration {
 	return time.Duration(max(r.pos[0], r.pos[1])) * time.Second / time.Duration(r.rate)
 }
 
-// writeWAV writes the recording as a mono WAV file.
-func (r *recorder) writeWAV(w io.Writer) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	n := max(r.pos[0], r.pos[1])
+func wavHeader(rate, n int) []byte {
 	head := make([]byte, 44)
 	copy(head, "RIFF")
 	binary.LittleEndian.PutUint32(head[4:], uint32(36+2*n))
@@ -105,12 +101,21 @@ func (r *recorder) writeWAV(w io.Writer) error {
 	binary.LittleEndian.PutUint32(head[16:], 16)
 	binary.LittleEndian.PutUint16(head[20:], 1) // PCM
 	binary.LittleEndian.PutUint16(head[22:], 1) // mono
-	binary.LittleEndian.PutUint32(head[24:], uint32(r.rate))
-	binary.LittleEndian.PutUint32(head[28:], uint32(2*r.rate))
+	binary.LittleEndian.PutUint32(head[24:], uint32(rate))
+	binary.LittleEndian.PutUint32(head[28:], uint32(2*rate))
 	binary.LittleEndian.PutUint16(head[32:], 2)
 	binary.LittleEndian.PutUint16(head[34:], 16)
 	copy(head[36:], "data")
 	binary.LittleEndian.PutUint32(head[40:], uint32(2*n))
+	return head
+}
+
+// writeWAV writes the recording as a mono WAV file.
+func (r *recorder) writeWAV(w io.Writer) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := max(r.pos[0], r.pos[1])
+	head := wavHeader(r.rate, n)
 	if _, err := w.Write(head); err != nil {
 		return err
 	}

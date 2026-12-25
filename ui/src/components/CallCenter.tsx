@@ -2,7 +2,7 @@ import clsx from "clsx";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Bot, Grid3x3, Hand, Headphones, Loader2, Mic, MicOff, Pause, Phone, PhoneIncoming, PhoneOff, Play, Repeat2, Volume2 } from "lucide-react";
-import { api, type AssistantLive, type DeviceStatus, type LiveCall } from "../lib/api";
+import { api, ApiError, type AssistantLive, type DeviceStatus, type LiveCall } from "../lib/api";
 import { useStatus } from "../lib/hooks";
 import { callAudio, pageStream, useCallAudio } from "../lib/callAudio";
 import { useAudioFollowsCall } from "../lib/useAudioFollowsCall";
@@ -10,7 +10,10 @@ import { useLasting } from "../lib/useLasting";
 import { startRingtone, stopRingtone } from "../lib/ringtone";
 import { knownDevices } from "../lib/devices";
 import { soundLabel } from "../lib/format";
+import { greetingStatus, queueAlert, queueProgress, queueRequest, redialProgress } from "../lib/outbound";
 import { Button, IconButton, PeerAvatar, useToast } from "./ui";
+import { usePrefs } from "../lib/prefs";
+import { QueueGreeting, QueueOpening } from "./QueueHandoff";
 import { Popover } from "./Popover";
 
 const stateLabel: Record<LiveCall["state"], string> = {
@@ -23,12 +26,21 @@ const stateLabel: Record<LiveCall["state"], string> = {
   answering: "正在接听",
 };
 
-type CallActionName = "answer" | "hangup" | "dial" | "dtmf" | "hold" | "assistant" | "assistant/skip" | "takeover";
+type CallActionName = "answer" | "hangup" | "dial" | "redial" | "queue" | "dtmf" | "hold" | "assistant" | "assistant/skip" | "takeover";
 
 export async function callAction(deviceId: string, action: CallActionName, body: unknown = {}, call?: LiveCall, state = "owned", operation = "") {
+  // A lost or delayed End request must not let the gateway keep trying.
+  // Closing this dial's socket also withdraws permission for the next leg.
+  if (action === "hangup" && (operation || (call && redialProgress(call)))) {
+    callAudio.stopRedial(operation || call?.operation, call?.generation);
+  }
+  return api.post(callPath(deviceId, action, call, state, operation), body);
+}
+
+function callPath(deviceId: string, action: CallActionName | "queue/replay", call?: LiveCall, state = "owned", operation = "") {
   const query = new URLSearchParams({ generation: call?.generation ?? "", state, stream: pageStream });
-  if (action === "dial") query.set("operation", operation);
-  return api.post(`/api/devices/${encodeURIComponent(deviceId)}/call/${action}?${query}`, body);
+  if (operation) query.set("operation", operation);
+  return `/api/devices/${encodeURIComponent(deviceId)}/call/${action}?${query}`;
 }
 
 function useTicker(on: boolean) {
@@ -49,8 +61,8 @@ function duration(from: string | null): string {
 }
 
 // CallCenter shows the incoming-call dialog and the in-call bar on every page.
-export function CallCenter() {
-  const { data: status } = useStatus();
+export function CallCenter({ liveUpdates }: { liveUpdates: boolean }) {
+  const { data: status, refetch, isError: statusUnavailable } = useStatus();
   const devices = knownDevices(status);
   const live = devices.flatMap((d) => d.calls.map((c) => ({ d, c })));
   const ringing = live.find(({ c }) => c.state === "incoming" || c.state === "waiting");
@@ -61,6 +73,23 @@ export function CallCenter() {
   const current = active ?? held;
   const audio = useCallAudio();
 
+  const ownQueue = active?.c.state === "active" && active.d.id === audio.deviceId && active.c.generation === audio.generation &&
+    (audio.phase === "live" || audio.queueBlocked) ? active.c.queue : undefined;
+  const alert = queueAlert(ownQueue);
+  const needsRefresh = !!ownQueue || (!!active?.c.redial && !active.c.answeredAt);
+
+  useEffect(() => {
+    if (status) callAudio.syncCalls(status.devices.flatMap((d) => d.calls));
+  }, [status]);
+
+  // A dropped event stream must not leave a customer agent waiting for
+  // the ordinary 30-second status poll.
+  useEffect(() => {
+    if (liveUpdates || !needsRefresh) return;
+    const timer = window.setInterval(() => void refetch({ cancelRefetch: false }), 2000);
+    return () => window.clearInterval(timer);
+  }, [liveUpdates, needsRefresh, refetch]);
+
   // Follow an automatically resumed call when audio was already open on another leg.
   useEffect(() => {
     if (active && active.c.state === "active" && audio.phase === "live" && (audio.deviceId !== active.d.id || audio.generation !== active.c.generation)) {
@@ -69,25 +98,27 @@ export function CallCenter() {
   }, [active?.d.id, active?.c.generation, active?.c.state, audio.phase, audio.deviceId, audio.generation]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (ringing && !ringing.c.silent && !current) startRingtone();
-    else stopRingtone();
-    return () => stopRingtone();
-  }, [ringing?.c.generation, ringing?.c.silent, current?.c.generation]); // eslint-disable-line react-hooks/exhaustive-deps
+    // Keep reminding until takeover, call end, or a change of audio owner.
+    if (alert) startRingtone(5500);
+    else if (ringing && !ringing.c.silent && !current) startRingtone();
+    return stopRingtone;
+  }, [ringing?.c.generation, ringing?.c.silent, current?.c.generation, alert]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Tab title flashes while a call rings, in case the window is hidden.
+  // Tab title flashes while the call needs attention, even in the background.
   useEffect(() => {
-    if (!ringing) return;
+    if (!ringing && !alert) return;
+    const label = alert || `📞 来电 ${ringing?.c.name || ringing?.c.number || ""}`;
     const base = document.title;
     let on = false;
     const id = setInterval(() => {
       on = !on;
-      document.title = on ? `📞 来电 ${ringing.c.name || ringing.c.number || ""}` : base;
+      document.title = on ? label : base;
     }, 1000);
     return () => {
       clearInterval(id);
       document.title = base;
     };
-  }, [ringing?.c.recordId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ringing?.c.recordId, alert]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Audio follows the call: stop when the call that used it is gone or alone on hold.
   useAudioFollowsCall(audio.phase, audio.deviceId, live.some(({ d, c }) => d.id === audio.deviceId && c.state !== "held")); // handoff: see useAudioFollowsCall.ts
@@ -95,7 +126,7 @@ export function CallCenter() {
   return (
     <>
       {ringing && <IncomingCall d={ringing.d} c={ringing.c} current={current} />}
-      {current && <CallBar d={current.d} c={current.c} held={held && held.c.generation !== current.c.generation ? held : undefined} />}
+      {current && <CallBar key={current.c.generation} d={current.d} c={current.c} allowReplay={!statusUnavailable && live.length === 1} held={held && held.c.generation !== current.c.generation ? held : undefined} />}
     </>
   );
 }
@@ -207,7 +238,7 @@ const assistantGiveUpMs = 20_000;
 
 const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
 
-function CallBar({ d, c, held }: { d: DeviceStatus; c: LiveCall; held?: { d: DeviceStatus; c: LiveCall } }) {
+function CallBar({ d, c, held, allowReplay }: { d: DeviceStatus; c: LiveCall; allowReplay: boolean; held?: { d: DeviceStatus; c: LiveCall } }) {
   const toast = useToast();
   const qc = useQueryClient();
   const audio = useCallAudio();
@@ -220,6 +251,37 @@ function CallBar({ d, c, held }: { d: DeviceStatus; c: LiveCall; held?: { d: Dev
   const mine = audio.deviceId === d.id && audio.generation === c.generation && audio.phase !== "idle";
   const ai = d.assistant?.active ? d.assistant : null;
   const [taking, setTaking] = useState(false);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const { speakOnHuman } = usePrefs();
+  const queued = !!c.queue || (mine && audio.queueBlocked);
+  const canQueue = !ai && !c.incoming && c.state === "active" && mine && audio.phase === "live" && (queued || d.calls.length === 1);
+  const alert = queueAlert(c.queue);
+  const progress = redialProgress(c);
+
+  const toggleQueue = async () => {
+    if (!canQueue || queueBusy) return;
+    setPad(false);
+    setQueueBusy(true);
+    // Mute before sending anything. A lost response is ambiguous, so keep
+    // blocking uplink until the owner explicitly takes over.
+    if (!queued) callAudio.setQueueBlocked(c.generation, true);
+    try {
+      await callAction(d.id, "queue", queueRequest(queued, c.queueFeatures, speakOnHuman, c.queueRevision), c);
+      if (queued) {
+        if (alert) stopRingtone();
+        callAudio.setQueueBlocked(c.generation, false);
+      }
+    } catch (e) {
+      if (!queued && e instanceof ApiError && e.status >= 400 && e.status < 500) {
+        callAudio.setQueueBlocked(c.generation, false);
+      }
+      toast.error((e as Error).message);
+    } finally {
+      // Read the new turn from status before allowing the next toggle.
+      await qc.invalidateQueries({ queryKey: ["status"] });
+      setQueueBusy(false);
+    }
+  };
 
   const toggleHold = async () => {
     setHolding(true);
@@ -287,7 +349,7 @@ function CallBar({ d, c, held }: { d: DeviceStatus; c: LiveCall; held?: { d: Dev
       toast.error((e as Error).message);
     } finally {
       setHanging(false);
-      callAudio.stop();
+      if (!progress) callAudio.stop();
     }
   };
   const dtmf = async (key: string) => {
@@ -298,34 +360,26 @@ function CallBar({ d, c, held }: { d: DeviceStatus; c: LiveCall; held?: { d: Dev
     }
   };
 
-  const audioNote = ai
-    ? mine
-      ? "正在旁听，对方听不到你"
-      : "可以旁听或接过通话"
-    : !mine
-    ? "声音未接到这个页面"
-    : audio.phase === "connecting"
-      ? "正在连接声音…"
-      : audio.phase === "error"
-        ? audio.error
-        : d.audio.error
-          ? d.audio.error
-          : !d.audio.active
-            ? "等待模组的声音…"
-            : audio.rx === 0
-              ? "已连接，还没有收到对方的声音"
-              : audio.micOk
-              ? audio.muted
-                ? "已静音"
-                : "声音已连接"
-              : audio.error;
+  function audioNote() {
+    if (queued && mine && audio.phase === "live") return "麦克风已静音";
+    if (ai) return mine ? "正在旁听，对方听不到你" : "可以旁听或接过通话";
+    if (!mine) return "声音未接到这个页面";
+    if (audio.phase === "connecting") return "正在连接声音…";
+    if (audio.phase === "error") return audio.error;
+    if (d.audio.error) return d.audio.error;
+    if (!d.audio.active) return "等待模组的声音…";
+    if (!audio.rx) return "已连接，还没有收到对方的声音";
+    if (!audio.micOk) return audio.error;
+    return audio.muted ? "已静音" : "声音已连接";
+  }
+
   // handoff: the owner's voice is not reaching the call; a microphone takes a moment to open
-  const unheard = useLasting(mine && !ai && (audio.phase === "error" || (audio.phase === "live" && !audio.micOk)), 2000);
+  const unheard = useLasting(mine && !ai && (audio.phase === "error" || (!queued && audio.phase === "live" && !audio.micOk)), 2000);
 
   return (
-    <div className="fixed inset-x-0 bottom-20 z-[60] flex flex-col items-center gap-2 px-4 lg:bottom-6">
+    <div className="fixed inset-x-0 bottom-20 z-[60] flex max-h-[calc(100dvh-6rem)] flex-col items-center gap-2 overflow-y-auto px-4 py-1 lg:bottom-6">
       {held && (
-        <div className="animate-in flex w-full max-w-xl items-center gap-3 rounded-2xl bg-panel-solid px-4 py-2 shadow-lg ring-1 ring-line">
+        <div className="animate-in flex w-full max-w-xl shrink-0 items-center gap-3 rounded-2xl bg-panel-solid px-4 py-2 shadow-lg ring-1 ring-line">
           <Pause className="size-4 shrink-0 text-warn" />
           <p className="min-w-0 flex-1 truncate text-xs font-medium tabular-nums">
             已保持 · {held.c.name || held.c.number || "未知号码"}
@@ -339,7 +393,7 @@ function CallBar({ d, c, held }: { d: DeviceStatus; c: LiveCall; held?: { d: Dev
           </Button>
         </div>
       )}
-      <div className="animate-in flex w-full max-w-xl flex-wrap items-center gap-3 rounded-3xl bg-panel-solid px-4 py-3 shadow-2xl ring-1 ring-accent/40">
+      <div className="animate-in flex w-full max-w-xl shrink-0 flex-wrap items-center gap-3 rounded-3xl bg-panel-solid px-4 py-3 shadow-2xl ring-1 ring-accent/40">
         {ai && <AssistantTranscript ai={ai} />}
         <div className={clsx("flex size-10 shrink-0 items-center justify-center rounded-2xl", ai ? "bg-accent/15 text-accent" : "bg-ok/15 text-ok")}>
           {ai ? <Bot className="size-5" /> : c.state === "active" ? <Volume2 className="size-5" /> : <Loader2 className="size-5 animate-spin" />}
@@ -357,17 +411,17 @@ function CallBar({ d, c, held }: { d: DeviceStatus; c: LiveCall; held?: { d: Dev
                 {soundLabel(c)}
               </span>
             )}
-            <span className="text-subtle"> · {audioNote}</span>
+            <span className="text-subtle"> · {audioNote()}</span>
           </p>
           {unheard && (
             <p role="alert" className="text-xs font-medium text-bad">
               对方听不到你：
               {audio.phase === "error"
-                ? "通话声音没接上，请刷新网页，再点「接入声音」"
+                ? "通话声音没接上，请点「接入声音」重连"
                 : "网页没接上麦克风，请在浏览器地址栏旁允许麦克风，或在“电话”页换一个麦克风"}
             </p>
           )}
-          {mine && audio.micSilent && (
+          {mine && audio.micSilent && !queued && (
             <p className="truncate text-[11px] font-medium text-warn" title="macOS：系统设置 → 隐私与安全性 → 麦克风，打开浏览器；系统设置 → 声音 → 输入，确认选对麦克风">
               没有检测到麦克风声音：请检查系统的麦克风权限和输入设备，或在“电话”页换一个麦克风
             </p>
@@ -383,13 +437,13 @@ function CallBar({ d, c, held }: { d: DeviceStatus; c: LiveCall; held?: { d: Dev
             </p>
           )}
         </div>
-        {mine && audio.phase === "live" && audio.micOk && (
+        {mine && audio.phase === "live" && audio.micOk && !queued && (
           <div className="hidden h-6 w-1.5 flex-col justify-end overflow-hidden rounded-full bg-line-strong sm:flex" title="麦克风音量">
             <div className="w-full rounded-full bg-ok transition-all" style={{ height: `${Math.round(audio.level * 100)}%` }} />
           </div>
         )}
-        <div className="flex items-center gap-1">
-          {!mine && (
+        <div className="flex flex-wrap items-center justify-end gap-1 max-sm:w-full">
+          {(!mine || audio.phase === "error") && !(hanging && progress) && (
             <Button size="sm" icon={Headphones} onClick={() => callAudio.start(d.id, c.generation, !!ai)}>
               {ai ? "旁听" : "接入声音"}
             </Button>
@@ -399,19 +453,56 @@ function CallBar({ d, c, held }: { d: DeviceStatus; c: LiveCall; held?: { d: Dev
               我来接
             </Button>
           )}
-          {!ai && mine && audio.micOk && <IconButton icon={audio.muted ? MicOff : Mic} label={audio.muted ? "取消静音" : "静音"} onClick={() => callAudio.setMuted(!audio.muted)} className={clsx(audio.muted && "bg-warn/15 text-warn")} />}
+          {!ai && mine && audio.micOk && !queued && <IconButton icon={audio.muted ? MicOff : Mic} label={audio.muted ? "取消静音" : "静音"} onClick={() => callAudio.setMuted(!audio.muted)} className={clsx(audio.muted && "bg-warn/15 text-warn")} />}
           {!ai && (c.state === "active" || c.state === "held") && (
             <Button size="sm" variant={c.state === "held" ? "success" : "ghost"} icon={c.state === "held" ? Play : Pause} loading={holding} onClick={toggleHold}>
               {c.state === "held" ? "继续" : "保持"}
             </Button>
           )}
-          {c.state === "active" && <IconButton ref={padAnchor} icon={Grid3x3} label="拨号盘" onClick={() => setPad(!pad)} />}
+          {c.state === "active" && !queued && <IconButton ref={padAnchor} icon={Grid3x3} label="拨号盘" onClick={() => setPad(!pad)} />}
           <Button variant="hangup" size="sm" icon={PhoneOff} loading={hanging} onClick={hangup}>
-            挂断
+            {progress ? "停止重拨" : "挂断"}
           </Button>
         </div>
+        {progress && (
+          <p className="flex w-full items-center gap-2 text-xs font-medium text-accent tabular-nums">
+            <Repeat2 className="size-4" />{progress}
+          </p>
+        )}
+        {canQueue && (
+          <section aria-label="AI 排队" className={clsx("w-full space-y-2 rounded-2xl px-3 py-2", alert ? "bg-warn/15 ring-1 ring-warn/50" : "bg-accent/10")}>
+            {!queued && c.queueFeatures && <QueueGreeting />}
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0 text-xs leading-relaxed" role={alert ? "alert" : "status"}>
+                {queued ? (
+                  <>
+                    <p className={clsx("font-semibold", alert ? "text-warn" : "text-accent")}>
+                      {alert || (c.queue ? queueProgress(c.queue) : queueBusy ? "正在更新排队状态…" : "未能确认排队状态，请接手")}
+                    </p>
+                    <p className="text-muted">
+                      {alert ? "已恢复对方声音。" : c.queue?.state === "waiting" ? "已静音排队声，请保持本页打开。" : ""}
+                      {audio.muted ? "接手后麦克风仍静音。" : audio.micOk ? "接手后可说话和按键。" : "麦克风未连接。"}
+                    </p>
+                    {greetingStatus(c.queue) && <p className="text-fg">{greetingStatus(c.queue)}</p>}
+                  </>
+                ) : (
+                  <p className="text-muted">
+                    百炼实时识别对方语音，可能收费。仅按明确提示继续排队。请保持本页打开。
+                    {!c.queueFeatures && speakOnHuman && "当前网关不支持请客服稍等。"}
+                  </p>
+                )}
+              </div>
+              <Button variant={queued ? "success" : "primary"} icon={queued ? Hand : Bot} size="sm" className="shrink-0" loading={queueBusy} disabled={holding || swapping || hanging} onClick={toggleQueue}>
+                {queued ? "接手" : "AI 帮我等"}
+              </Button>
+            </div>
+            {allowReplay && alert && c.queueFeatures && c.queue?.canReplay && audio.queueBlocked && !queueBusy && !holding && !swapping && !hanging && (
+              <QueueOpening path={callPath(d.id, "queue/replay", c)} generation={c.generation} />
+            )}
+          </section>
+        )}
       </div>
-      <Popover anchor={padAnchor} open={pad} onClose={() => setPad(false)} width={220} align="end">
+      <Popover anchor={padAnchor} open={pad && !queued && c.state === "active"} onClose={() => setPad(false)} width={220} align="end">
         <div className="grid grid-cols-3 gap-2 p-1">
           {keys.map((k) => (
             <button key={k} type="button" onClick={() => dtmf(k)} className="h-11 rounded-xl bg-panel-2 text-lg font-semibold ring-1 ring-line transition hover:bg-accent/10 active:scale-95">

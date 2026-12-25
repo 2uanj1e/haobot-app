@@ -193,7 +193,7 @@ func (s *Service) SwitchVoice(ctx context.Context, host bool, save func(context.
 		if err := s.updateCalls(ctx, m); err != nil {
 			return friendly(err)
 		}
-		if len(s.calls.tracked) > 0 {
+		if len(s.calls.tracked) > 0 || s.calls.redial != nil {
 			return ErrSwitchInCall
 		}
 		snap := s.Snapshot()

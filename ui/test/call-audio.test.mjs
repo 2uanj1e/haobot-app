@@ -174,3 +174,113 @@ test("Opus both ways once the gateway says so", async () => {
   callAudio.stop();
   console.warn = warn;
 });
+
+test("the original dial socket spans every retry; takeover preserves the owner's mute", async () => {
+  for (const protocol of ["no", "yes"]) {
+    const { callAudio } = await call(protocol);
+    callAudio.stop();
+    await callAudio.start("dev", "", false, "our-dial");
+    const socket = sockets.at(-1);
+    socket.onopen();
+    await settle();
+    if (protocol === "yes") socket.onmessage({ data: opus });
+    const size = protocol === "yes" ? 960 : 160;
+    const say = () => nodes["pcm-recorder"].port.onmessage({ data: new Int16Array(size).fill(9).buffer });
+    const live = { incoming: false, operation: "our-dial", generation: "one" };
+    callAudio.syncCalls([{ ...live, operation: "different", generation: "two" }]);
+    callAudio.syncCalls([{ ...live, recordId: 1 }]);
+    callAudio.setMuted(true);
+    callAudio.syncCalls([{ ...live, recordId: 700 }]);
+    await callAudio.start("dev", "one");
+    assert.equal(sockets.at(-1), socket);
+    const before = socket.sent.length;
+    callAudio.setQueueBlocked("one", true);
+    say();
+    callAudio.setQueueBlocked("one", false);
+    say();
+    assert.equal(socket.sent.length, before);
+    callAudio.setMuted(false);
+    say();
+    assert.equal(socket.sent.length, before + 1);
+    callAudio.setQueueBlocked("one", true);
+    callAudio.setQueueBlocked("two", false);
+    say();
+    assert.equal(socket.sent.length, before + 1);
+    callAudio.stop("other-operation");
+    assert.equal(socket.readyState, Socket.OPEN);
+    callAudio.stop("our-dial");
+    assert.equal(socket.readyState, 3);
+  }
+});
+
+test("queue and user mutes both survive hold and switching to another caller", async () => {
+  const { callAudio, say } = await call("no");
+  const open = async (id) => {
+    await callAudio.start("dev", id);
+    const socket = sockets.at(-1);
+    socket.onopen();
+    await settle();
+    return socket;
+  };
+  await open("held");
+  callAudio.setMuted(true);
+  callAudio.setQueueBlocked("held", true);
+  const next = await open("other");
+  say(160);
+  assert.equal(next.sent.length, 1);
+  const resumed = await open("held");
+  say(160);
+  callAudio.setQueueBlocked("held", false);
+  say(160);
+  assert.equal(resumed.sent.length, 0);
+  callAudio.setMuted(false);
+  say(160);
+  assert.equal(resumed.sent.length, 1);
+  callAudio.stop();
+  callAudio.syncCalls([]);
+});
+
+test("the stop button can cancel a pending dial before audio even opens", async () => {
+  const { callAudio } = await call("no");
+  const pending = callAudio.start("dev", "", false, "cancel-me");
+  callAudio.stopRedial("cancel-me");
+  await pending;
+  assert.equal(sockets.length, 1);
+});
+
+test("stop redial closes only its own audio, even before the gateway answers", async () => {
+  const { callAudio } = await call("no");
+  callAudio.stop();
+  await callAudio.start("dev", "", false, "ours");
+  const pending = sockets.at(-1);
+  callAudio.stopRedial("different");
+  assert.equal(pending.readyState, Socket.OPEN);
+  callAudio.stopRedial("ours");
+  assert.equal(pending.readyState, 3);
+
+  // A reconnect may be authorized by generation alone.
+  await callAudio.start("dev", "reconnected");
+  const resumed = sockets.at(-1);
+  callAudio.stopRedial("ours", "earlier");
+  assert.equal(resumed.readyState, Socket.OPEN);
+  callAudio.stopRedial("ours", "reconnected");
+  assert.equal(resumed.readyState, 3);
+});
+
+test("only the current blocked microphone authorizes a local replay", async () => {
+  const { callAudio } = await call("no");
+  await callAudio.start("dev", "original");
+  sockets.at(-1).onopen();
+  await settle();
+  assert.equal(callAudio.canReplay("original"), false);
+  callAudio.setQueueBlocked("original", true);
+  assert.equal(callAudio.canReplay("different"), false);
+  assert.equal(callAudio.canReplay("original"), true);
+  callAudio.setQueueBlocked("original", false);
+  assert.equal(callAudio.canReplay("original"), false);
+  callAudio.setQueueBlocked("original", true);
+  sockets.at(-1).onclose();
+  assert.equal(callAudio.canReplay("original"), false);
+  callAudio.stop();
+  assert.equal(callAudio.canReplay("original"), false);
+});

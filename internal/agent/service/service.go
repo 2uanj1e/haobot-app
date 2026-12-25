@@ -76,6 +76,7 @@ type Options struct {
 	AudioDebugDir string
 	// Assistant, when set, may answer incoming calls.
 	Assistant Assistant
+	Queue     QueueListener // listen-only, for an explicitly opted-in outgoing call
 	// Screen asks whether to reject a new ringing call by rule. See screen.go.
 	Screen func(ctx context.Context, deviceID, number string) bool
 	// OnCall is told about calls worth a notification. It must not block.
@@ -313,6 +314,7 @@ func (s *Service) serve(ctx context.Context, port io.ReadWriteCloser) error {
 		return err
 	}
 	defer s.stopHostVoice(ctx, m)
+	defer s.stopQueues()
 	// Calls left open by a previous connection ended with it.
 	s.store.EndOpenCalls(ctx, s.DeviceID(), time.Now())
 	m.EnableCallReports(ctx)
@@ -432,8 +434,10 @@ func (s *Service) serve(ctx context.Context, port io.ReadWriteCloser) error {
 			// While idle the call list is still read every few seconds, in
 			// case a RING notification never arrives.
 			idleTicks++
-			if s.calls.check || len(s.calls.tracked) > 0 || idleTicks%idleCallPoll == 0 {
-				if err := s.updateCalls(ctx, m); err != nil && fatal(err) {
+			if s.calls.check || s.calls.redial != nil || len(s.calls.tracked) > 0 || idleTicks%idleCallPoll == 0 {
+				if err := s.updateCalls(ctx, m); err == nil {
+					s.redialTick(ctx, m)
+				} else if fatal(err) {
 					return err
 				}
 			}
@@ -457,7 +461,9 @@ func (s *Service) serve(ctx context.Context, port io.ReadWriteCloser) error {
 			}
 		case <-hostChanges: // handoff: host voice, see host_voice.go
 			runStep = false
-			if err := s.updateCalls(ctx, m); err != nil && fatal(err) {
+			if err := s.updateCalls(ctx, m); err == nil {
+				s.redialTick(ctx, m)
+			} else if fatal(err) {
 				return err
 			}
 			s.refreshHostState()

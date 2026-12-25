@@ -80,3 +80,28 @@ func simTone(rate int) []byte {
 	}
 	return pcm.Encode(x)
 }
+
+// Exercise the real takeover, audio gating and DTMF path on a simulated line
+// without opening a cloud connection. Only selected with -sim-assistant.
+func (simAssistant) QueueReady(context.Context) error { return nil }
+
+func (simAssistant) ListenQueue(ctx context.Context, _ int, frames <-chan []byte, event func(service.QueueEvent)) error {
+	event(service.QueueEvent{Kind: "ready"})
+	tick := time.NewTicker(3 * time.Second)
+	defer tick.Stop()
+	pressed := false
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-frames:
+		case <-tick.C:
+			if pressed {
+				event(service.QueueEvent{Kind: "human", Confident: true, Text: "您好，这里是人工客服，请问有什么可以帮您？"})
+				return nil
+			}
+			event(service.QueueEvent{Kind: "press", Key: "1", ItemID: "sim-prompt"})
+			pressed = true
+		}
+	}
+}

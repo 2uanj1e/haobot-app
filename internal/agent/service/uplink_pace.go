@@ -67,6 +67,15 @@ func (p *pacedPort) Read(b []byte) (int, error) {
 }
 
 func (p *pacedPort) Write(b []byte) (int, error) {
+	if !p.waitToWrite() {
+		return 0, io.ErrClosedPipe
+	}
+	return p.port.Write(b)
+}
+
+// Wait before picking a microphone or assistant frame: a downlink stall
+// must not release pre-mute speech or a cancelled greeting on recovery.
+func (p *pacedPort) waitToWrite() bool {
 	p.mu.Lock()
 	for !p.closed && p.allowance == 0 {
 		if !p.sawDownlink && time.Since(p.opened) >= noDownlinkWait {
@@ -76,13 +85,13 @@ func (p *pacedPort) Write(b []byte) (int, error) {
 	}
 	if p.closed {
 		p.mu.Unlock()
-		return 0, io.ErrClosedPipe
+		return false
 	}
 	if p.allowance > 0 {
 		p.allowance--
 	}
 	p.mu.Unlock()
-	return p.port.Write(b)
+	return true
 }
 
 func (p *pacedPort) Close() error {

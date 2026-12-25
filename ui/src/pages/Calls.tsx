@@ -2,7 +2,7 @@ import clsx from "clsx";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Bot, ChevronDown, Delete, MessageSquare, Mic, Phone, PhoneIncoming, PhoneMissed, PhoneOff, PhoneOutgoing, Trash2, UserPlus, X } from "lucide-react";
+import { Bot, ChevronDown, Delete, MessageSquare, Mic, Phone, PhoneIncoming, PhoneMissed, PhoneOff, PhoneOutgoing, Repeat2, Trash2, UserPlus, X } from "lucide-react";
 import { api, type CallRecord, type CallSummary, type Page, type TranscriptLine } from "../lib/api";
 import { useStatus } from "../lib/hooks";
 import { dateTime, shortTime, soundLabel } from "../lib/format";
@@ -11,6 +11,7 @@ import { callAudio, callID } from "../lib/callAudio";
 import { playTime, recordingLength } from "../lib/recording";
 import { Badge, Button, Card, CardBody, CardHeader, Collapsible, ConfirmModal, Dot, Empty, IconButton, Input, PeerAvatar, Segmented, Select, Spinner, useToast } from "../components/ui";
 import { callAction } from "../components/CallCenter";
+import { QueueGreeting } from "../components/QueueHandoff";
 import { MicCheck } from "../components/MicCheck";
 import { ContactModal } from "../components/ContactModal";
 
@@ -93,26 +94,44 @@ function Dialer({ initial, initialDevice }: { initial: string; initialDevice: st
   const devices = knownDevices(status);
   const [to, setTo] = useState(initial);
   const [deviceId, setDeviceId] = useState(initialDevice);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<{ action: "dial" | "redial"; device: string; operation: string } | null>(null);
+  const [stopping, setStopping] = useState(false);
   useEffect(() => setTo(initial), [initial]);
   const device = devices.find((d) => d.id === deviceId) ?? devices.find((d) => deviceHealth(d).tone === "ok") ?? devices[0];
   const inCall = devices.some((d) => d.calls.length > 0);
   const ready = device && device.connected && device.modem.sim === "READY" && device.modem.registered && device.enabled;
 
-  const dial = async () => {
-    if (!device) return;
-    setBusy(true);
+  const canRedial = /^\+?\d{5,}$/.test(to);
+  const dial = async (action: "dial" | "redial" = "dial") => {
+    if (!device || !to || !ready || busy || stopping || inCall || (action === "redial" && !canRedial)) return;
     // Audio starts inside the click so the browser lets it play.
     const operation = callID();
+    setBusy({ action, device: device.id, operation });
     void callAudio.start(device.id, "", false, operation);
     try {
-      await callAction(device.id, "dial", { to }, undefined, "dial", operation);
+      await callAction(device.id, action, { to }, undefined, "dial", operation);
+      await qc.invalidateQueries({ queryKey: ["status"] });
+    } catch (e) {
+      toast.error((e as Error).message);
+      callAudio.stop(operation);
+    } finally {
+      setBusy((current) => current?.operation === operation ? null : current);
+    }
+  };
+
+  // The first dial can take seconds to appear. End by the original operation
+  // until there is a generation for the normal call bar to act on.
+  const cancelPending = async () => {
+    if (!busy || stopping) return;
+    setStopping(true);
+    try {
+      await callAction(busy.device, "hangup", {}, undefined, "owned", busy.operation);
+      setBusy(null);
       qc.invalidateQueries({ queryKey: ["status"] });
     } catch (e) {
       toast.error((e as Error).message);
-      callAudio.stop();
     } finally {
-      setBusy(false);
+      setStopping(false);
     }
   };
 
@@ -140,9 +159,26 @@ function Dialer({ initial, initialDevice }: { initial: string; initialDevice: st
             </button>
           ))}
         </div>
-        <Button variant="success" size="lg" icon={Phone} className="w-full" loading={busy} disabled={!to || !ready || inCall} onClick={dial}>
-          {inCall ? "正在通话中" : "拨打"}
-        </Button>
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-2.5">
+            <Button variant="success" size="lg" icon={Phone} loading={busy?.action === "dial"} disabled={!to || !ready || inCall || !!busy || stopping} onClick={() => dial()}>
+              {inCall ? "通话中" : "拨打"}
+            </Button>
+            {busy?.action === "redial" && !inCall ? (
+              <Button variant="hangup" size="lg" icon={PhoneOff} className="px-2" loading={stopping} onClick={cancelPending}>
+                停止重拨
+              </Button>
+            ) : (
+              <Button variant="outline" size="lg" icon={Repeat2} className="px-2" disabled={!canRedial || !ready || inCall || !!busy || stopping} aria-describedby="redial-note" onClick={() => dial("redial")}>
+                自动重拨
+              </Button>
+            )}
+          </div>
+          <p id="redial-note" className="text-xs leading-relaxed text-muted">
+            {to && !canRedial ? "自动重拨只支持至少 5 位的电话号码。" : "未接通时，线路一空闲就再拨，直到接通或你点「停止重拨」。"}
+          </p>
+        </div>
+        {!inCall && <QueueGreeting />}
         {device && !ready && (
           <p className="flex items-center gap-2 text-xs text-warn">
             <Dot tone="warn" />

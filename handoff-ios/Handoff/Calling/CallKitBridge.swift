@@ -686,6 +686,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
     }
 
     func providerDidReset(_ provider: CXProvider) {
+        center?.cancelContinuedRedial()
         trace("providerDidReset calls=\(calls.count) ringing=\(ringing.count) pending=\(pending.count)")
         let lost = ringing
         ringing.removeAll()
@@ -750,6 +751,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
     }
 
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        center?.cancelContinuedRedial()
         let id = action.callUUID
         trace("perform end id=\(shortID(id)) calls=\(calls.count) ringing=\(ringing.count) isRinging=\(ringing.contains(id)) observer=\(observerSummary())")
         if ringing.remove(id) != nil {

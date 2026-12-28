@@ -4,7 +4,7 @@ import Testing
 
 final class StubServer: Sendable {
     enum Step: Sendable {
-        case headers(Int), bytes(Data), failure(URLError.Code), end
+        case headers(Int, [String: String] = [:]), bytes(Data), failure(URLError.Code), end
     }
 
     private struct State {
@@ -39,7 +39,9 @@ final class StubServer: Sendable {
     }
 
     func close() {
-        session.invalidateAndCancel()
+        // Not invalidated: a stream reader that only now gets to run may still
+        // open its request, which an invalidated session answers with a crash.
+        session.getAllTasks { $0.forEach { $0.cancel() } }
         Self.hosts.withLock { $0[Self.address(url)] = nil }
     }
 
@@ -53,9 +55,9 @@ final class StubServer: Sendable {
         return writer
     }
 
-    func reply(_ status: Int = 200, _ body: String = "{}") {
+    func reply(_ status: Int = 200, _ body: String = "{}", headers: [String: String] = [:]) {
         let writer = exchange()
-        writer.yield(.headers(status))
+        writer.yield(.headers(status, headers))
         writer.yield(.bytes(Data(body.utf8)))
         writer.yield(.end)
         writer.finish()
@@ -81,7 +83,8 @@ final class StubServer: Sendable {
                 return state.replies.isEmpty ? nil : state.replies.removeFirst()
             }
             guard let reply else {
-                Issue.record("Unexpected request to the stub server")
+                // A test that is over may leave a stream trying to reconnect.
+                if server != nil { Issue.record("Unexpected request to the stub server: \(request.url?.path ?? "")") }
                 client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
                 return
             }
@@ -89,11 +92,12 @@ final class StubServer: Sendable {
                 for await step in reply {
                     guard !Task.isCancelled else { return }
                     switch step {
-                    case .headers(let status):
+                    case .headers(let status, let extra):
                         let type = request.url?.path == "/api/stream" && status == 200
                             ? "text/event-stream" : "application/json"
                         let response = HTTPURLResponse(url: request.url!, statusCode: status,
-                                                       httpVersion: "HTTP/1.1", headerFields: ["Content-Type": type])!
+                                                       httpVersion: "HTTP/1.1",
+                                                       headerFields: extra.merging(["Content-Type": type]) { $1 })!
                         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                     case .bytes(let data):
                         client?.urlProtocol(self, didLoad: data)

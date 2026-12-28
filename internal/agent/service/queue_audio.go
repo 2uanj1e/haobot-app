@@ -32,16 +32,21 @@ type queueAudio struct {
 	rate         int
 	last         time.Time
 	ready, early bool
+	over         bool // the listener is done; only the session does not know yet
 }
 
 func (q *queueSession) hear(p []byte, now time.Time) (mute bool) {
 	if q.ctx.Err() != nil {
 		return false
 	}
+	q.last = now
+	if q.over {
+		// The owner hears this. Keep the replay of what they missed.
+		return false
+	}
 	q.recent[q.next] = p
 	q.next = (q.next + 1) % replayFrames
 	q.count = min(q.count+1, replayFrames)
-	q.last = now
 	if !q.ready {
 		// Setup can take several seconds. Let the user hear the call;
 		// do not queue old instructions for later execution.

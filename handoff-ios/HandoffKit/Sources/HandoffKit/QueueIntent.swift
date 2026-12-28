@@ -82,7 +82,7 @@ public enum QueueIntent {
         #"\b(?:no (?:need to )?wait|no longer|not (?:on hold|in (?:the )?queue)|(?:do not|don['’]t) (?:want to )?(?:continue )?(?:wait|press|remain|stay|hold)(?:ing)?)\b"#
     ])
 
-    private static let press = pattern(["按(?!照|顺序|来电顺序)", #"\bpress\b"#])
+    private static let press = pattern(["按(?!照|\(queueOrder))", #"\bpress\b"#])
     private static let continuePrompt = pattern([
         "继续(?:在线)?(?:等候|等待|排队|保持通话)|(?:保留|保持)(?:您的?)?排队位置",
         #"\b(?:continue (?:to )?(?:wait|hold)(?:ing)?|remain on hold|stay on the line|keep your place in (?:the )?queue)\b"#
@@ -90,9 +90,9 @@ public enum QueueIntent {
     private static let explicitQueue = pattern([
         "(?:所有|全部|目前|当前).{0,5}(?:坐席|座席|客服|话务员|线路).{0,6}(?:忙|通话中|其他客户|其他用户)",
         "(?:坐席|座席|客服|话务员|线路).{0,5}(?:忙|通话中).{0,8}(?:等待|等候|稍候|挂机|挂断)",
-        "您(?:的)?前面(?:还)?有.{1,12}(?:排队|等待|等候)|您(?:目前|正在|当前|已经|已进入|现在).{0,4}(?:排队|等待人工|等候人工)",
+        "您(?:的)?前(?:面|方)(?:还)?有.{1,12}(?:排队|等待|等候)|(?:当前|目前|现在)排队人数|您(?:目前|当前|现在)?排在第.{1,4}[位个名]|正在排队中|您(?:目前|正在|当前|已经|已进入|现在).{0,4}(?:排队|等待人工|等候人工)",
         "预计(?:还需|需要|需|您的)?(?:排队|等待|等候)(?:时间|.{1,6}(?:分钟|秒))",
-        "(?:按|按照)(?:来电|呼入)?顺序.{0,5}(?:接听|接通|为您服务)",
+        "按照?\(queueOrder).{0,5}(?:接听|接通|为您服务)",
         "(?:请勿|请不要|请别)(?:挂机|挂断).{0,14}(?:人工|坐席|座席|客服)",
         #"\b(?:please (?:hold|wait) for (?:the )?next available (?:agent|operator|representative)|your call will be answered in the order)"#,
         #"\ball (?:of )?(?:our )?(?:agents|operators|representatives) are (?:currently )?(?:busy|assisting|on (?:other )?calls)"#,
@@ -101,7 +101,7 @@ public enum QueueIntent {
     private static let possibleQueue = pattern([
         "(?:坐席|座席|话务员|人工客服|人工服务|专员).{0,8}(?:接听|接通|等待|等候|忙|来电|通话|其他|转接)",
         "(?:转接|等待|等候|安排).{0,7}(?:人工客服|人工服务|话务员|坐席|座席)",
-        "您的(?:来电|电话)|转接中|请勿挂(?:机|断)|请保持通话|请您耐心等候",
+        "(?:咨询|来电|进线)(?:人数|量)?较多.{0,4}(?:等待|等候|稍候)|您的(?:来电|电话)|转接中|请勿挂(?:机|断)|请保持通话|请您耐心等候",
         #"\b(?:available (?:agent|operator|representative)|your call (?:is|will|has been)|on hold|please hold|remain on the line|stay on the line|in the queue)\b"#
     ])
 }

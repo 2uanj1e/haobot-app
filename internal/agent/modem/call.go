@@ -177,14 +177,34 @@ func (m *Modem) HangupCall(ctx context.Context, id int) error {
 	return err
 }
 
-// HoldCall toggles hold/swap (AT+CHLD=2 holds the active call or swaps;
-// AT+CHLD=2<id> resumes a specific held call).
+// HoldCall puts call id on hold or takes it back. AT+CHLD=2 is the only command
+// for both, and swaps the calls when there are two. It also picks up a waiting
+// call, which nobody asked for, so it is not sent while one rings, nor when the
+// call already is as wanted: a swap asks for both halves, one after the other.
 func (m *Modem) HoldCall(ctx context.Context, id int, held bool) error {
-	cmd := "AT+CHLD=2"
-	if !held && id > 0 {
-		cmd = fmt.Sprintf("AT+CHLD=2%d", id)
+	calls, err := m.Calls(ctx)
+	if err != nil {
+		return err
 	}
-	_, err := m.s.Command(ctx, cmd, shortTimeout)
+	from, to := CallHeld, CallActive
+	if held {
+		from, to = to, from
+	}
+	found := false
+	for _, c := range calls {
+		switch {
+		case c.State == CallWaiting || c.State == CallIncoming:
+			return errors.New("有来电在等待，请先接听或拒接")
+		case c.ID == id && c.State == to:
+			return nil
+		case c.ID == id && c.State == from:
+			found = true
+		}
+	}
+	if !found {
+		return errors.New("通话已变化，请刷新后重试")
+	}
+	_, err = m.s.Command(ctx, "AT+CHLD=2", shortTimeout)
 	return err
 }
 

@@ -213,6 +213,8 @@ export interface LiveCall extends Named, CallSound {
     greeting?: "off" | "armed" | "playing" | "played" | "interrupted";
   };
   silent: boolean;
+  onPhone?: boolean; // an iPhone has this call, so the page only shows it
+  unowned?: boolean; // its caller hears nobody: the assistant lost it
   id: number;
   incoming: boolean;
   state: "active" | "held" | "dialing" | "alerting" | "incoming" | "waiting" | "answering";

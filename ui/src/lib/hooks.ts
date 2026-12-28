@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Status } from "./api";
+import { refreshStatus } from "./refreshStatus";
 
 export function useStatus() {
   return useQuery({ queryKey: ["status"], queryFn: () => api.get<Status>("/api/status"), refetchInterval: 30000 });
@@ -16,14 +17,15 @@ export function useLiveUpdates(enabled: boolean): boolean {
     const es = new EventSource("/api/stream");
     es.onopen = () => setLive(true);
     es.onerror = () => setLive(false);
-    es.addEventListener("status", () => qc.invalidateQueries({ queryKey: ["status"] }));
+    es.addEventListener("status", () => refreshStatus(qc));
     es.addEventListener("messages", () => {
-      for (const key of ["messages", "message", "conversations", "thread", "status", "activity"]) qc.invalidateQueries({ queryKey: [key] });
+      for (const key of ["messages", "message", "conversations", "thread", "activity"]) qc.invalidateQueries({ queryKey: [key] });
+      refreshStatus(qc);
     });
     es.addEventListener("events", () => qc.invalidateQueries({ queryKey: ["events"] }));
     es.addEventListener("calls", () => {
       qc.invalidateQueries({ queryKey: ["calls"] });
-      qc.invalidateQueries({ queryKey: ["status"] });
+      refreshStatus(qc);
       qc.invalidateQueries({ queryKey: ["activity"] });
       qc.invalidateQueries({ queryKey: ["callbacks"] });
     });

@@ -27,6 +27,7 @@ import UIKit
         var muted = false
         var muteRequest: UUID?
         var obsoleteMutes: Set<UUID> = []
+        var ending: Task<Bool, Never>?
         let start = SystemCallStart()
     }
     private var calls: [UUID: Call] = [:]
@@ -257,29 +258,35 @@ import UIKit
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         center.cancelContinuedRedial()
         let id = action.callUUID
-        guard owns(id) else { action.fail(); return }
+        guard owns(id), let entry = calls[id] else { action.fail(); return }
         let result: Task<Bool, Never>
-        if let key = center.systemCalls.callKey(for: id) {
-            let gen = liveGeneration(cardID: key.cardID, recordID: key.recordID)
-            result = center.endCall(cardID: key.cardID, generation: gen)
+        if let ending = entry.ending {
+            // Asked twice, it must not end the call that is being answered since.
+            result = ending
+        } else if let key = center.systemCalls.callKey(for: id) {
+            guard let live = center.liveCall(cardID: key.cardID, recordID: key.recordID) else {
+                // Already over at home: ending it must not end another call.
+                calls.removeValue(forKey: id)
+                if latestStartID == id { latestStartID = calls.keys.first }
+                entry.start.cancel()
+                if calls.isEmpty {
+                    audioActivated = false
+                    voice.didDeactivate()
+                }
+                action.fulfill()
+                return
+            }
+            result = center.endCall(cardID: key.cardID, generation: live.generation)
         } else {
             result = center.endCall()
         }
+        calls[id]?.ending = result
         Task {
             let success = await result.value
+            if !success { calls[id]?.ending = nil }
             guard !action.isComplete else { return }
             if success { action.fulfill() } else { action.fail() }
         }
-    }
-
-    private func liveGeneration(cardID: String, recordID: Int) -> String? {
-        if case let .active(cid, call) = center.phase, cid == cardID, call.recordId == recordID {
-            return call.generation
-        }
-        if let held = center.heldCall, held.cardID == cardID, held.call.recordId == recordID {
-            return held.call.generation
-        }
-        return nil
     }
 
     private func activeSystemCallID() -> UUID? {
@@ -362,5 +369,21 @@ import UIKit
         audioActivated = false
         guard calls.values.contains(where: { $0.start.route == .system }) else { return }
         voice.didDeactivate()
+    }
+}
+
+/// Background time held for one piece of work, given back when it is done
+/// or when iOS says the time is up.
+final class BackgroundTime {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init(name: String) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in self?.end() }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }

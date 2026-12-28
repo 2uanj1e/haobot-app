@@ -131,6 +131,9 @@ private struct AppShell: View {
                     .padding()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(uiColor: .systemGroupedBackground))
+            case .elsewhere:
+                // Nothing to show, and no way to close it.
+                Color.clear.onAppear { model.callPage = nil }
             default:
                 if case let .dial(number, cardID) = model.callPage {
                     DialPadView(library: library, number: number, cardID: cardID)

@@ -23,13 +23,46 @@ export interface AudioSnapshot {
   micSilent: boolean;
   // micInfo describes the capture, e.g. "MacBook Pro 麦克风 · 48000 Hz".
   micInfo: string;
+  // had are the calls this page answered, dialed or took over, by generation;
+  // the one heard last is at the end.
+  had: string[];
 }
+
+// Each page has its own media identity, even for two tabs sharing a session.
+export const callID = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+
+// A reload keeps that identity and the page's calls: the gateway gives a call's
+// sound only to the page that answered it. They are stored only while the page
+// is away, so that a duplicated tab does not get them too.
+const storeKey = "haobot.calls";
+function recall(): { stream: string; had: string[] } {
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(storeKey) ?? "null");
+    sessionStorage.removeItem(storeKey);
+    if (kept) return kept;
+  } catch {
+    /* private mode */
+  }
+  return { stream: callID(), had: [] };
+}
+const page = recall();
+export const pageStream = page.stream;
+window.addEventListener("pagehide", () => {
+  try {
+    sessionStorage.setItem(storeKey, JSON.stringify({ stream: pageStream, had: state.had }));
+  } catch {
+    /* private mode */
+  }
+});
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) recall(); // came back as it was
+});
 
 // A held call can resume on a new socket. Keep the user's own mute choice
 // independent of the temporary queue gate until this generation ends.
 const mutes = new Map<string, { muted: boolean; queueBlocked: boolean }>();
 const openMic = { muted: false, queueBlocked: false };
-let state: AudioSnapshot = { phase: "idle", deviceId: "", generation: "", operation: "", ...openMic, micOk: false, error: "", level: 0, rx: 0, micSilent: false, micInfo: "" };
+let state: AudioSnapshot = { phase: "idle", deviceId: "", generation: "", operation: "", ...openMic, micOk: false, error: "", level: 0, rx: 0, micSilent: false, micInfo: "", had: page.had };
 let rx = 0;
 const listeners = new Set<() => void>();
 const set = (patch: Partial<AudioSnapshot>) => {
@@ -46,7 +79,11 @@ function changeMute(generation: string, patch: Partial<typeof openMic>) {
   if (generation === state.generation) set({ ...next, level: 0, micSilent: false });
 }
 
+// The last few are enough, and a call may be missing from one status.
+const withHad = (...generations: string[]) => [...state.had.filter((g) => !generations.includes(g)), ...generations.filter(Boolean)].slice(-20);
+
 let ctx: AudioContext | null = null;
+let spare: AudioContext | null = null; // see prepare
 let ws: WebSocket | null = null;
 let mic: MediaStream | null = null;
 let player: AudioWorkletNode | null = null;
@@ -214,9 +251,6 @@ async function attachMic(socket: WebSocket) {
   }
 }
 
-// Each page has its own media identity, even for two tabs sharing a session.
-export const callID = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
-export const pageStream = callID();
 export const callAudio = {
   // The dial socket opens by operation. Bind it once and keep it through
   // every retry, even when the gateway assigns a new call record.
@@ -226,7 +260,29 @@ export const callAudio = {
     }
     if (!state.operation || state.generation || state.phase === "idle") return;
     const call = calls.find((c) => !c.incoming && c.operation === state.operation);
-    if (call) set({ generation: call.generation });
+    if (call) set({ generation: call.generation, had: withHad(call.generation) });
+  },
+
+  // keep marks calls as this page's before their sound starts, in case the
+  // gateway's reply gets lost; forget takes that back when it refused.
+  keep(...generations: string[]) {
+    set({ had: withHad(...generations) });
+  },
+
+  forget(...generations: string[]) {
+    set({ had: state.had.filter((g) => !generations.includes(g)) });
+  },
+
+  // prepare opens the audio inside the click, for a start that has to wait for
+  // the gateway; release closes it if none came.
+  prepare() {
+    spare ??= new AudioContext({ latencyHint: "interactive" });
+    void spare.resume();
+  },
+
+  release() {
+    spare?.close().catch(() => {});
+    spare = null;
   },
 
   // start must run inside a click handler: browsers only allow audio after a
@@ -237,7 +293,8 @@ export const callAudio = {
     set({ phase: "connecting", deviceId, generation, operation, error: "", ...(mutes.get(generation) ?? openMic), micOk: false, rx: 0, micSilent: false, micInfo: "" });
     let starting: AudioContext | null = null;
     try {
-      ctx = starting = new AudioContext({ latencyHint: "interactive" });
+      ctx = starting = spare ?? new AudioContext({ latencyHint: "interactive" });
+      spare = null;
       const [canOpus] = await Promise.all([opusWorks, ctx.audioWorklet.addModule("/pcm-worklet.js")]);
       if (ctx !== starting) return;
       player = new AudioWorkletNode(ctx, "pcm-player", { outputChannelCount: [1] });
@@ -277,19 +334,23 @@ export const callAudio = {
       // joins when the permission prompt is answered, so an unanswered
       // prompt never blocks hearing the other side.
       socket.onopen = () => {
-        if (ws === socket) set({ phase: "live", error: state.micOk ? "" : "正在请求麦克风权限…" });
+        // Only now is it known that the call is this page's: the gateway
+        // refuses the sound of another one's.
+        if (ws === socket) set({ phase: "live", error: state.micOk ? "" : "正在请求麦克风权限…", ...(listening ? {} : { had: withHad(state.generation) }) });
       };
       if (!listening) void attachMic(socket);
       await ctx.resume();
     } catch (e) {
       if (ctx !== starting) return;
       callAudio.stop();
-      set({ phase: "error", deviceId, error: `无法启动通话音频：${(e as Error).message}` });
+      set({ phase: "error", deviceId, generation, operation, error: `无法启动通话音频：${(e as Error).message}` });
     }
   },
 
+  // takeMicrophone turns listening to the assistant's call into talking on it.
   takeMicrophone() {
-    if (ws && !mic) void attachMic(ws);
+    if (state.phase === "error") void callAudio.start(state.deviceId, state.generation);
+    else if (ws && !mic) void attachMic(ws);
   },
 
   stopRedial(operation?: string, generation?: string) {

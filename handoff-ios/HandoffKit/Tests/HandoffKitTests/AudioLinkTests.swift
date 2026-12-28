@@ -255,12 +255,13 @@ extension TestSocket {
         defer { link.stop() }
         link.start { _ in }
         try await waitUntil { link.state == .open }
+        let lastAudio = ContinuousClock.now
         first.packet()
         try await waitUntil { first.reads.withLock { $0 } == 2 }
         first.fail()
         try await waitUntil { link.state == .lost }
         #expect(link.notice == "通话已变化，请确认当前通话")
-        #expect(!link.showsTrouble)
+        #expect(!link.showsTrouble || ContinuousClock.now - lastAudio >= .milliseconds(400))
         link.stop()
         try await Task.sleep(for: .milliseconds(600))
         #expect(!link.showsTrouble)
@@ -284,10 +285,10 @@ extension TestSocket {
         let lastAudio = ContinuousClock.now
         first.fail()
         try await waitUntil { link.recovering }
-        #expect(!link.showsTrouble)
+        #expect(!link.showsTrouble || ContinuousClock.now - lastAudio >= .milliseconds(200))
         try await waitUntil { link.showsTrouble }
         #expect(ContinuousClock.now - lastAudio >= .milliseconds(200))
-        #expect(link.state == .lost)
+        try await waitUntil { link.state == .lost }
         // Reconnecting by hand keeps the message until audio flows again.
         link.reconnect()
         try await waitUntil { link.state == .open }

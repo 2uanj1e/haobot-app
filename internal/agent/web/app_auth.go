@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -116,6 +117,8 @@ var appRoutes = map[string]bool{
 type phoneIDKey struct{}
 
 func (s *Server) requirePhone(w http.ResponseWriter, r *http.Request, token string, next http.HandlerFunc) {
+	// The app gives deadlines by this clock; the phone's own may be off.
+	w.Header().Set("X-Gateway-Time", strconv.FormatInt(time.Now().UnixMilli(), 10))
 	phone, err := s.Store.AppDeviceByToken(r.Context(), hashToken(token), time.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusUnauthorized, apiError{Error: "这台手机已被移除，请重新扫码", Code: "phone_removed"})

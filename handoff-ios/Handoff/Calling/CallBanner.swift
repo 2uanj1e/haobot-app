@@ -65,10 +65,16 @@ struct CallBanner: View {
     private func waitingIncoming(_ waiting: CallCenter.WaitingCall) -> some View {
         let name = model.names.name(waiting.call.number, server: waiting.call.name)
         let unavailable = !model.freshStatus || model.isOffline || model.requestingCall || center.switching
+        // Somebody else's call has no page of its own to open.
+        let page: AppModel.CallPage? = switch center.phase {
+        case .elsewhere, .idle, .ended: nil
+        case .assistant: .assistant
+        case .ringing, .connecting, .active: .phone
+        }
         return strip {
             HStack(spacing: 12) {
                 Button {
-                    model.callPage = .phone
+                    if let page { model.callPage = page }
                 } label: {
                     Text("新来电：\(name)")
                         .lineLimit(2)
@@ -76,7 +82,8 @@ struct CallBanner: View {
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
                 }
-                .accessibilityHint("打开通话界面")
+                .disabled(page == nil)
+                .accessibilityHint(page == nil ? "" : "打开通话界面")
                 .accessibilityIdentifier("waiting.banner")
                 Button {
                     guard !declining else { return }
@@ -92,14 +99,14 @@ struct CallBanner: View {
                 .accessibilityIdentifier("waiting.banner.decline")
                 .disabled(unavailable)
                 Button {
+                    // The page opens with the call, see AppModel.observeCall.
                     model.answerWaiting(center, holdCurrent: true)
-                    model.callPage = .phone
                 } label: {
                     bannerIcon("phone.fill", color: .green)
                 }
                 .accessibilityLabel("保持并接听")
                 .accessibilityIdentifier("waiting.banner.holdAccept")
-                .disabled(unavailable)
+                .disabled(unavailable || !center.canHoldCurrent)
             }
             .buttonStyle(.plain)
             .disabled(declining)

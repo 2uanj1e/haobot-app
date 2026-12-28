@@ -117,14 +117,14 @@ type UA struct {
 	client *sipgo.Client
 
 	mu         sync.Mutex
-	holdMu     sync.Mutex // held outside mu for hold/resume/answer-with-hold
+	holding    chan struct{} // taken by the one hold, resume or answer under way, see serially
 	state      State
 	reg        *registration
 	ending     Ending
 	calls      []*call // at most two calls: active/dialing/held and/or waiting
 	callSeq    int
-	unanswered int // most recent unconnected outgoing call, see CanRedial
-	stopping   bool
+	unanswered int  // most recent unconnected outgoing call, see CanRedial
+	stopping   bool // dropCall is ending the calls of a registration that is over
 	// The short messages of ours without a report yet, by the Call-ID of
 	// their MESSAGE, and the last RP message reference used.
 	submissions map[string]*submission
@@ -209,7 +209,7 @@ func New(cfg Config) (*UA, error) {
 	cfg.Log = slog.New(maskedErrs{cfg.Log.Handler(), cfg.clean})
 	u := &UA{
 		cfg: cfg, domain: cfg.Identity.Domain(), st: cfg.Net, log: cfg.Log,
-		changes: make(chan struct{}, 1), kick: make(chan kick, 1),
+		changes: make(chan struct{}, 1), kick: make(chan kick, 1), holding: make(chan struct{}, 1),
 		// Not from 0 again: a report to the last UA of this SIM may be late.
 		smsRef: byte(randUint32()), done: make(chan struct{}),
 	}
@@ -392,6 +392,9 @@ func (u *UA) Run(ctx context.Context) error {
 		}
 	}
 	for {
+		u.mu.Lock()
+		u.stopping, u.unanswered = false, 0 // dropCall was for the last registration's calls
+		u.mu.Unlock()
 		err := u.precheck(ctx)
 		if err == nil {
 			err = u.registerFresh(ctx, at)

@@ -71,7 +71,8 @@ struct QueuePromptPanel: View {
     var body: some View {
         let attention = queue?.needsOwner == true || pending
         let offer = queue == nil && !pending ? initial : nil
-        let layout = type.isAccessibilitySize || offer != nil ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+        let large = type.isAccessibilitySize
+        let layout = large || offer != nil ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
                                                              : AnyLayout(HStackLayout(spacing: 12))
         VStack(alignment: .leading, spacing: 12) {
             layout {
@@ -84,13 +85,13 @@ struct QueuePromptPanel: View {
                             .font(.headline)
                             .accessibilityIdentifier("call.queue.status")
                     }
-                    Text(detail).font(.subheadline).foregroundStyle(.secondary)
+                    if !large { Text(detail).font(.subheadline).foregroundStyle(.secondary) }
                 }
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if let offer {
-                    let actions = type.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading))
-                                                           : AnyLayout(HStackLayout(spacing: 12))
+                    let actions = large ? AnyLayout(VStackLayout(alignment: .leading))
+                                        : AnyLayout(HStackLayout(spacing: 12))
                     actions {
                         Button("按 \(offer.key) 并开始等候") { action(offer) }
                             .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
@@ -117,6 +118,11 @@ struct QueuePromptPanel: View {
                     .tint(attention ? Color.green : Color.blue)
                     .foregroundStyle(.white)
                     .disabled(busy)
+                }
+                // Above the button, text this large would push it out of sight,
+                // and the hint is only there for a while.
+                if large {
+                    Text(detail).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading)
                 }
             }
             if let replay, queue?.needsOwner == true {

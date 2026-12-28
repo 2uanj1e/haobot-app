@@ -51,9 +51,12 @@ type subscriber struct {
 	responses    []string   // what the UE answered the network's requests
 	lastResponse int        // the UE's last final answer to an INVITE
 	busyInvites  int        // remaining outgoing INVITEs to answer with 486
+	strayed      []string   // the UE's requests in calls without the call's route set
 	inviteURI    string     // Request-URI of the UE's last INVITE
+	byeURI       string     // and of its last BYE
 	dtmf         []byte
 	updContact   string // Contact of the UE's last UPDATE
+	updRefresher string // who it said refreshes the session: "uac", the UE, or "uas"
 
 	transfers map[string]*transfer // MESSAGEs the UE has yet to report on, by Call-ID
 }

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
 )
@@ -243,7 +244,16 @@ func (s *Service) takeover(ctx context.Context) error {
 		}
 		s.publishListeners()
 		s.audioMu.Unlock()
-		s.update(func(snap *Snapshot) { snap.Assistant = AssistantState{}; snap.Calls = []CallInfo{t.info} })
+		s.update(func(snap *Snapshot) {
+			snap.Assistant = AssistantState{}
+			// Only this one changed; another may wait.
+			snap.Calls = slices.Clone(snap.Calls)
+			for i := range snap.Calls {
+				if snap.Calls[i].Generation == t.info.Generation {
+					snap.Calls[i] = t.info
+				}
+			}
+		})
 		s.note(ctx, "info", "已从 AI 助手接过通话")
 		return nil
 	})

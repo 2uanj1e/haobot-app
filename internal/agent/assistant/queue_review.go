@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -65,7 +66,7 @@ var (
 	neverSpeak   = regexp.MustCompile(`智能|机器人|语音助手|自助|系统|录音|排队|选择|继续等|自动|按键|留言|\b(?:virtual|automated|voice mail|voicemail|robot|bot|recorded|queue)\b`)
 	privateWords = regexp.MustCompile(`验证码|账号|帐号|密码|支付|扣费|付费|授权|银行卡|身份证|证件|住址|案件编号|案号|联系方式|手机号|\b(?:password|account|passcode|code|credit card|pin|address|phone number|payment|verification)\b|[0-9零一二三四五六七八九幺〇]{6,}|@|https?://`)
 	// Only noninteractive phone-system-like snippets merit an extra request.
-	reviewable = regexp.MustCompile(`转接|为您|来电|接听|通话|热线|客服|话务员|服务代表|坐席|座席|专员|接线|\b(?:call|caller|operator|line|agent|representative|assist|assistance|service)\b`)
+	reviewable = regexp.MustCompile(`转接|接通|接入|分配|为您|来电|接听|通话|热线|客服|人工|话务员|服务代表|坐席|座席|专员|接线|公众号|官网|网站|\b(?:call|calls|caller|operator|line|agent|agents|representative|assist|assistance|service|connecting|connected|transferring|transferred|website|online)\b`)
 )
 
 // This excerpt is only for the call owner. Never put it in status, logs or
@@ -104,12 +105,15 @@ func reviewLine(text string) string {
 	return text
 }
 
-func (t *queueTurns) reviewUnknown(text string, now time.Time) bool {
+// reviewUnknown asks the model about text, which may begin with a greeting
+// said before the last statement. A recording often repeats only the latter.
+func (t *queueTurns) reviewUnknown(text, last string, now time.Time) bool {
 	line := reviewLine(text)
+	last = reviewLine(last)
 	if line == "" || t.reviewer == nil {
 		return false
 	}
-	if t.cachedWaiting == line {
+	if slices.Contains(t.cachedWaiting[:], line) {
 		t.waiting(text)
 		return true
 	}
@@ -120,7 +124,7 @@ func (t *queueTurns) reviewUnknown(text string, now time.Time) bool {
 	t.early(true)
 	result := make(chan string, 1)
 	t.review = result
-	t.reviewText = line
+	t.reviewText, t.reviewLast = line, last
 	ctx, cancel := context.WithTimeout(t.ctx, 1200*time.Millisecond)
 	t.reviewStop = cancel
 	lines := append([]string(nil), t.history...)

@@ -91,11 +91,21 @@ func watchStates(e *env) (states func() []CallState, stop func()) {
 // dialActive places a call that the core answers.
 func dialActive(t *testing.T, e *env) {
 	t.Helper()
+	acks := func() (n int) {
+		for _, r := range e.core.Requests(testNumber) {
+			if strings.HasPrefix(r, "ACK ") {
+				n++
+			}
+		}
+		return n
+	}
+	before := acks()
 	if err := e.ua.Dial(ctxT(t), "13800009999"); err != nil {
 		t.Fatal(err)
 	}
 	callIs(t, e, Active)
-	waitFor(t, 3*time.Second, "core active", func() bool { return e.core.CallState(testNumber) == "active" })
+	// Without our ACK the core ends the call later, and a test may cut the line now.
+	waitFor(t, 3*time.Second, "core active", func() bool { return e.core.CallState(testNumber) == "active" && acks() > before })
 }
 
 // audio is the call's voice, or skips the test in a build without AMR.

@@ -66,7 +66,9 @@ type serverEvent struct {
 	CallID     string `json:"call_id"`
 	ItemID     string `json:"item_id"`      // ASR final, to discard redelivery
 	AudioEndMS int    `json:"audio_end_ms"` // VAD end position in the audio stream
-	Error      *struct {
+	// AudioStartMS is where in the stream the VAD heard speech begin.
+	AudioStartMS int `json:"audio_start_ms"`
+	Error        *struct {
 		Type    string `json:"type"`
 		Code    string `json:"code"`
 		Message string `json:"message"`

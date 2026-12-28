@@ -252,7 +252,7 @@ private nonisolated final class Capture: Sendable {
             do { try await Task.sleep(for: .milliseconds(800)) } catch { return }
             guard !Task.isCancelled, let self, let link, self.link === link,
                   self.source == nil, !self.interrupted, !self.invalidated,
-                  !self.appSessionActive, self.microphone == .enabled else { return }
+                  !self.appSessionActive, self.microphone != .listening else { return }
             Self.log.notice("system audio still inactive 800ms after link start/deactivate; reactivating session")
             do {
                 try self.configureSession()
@@ -276,7 +276,11 @@ private nonisolated final class Capture: Sendable {
     }
 
     private func configureSession() throws {
-        try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP])
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP])
+        // Off by default while a microphone is in use, which would silence the
+        // vibration that says a person answered the queue.
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
     }
 
     private func endAppSession() {
@@ -343,7 +347,7 @@ private nonisolated final class Capture: Sendable {
         guard !appSessionActive else { return }
         io.deactivate()
         stopGraph()
-        if let link, microphone == .enabled, !invalidated, !Self.simulatedIO {
+        if let link, microphone != .listening, !invalidated, !Self.simulatedIO {
             scheduleAudioWatchdog(for: link)
         }
     }

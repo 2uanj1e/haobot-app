@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -297,5 +299,91 @@ func TestQueueGreetingOnWire(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// The deadline is the offer's, not one that starts when the request arrives.
+func TestQueueLateInitialKey(t *testing.T) {
+	for delay, pressed := range map[time.Duration]int{200 * time.Millisecond: 1, 4 * time.Second: 1, 4600 * time.Millisecond: 0, 9 * time.Second: 0} {
+		synctest.Test(t, func(t *testing.T) {
+			q := &queueFake{make(chan QueueEvent, 1), nil, make(chan struct{})}
+			s, f := voiceReadyService(t, Options{Queue: q})
+			a, l := dialOwner(t, s, false)
+			defer l.Close()
+			f.set(func(f *healthModem) { f.calls[0].State = modem.CallActive })
+			var options QueueOptions
+			// An app of a test build once sent the time left as well.
+			body := fmt.Sprintf(`{"queueRevision":0,"initialKey":"1","initialKeyTTL":4500,"initialKeyExpiresAt":%d}`, time.Now().Add(4500*time.Millisecond).UnixMilli())
+			if err := json.Unmarshal([]byte(body), &options); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(delay)
+			err := s.ConfigureQueue(WithCallTarget(t.Context(), a), true, options)
+			if pressed == 0 && !errors.Is(err, errExpiredKey) || pressed == 1 && err != nil {
+				t.Errorf("%v late: %v", delay, err)
+			}
+			wantCommandCount(t, f, "AT+VTS=1", pressed)
+		})
+	}
+}
+
+// The other party speaks while the session still handles something else. The
+// owner hears them at once and can replay what was said before.
+func TestQueueHandoffWhileSessionIsBusy(t *testing.T) {
+	for _, kind := range []string{"human", "attention"} {
+		for _, busy := range []time.Duration{0, 2 * time.Second, 4 * time.Second, 20 * time.Second} {
+			synctest.Test(t, func(t *testing.T) {
+				port, remote := net.Pipe()
+				defer remote.Close()
+				q := &queueFake{make(chan QueueEvent, 1), make(chan []byte, 4), make(chan struct{})}
+				s, f := voiceReadyService(t, Options{Queue: q, OpenAudio: func() (io.ReadWriteCloser, error) { return port, nil }})
+				a, l := dialOwner(t, s, false)
+				ctx := WithCallTarget(t.Context(), a)
+				f.set(func(f *healthModem) { f.calls[0].State = modem.CallActive })
+				if err := s.ConfigureQueue(ctx, true, QueueOptions{Revision: new(int), SpeakOnHuman: true}); err != nil {
+					t.Fatal(err)
+				}
+				hear := func(voice []byte, frames int) (audible int) {
+					for range frames {
+						time.Sleep(20 * time.Millisecond)
+						if _, err := remote.Write(voice); err != nil {
+							t.Fatal(err)
+						}
+						synctest.Wait()
+						if bytes.Equal(<-l.Frames(), voice) {
+							audible++
+						}
+					}
+					return audible
+				}
+				opening, later := bytes.Repeat([]byte{50, 20}, audioFrame/2), bytes.Repeat([]byte{70, 30}, audioFrame/2)
+				if n := hear(opening, 50); n != 0 {
+					t.Fatalf("%d frames of the queue were audible", n)
+				}
+				go s.Do(context.Background(), func(context.Context, *modem.Modem) error {
+					time.Sleep(busy)
+					return nil
+				})
+				time.Sleep(time.Millisecond)
+				q.events <- QueueEvent{Kind: kind, Confident: true, Text: "您好，请问有什么可以帮您？", Expires: time.Now().Add(3 * time.Second)}
+				synctest.Wait()
+				frames := int(busy/(20*time.Millisecond)) + 50
+				if n := hear(later, frames); n != frames {
+					t.Errorf("%s, busy for %v: only %d of %d frames audible", kind, busy, n, frames)
+				}
+				c := s.Snapshot().Calls
+				if len(c) != 1 || c[0].Queue == nil || c[0].Queue.State != kind || !c[0].Queue.CanReplay {
+					t.Fatalf("%s, busy for %v: %+v", kind, busy, c)
+				}
+				// A greeting this late would talk over the other party.
+				if playing := c[0].Queue.Greeting == "playing"; playing != (kind == "human" && busy == 0) {
+					t.Errorf("%s, busy for %v: greeting %s", kind, busy, c[0].Queue.Greeting)
+				}
+				replay, err := s.ReplayQueue(ctx)
+				if err != nil || !bytes.Equal(replay.Audio[44:], bytes.Repeat(opening, 50)) {
+					t.Errorf("%s, busy for %v: replay of %d bytes, %v", kind, busy, len(replay.Audio), err)
+				}
+			})
+		}
 	}
 }

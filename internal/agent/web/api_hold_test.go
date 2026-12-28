@@ -12,6 +12,7 @@ import (
 
 	"github.com/f0rmatting/haobot/internal/agent/hostvoice"
 	"github.com/f0rmatting/haobot/internal/agent/modem"
+	"github.com/f0rmatting/haobot/internal/agent/pcm"
 	"github.com/f0rmatting/haobot/internal/agent/service"
 	"github.com/f0rmatting/haobot/internal/agent/simmodem"
 	"github.com/f0rmatting/haobot/internal/agent/transport"
@@ -110,6 +111,17 @@ func TestHostCallWaitingAndHoldAPI(t *testing.T) {
 		return len(svc.Snapshot().Calls) == 2 && svc.Snapshot().Calls[1].State == modem.CallWaiting
 	})
 	gen3 := svc.Snapshot().Calls[1].Generation
+	// A page has to answer first and open the sound of the call after that.
+	listen := func(gen string) error {
+		l, err := svc.AttachCallAudio(service.CallTarget{Phone: svc.Snapshot().Calls[0].Owner.Phone, Stream: "phone-1", Generation: gen, State: "owned"}, pcm.Wide)
+		if err == nil {
+			l.Close()
+		}
+		return err
+	}
+	if listen(gen3) == nil {
+		t.Error("a call still waiting took the sound")
+	}
 	if w := postPhoneCall(t, s, d.IMEI(), "answer", gen3, "ringing", `{"hold":true}`); w.Code != 200 {
 		t.Fatalf("hold & accept: %d %s", w.Code, w.Body)
 	}
@@ -117,6 +129,12 @@ func TestHostCallWaitingAndHoldAPI(t *testing.T) {
 		c := svc.Snapshot().Calls
 		return len(c) == 2 && c[0].Generation == gen1 && c[0].State == modem.CallHeld && c[1].Generation == gen3 && c[1].State == modem.CallActive
 	})
+	if err := listen(gen3); err != nil {
+		t.Error("no sound after the answer:", err)
+	}
+	if listen(gen1) == nil {
+		t.Error("a call on hold took the sound")
+	}
 
 	// Swap back via POST /call/hold {"held":false} on held call 1.
 	if w := postPhoneCall(t, s, d.IMEI(), "hold", gen1, "owned", `{"held":false}`); w.Code != 200 {

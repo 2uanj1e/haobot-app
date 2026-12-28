@@ -158,6 +158,52 @@ import Testing
         #expect(c.canContinueRedial(cardID: "sim", generation: "old"))
     }
 
+    // The hangup may take longer than the wait for an empty line that follows.
+    @Test func slowHangupStillRestarts() async throws {
+        defer { server.close() }
+        let (c, _) = try await connected()
+        let end = server.exchange()
+        server.reply()
+        let task = Task {
+            await c.continueRedial(cardID: "sim", generation: "old", ready: { true }) { number, card in
+                _ = c.beginDial(number, cardID: card, redial: true)
+            }
+        }
+        try await waitUntil { server.requests.count == 2 }
+        try await Task.sleep(for: .milliseconds(8300))
+        c.update([try card("empty")])
+        finishReply(end, #"{"ok":true}"#)
+        #expect(await task.value)
+    }
+
+    @Test func lineThatNeverEmptiesIsReported() async throws {
+        defer { server.close() }
+        let (c, _) = try await connected()
+        server.reply()
+        let ok = await c.continueRedial(cardID: "sim", generation: "old", ready: { true }) { _, _ in
+            Issue.record("restarted on a line still in use")
+        }
+        #expect(!ok)
+        #expect(c.notice == "电话已挂断，没能继续重拨")
+        #expect(!c.continuingRedial)
+    }
+
+    @Test func mailboxWindowFollowsThisPhonesClock() async throws {
+        defer { server.close() }
+        let answered = try Date("2026-12-25T10:01:00Z", strategy: .iso8601)
+        for (age, open) in [(-30.0, true), (-0.4, true), (0.4, true), (19, true), (30, false)] {
+            let c = CallCenter(api: server.api, audio: audio, rules: { nil }, now: { answered.addingTimeInterval(age) })
+            server.reply()
+            await c.beginDial("12368", cardID: "sim", redial: true)?.value
+            let op = server.requests.last?.value(forHTTPHeaderField: "X-Call-Operation")
+            #expect(c.voicemailDeadline(generation: "old") == nil)
+            c.update([try card(operation: op)])
+            #expect((c.voicemailDeadline(generation: "old") != nil) == open, "\(age)")
+            c.update([try card("empty")])
+            #expect(c.voicemailDeadline(generation: "old") == nil)
+        }
+    }
+
     @Test func rejectsOrdinaryAndChangedNumbers() async throws {
         defer { server.close() }
         let (ordinary, _) = try await connected(redial: false)

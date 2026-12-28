@@ -15,23 +15,29 @@ extension CallScope {
 /// A short check of a confirmed redial only. The owner of the call
 /// must independently validate the live leg before performing an action.
 public struct VoicemailCheck: Sendable {
-    public static let window: TimeInterval = 20
-    let answered: Date
+    public static let window: Duration = .seconds(20)
+    let deadline: ContinuousClock.Instant
     let locale: Locale
     let report: @MainActor @Sendable (VoicemailIntent.Decision) -> Void
 
-    public init(answered: Date, locale: Locale, report: @escaping @MainActor @Sendable (VoicemailIntent.Decision) -> Void) {
-        self.answered = answered
+    public init(deadline: ContinuousClock.Instant, locale: Locale,
+                report: @escaping @MainActor @Sendable (VoicemailIntent.Decision) -> Void) {
+        self.deadline = deadline
         self.locale = locale
         self.report = report
     }
 
-    public static func withinWindow(_ answered: Date?, now: Date = .now) -> Bool {
-        guard let answered else { return false }
-        // Gateway start times are truncated to seconds. Do not act on a
-        // missing, future or expired clock reading.
-        return (0..<window).contains(now.timeIntervalSince(answered))
+    /// When the check of a call first seen answered now has to end. The answer
+    /// time is the gateway's, and the two clocks may differ: one in the future
+    /// is only that, and counts as now. From here on this phone's own steady
+    /// clock decides, so that the window neither closes early nor reopens.
+    static func deadline(answered: Date?, now: Date, instant: ContinuousClock.Instant = .now) -> ContinuousClock.Instant? {
+        guard let answered else { return nil }
+        let left = window - .seconds(max(0, now.timeIntervalSince(answered)))
+        return left > .zero ? instant + left : nil
     }
+
+    public var isOpen: Bool { .now < deadline }
 }
 
 /// A suggestion is advisory only. This type has no API or call-control handle.
@@ -61,6 +67,9 @@ public struct VoicemailCheck: Sendable {
     @ObservationIgnored private var packets: AsyncStream<Data>.Continuation?
     @ObservationIgnored private var listener: Task<Void, Never>?
     @ObservationIgnored private var expiry: Task<Void, Never>?
+    @ObservationIgnored private var shownUntil = ContinuousClock.now
+    @ObservationIgnored private var listenAgain: (@MainActor () -> Void)?
+    @ObservationIgnored private var rest: Duration = .zero
     @ObservationIgnored private var token = UUID()
     @ObservationIgnored private var dismissed: String?
     @ObservationIgnored private var mailbox: VoicemailCheck?
@@ -74,14 +83,18 @@ public struct VoicemailCheck: Sendable {
     }
 
     @discardableResult public func start(generation: String, lifetime: Duration = .seconds(25),
-                      voicemail: VoicemailCheck? = nil, detectMusic: Bool = false, offerKey: Bool = false,
+                      rest: Duration = .seconds(30), voicemail: VoicemailCheck? = nil, detectMusic: Bool = false, offerKey: Bool = false,
                       transcribe: @escaping Transcribe, classify: @escaping Classify) -> UUID? {
         stop()
         guard !generation.isEmpty, generation != dismissed else { return nil }
         mailbox = voicemail
         let session = token
         self.generation = generation
-        keepListeningForKey = offerKey
+        listenAgain = { [weak self] in
+            self?.listen(generation, session: session, lifetime: lifetime, offerKey: offerKey,
+                         transcribe: transcribe, classify: classify)
+        }
+        self.rest = rest
         if detectMusic {
             let frames = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(50))
             musicPackets = frames.continuation
@@ -91,9 +104,18 @@ public struct VoicemailCheck: Sendable {
                 }
             }
         }
-        if let voicemail, VoicemailCheck.withinWindow(voicemail.answered) {
+        if let voicemail, voicemail.isOpen {
             startSignalCheck(voicemail, generation: generation, session: session)
         }
+        listen(generation, session: session, lifetime: lifetime, offerKey: offerKey,
+               transcribe: transcribe, classify: classify)
+        return session
+    }
+
+    private func listen(_ generation: String, session: UUID, lifetime: Duration, offerKey: Bool,
+                        transcribe: @escaping Transcribe, classify: @escaping Classify) {
+        keepListeningForKey = offerKey
+        keyPrompt = QueueKeyPrompt(midway: true)
         // Keep up to three seconds during cold speech-model startup. Nothing
         // from before this call's explicit eligibility is retained.
         let stream = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(150))
@@ -118,7 +140,6 @@ public struct VoicemailCheck: Sendable {
                 if self?.signalTask != nil { self?.detection = .matchingAudio }
             }
         }
-        return session
     }
 
     public func speechAvailable(_ available: Bool, for generation: String) {
@@ -132,18 +153,29 @@ public struct VoicemailCheck: Sendable {
     /// Invalidate it on the next speech, even before finalization.
     public func offerFinal(_ text: String, for generation: String) {
         guard generation == self.generation, keepListeningForKey, listener != nil else { return }
-        clearOffer()
+        dropOffer()
         guard let key = keyPrompt.consume(text) else { return }
         let offer = QueueKeyOffer(generation: generation, key: key, deadline: .now + .seconds(5))
         keyOffer = offer
         keyExpiry = Task { [weak self] in
             do { try await Task.sleep(until: offer.deadline, clock: .continuous) } catch { return }
-            if self?.keyOffer == offer { self?.clearOffer() }
+            if self?.keyOffer == offer { self?.dropOffer() }
         }
-        suggest(generation, session: token, lifetime: .seconds(25))
+        if shownFor == nil {
+            suggest(generation, session: token, lifetime: .seconds(25))
+        } else if shownUntil < offer.deadline {
+            // The hint may be almost over. It must not take the key with it.
+            hideHint(generation, session: token, at: offer.deadline)
+        }
     }
 
+    /// The other party goes on speaking. This may already be another choice.
     public func clearOffer() {
+        dropOffer()
+        keyPrompt.hear()
+    }
+
+    private func dropOffer() {
         keyExpiry?.cancel()
         keyExpiry = nil
         keyOffer = nil
@@ -151,16 +183,15 @@ public struct VoicemailCheck: Sendable {
 
     public func consume(_ offer: QueueKeyOffer, for generation: String) -> Bool {
         guard keyOffer == offer, generation == shownFor, offer.isCurrent(for: generation) else { return false }
-        clearOffer()
+        dropOffer()
         return true
     }
 
     private func startSignalCheck(_ check: VoicemailCheck, generation: String, session: UUID) {
         checking = generation
         detection = .starting
-        let remaining = max(0, VoicemailCheck.window + check.answered.timeIntervalSinceNow)
         windowEnd = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            do { try await Task.sleep(until: check.deadline, clock: .continuous) } catch { return }
             if self?.token == session { self?.finishMailbox() }
         }
         // Separate feed: startup, a missing language pack or a recognizer
@@ -196,7 +227,7 @@ public struct VoicemailCheck: Sendable {
     private func resolve(_ decision: VoicemailIntent.Decision, session: UUID) {
         guard session == token, let check = mailbox else { return }
         finishMailbox()
-        guard VoicemailCheck.withinWindow(check.answered) else { return }
+        guard check.isOpen else { return }
         if decision == .retry {
             packets?.finish()
             packets = nil
@@ -211,7 +242,7 @@ public struct VoicemailCheck: Sendable {
     private func checkMailbox(_ text: String, session: UUID) async -> Bool {
         guard token == session else { return false }
         guard let check = mailbox else { return true }
-        guard VoicemailCheck.withinWindow(check.answered) else {
+        guard check.isOpen else {
             finishMailbox()
             return true
         }
@@ -240,9 +271,25 @@ public struct VoicemailCheck: Sendable {
         if keepListeningForKey { finishMailbox() } else { finishAudio() }
         musicSuggested = music
         shownFor = generation
+        hideHint(generation, session: session, at: .now + lifetime)
+    }
+
+    private func hideHint(_ generation: String, session: UUID, at end: ContinuousClock.Instant) {
+        shownUntil = end
+        expiry?.cancel()
         expiry = Task { [weak self] in
-            do { try await Task.sleep(for: lifetime) } catch { return }
-            if self?.shownFor == generation { self?.dismiss(generation) }
+            do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
+            guard let self, token == session, shownFor == generation else { return }
+            // Nobody said no. A menu's music or one busy desk may have set it
+            // off, with the real queue still to come: rest, then listen for
+            // it again. Not for music, which would offer it over and over.
+            dropOffer()
+            finishAudio()
+            musicSuggested = false
+            shownFor = nil
+            do { try await Task.sleep(for: rest) } catch { return }
+            guard token == session else { return }
+            listenAgain?()
         }
     }
 
@@ -270,7 +317,7 @@ public struct VoicemailCheck: Sendable {
     public func stop() {
         token = UUID()
         generation = nil
-        clearOffer()
+        dropOffer()
         keyPrompt = QueueKeyPrompt()
         keepListeningForKey = false
         speechUnavailable = false
@@ -278,6 +325,7 @@ public struct VoicemailCheck: Sendable {
         finishAudio()
         expiry?.cancel()
         expiry = nil
+        listenAgain = nil
         shownFor = nil
     }
 }

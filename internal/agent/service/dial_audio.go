@@ -33,6 +33,6 @@ func (s *Service) claimRecordingFor(t *trackedCall) {
 		if t.rec == nil {
 			t.rec = b.rec
 		}
-		b.recordID, b.byAI = t.info.RecordID, t.byAI
+		b.recordID, b.byAI = t.info.RecordID, t.hadAI
 	}
 }

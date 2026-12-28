@@ -273,10 +273,15 @@ func (c *AssistantCall) Lines() []TranscriptLine {
 
 // SaveNote stores the transcript and summary (both JSON) with the call.
 func (c *AssistantCall) SaveNote(ctx context.Context, transcript, summary string) error {
-	err := c.svc.store.SaveCallNote(ctx, c.RecordID, transcript, summary)
-	c.svc.hub.Publish(TopicCalls)
+	return c.svc.saveNote(ctx, c.RecordID, transcript, summary)
+}
+
+// saveNote stores what the owner is to know of a call, and announces it.
+func (s *Service) saveNote(ctx context.Context, recordID int64, transcript, summary string) error {
+	err := s.store.SaveCallNote(ctx, recordID, transcript, summary)
+	s.hub.Publish(TopicCalls)
 	if err == nil {
-		c.svc.callEvent(ctx, CallEventNote, c.RecordID)
+		s.callEvent(ctx, CallEventNote, recordID)
 	}
 	return err
 }
@@ -410,7 +415,7 @@ func (s *Service) assistantAnswer(ctx context.Context, m *modem.Modem, t *tracke
 		s.update(func(snap *Snapshot) { snap.Assistant.AnswerAt = time.Time{} })
 		return friendly(err)
 	}
-	t.aiAt, t.byAI, t.pickup = time.Time{}, true, true
+	t.aiAt, t.byAI, t.hadAI, t.pickup = time.Time{}, true, true, true
 	s.store.SetCallHandler(ctx, t.info.RecordID, store.HandledByAssistant)
 	s.note(ctx, "info", "AI 助手已接听来电："+displayNumber(t.info.Number))
 	// Open the audio right away, as a manual answer does: AT+QPCMV left

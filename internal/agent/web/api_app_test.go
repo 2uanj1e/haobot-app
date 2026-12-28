@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -200,6 +201,32 @@ func TestPhoneAccess(t *testing.T) {
 	}
 	if status, _ := appCall(t, e.ts.Client(), e.ts.URL, "GET /api/app/devices", auth); status != 500 {
 		t.Fatalf("authentication storage failure: HTTP %d", status)
+	}
+}
+
+// The phone's clock may be minutes off. It learns ours from every answer.
+func TestPhoneLearnsGatewayTime(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+	auth := "Bearer " + claimTestPhone(t, e, startTestPairing(t, e), "")
+	for path, status := range map[string]int{"/api/status": 200, "/api/stream": 200, "/api/app/devices": 403} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		req, err := http.NewRequestWithContext(ctx, "GET", e.ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", auth)
+		before := time.Now().UnixMilli()
+		resp, err := e.ts.Client().Do(req) // the stream answers before its first event
+		if err != nil {
+			t.Fatal(path, err)
+		}
+		at, err := strconv.ParseInt(resp.Header.Get("X-Gateway-Time"), 10, 64)
+		if resp.StatusCode != status || err != nil || at < before || at > time.Now().UnixMilli() {
+			t.Errorf("%s: HTTP %d, gateway time %d, %v", path, resp.StatusCode, at, err)
+		}
+		resp.Body.Close()
+		cancel()
 	}
 }
 

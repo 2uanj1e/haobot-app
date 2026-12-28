@@ -48,6 +48,7 @@ struct MessageRoute: Hashable {
         return takingOver
     }
     @ObservationIgnored private var inBackground = false
+    @ObservationIgnored private var handoverTime: BackgroundTime?
     @ObservationIgnored private weak var notifiedLibrary: Library?
     private(set) var freshStatus = false
     @ObservationIgnored private var rulesLoaded = false
@@ -162,7 +163,14 @@ struct MessageRoute: Hashable {
     }
 
     private func updateBackground() {
-        guard inBackground else { return }
+        let handover = inBackground && callCenter?.awaitsHandover == true
+        if !handover {
+            handoverTime?.end()
+            handoverTime = nil
+        } else if handoverTime == nil {
+            handoverTime = BackgroundTime(name: "handover")
+        }
+        guard inBackground, !handover else { return }
         switch callCenter?.phase {
         case .connecting, .active: return
         case .assistant where callCenter?.listening == true: return
@@ -211,7 +219,8 @@ struct MessageRoute: Hashable {
 
     private func feedSystemCalls(_ center: CallCenter) {
         guard freshStatus, center === callCenter else { return }
-        callKit?.apply(center.systemCalls.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall, switching: center.switching))
+        callKit?.apply(center.systemCalls.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall,
+                                               switching: center.switching || center.holdSettling))
     }
 
     private static let queueAlertID = "call-queue"
@@ -250,12 +259,17 @@ struct MessageRoute: Hashable {
         remindedGeneration = call.generation
         callPage = .phone
         guard !VoiceEngine.simulatedIO else { return }
-        queueReminder = Task { [weak center, weak voice] in
+        queueReminder = Task { [weak self, weak center, weak voice] in
             var lastNote: ContinuousClock.Instant?
             while !Task.isCancelled {
                 guard case let .active(_, live) = center?.phase, live.generation == call.generation,
                       live.state == "active", let alert = live.queue, alert.needsOwner else { return }
-                if center?.changingQueue == false && voice?.replayPlaying != true {
+                if self?.isOffline != false {
+                    // Nothing can be done about it now, and the call may be
+                    // over. Remind again as soon as the gateway says it is not.
+                    if lastNote != nil { Self.postQueueAlert(nil) }
+                    lastNote = nil
+                } else if center?.changingQueue == false && voice?.replayPlaying != true {
                     voice?.playQueueAlert()
                     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
                     if UIApplication.shared.applicationState != .active,
@@ -282,6 +296,8 @@ struct MessageRoute: Hashable {
             _ = center.waitingCall
             _ = center.continuingRedial
             _ = center.switching
+            _ = center.holdSettling
+            _ = center.awaitsHandover
         } onChange: { [weak self, weak center] in
             Task { @MainActor in
                 guard let self, let center, self.callCenter === center else { return }
@@ -374,7 +390,7 @@ struct MessageRoute: Hashable {
                   voice?.link?.state == .open, voice?.connectedScope?.ownsQueueAudio(for: call) == true else { return }
             if automatic {
                 guard center.allowsVoicemailDetection(cardID: cardID, generation: generation),
-                      VoicemailCheck.withinWindow(call.answeredAt) else { return }
+                      center.voicemailDeadline(generation: generation) != nil else { return }
             }
             voice?.queueSuggestion.stop()
             let started = await center.continueRedial(cardID: cardID, generation: generation, ready: {
@@ -413,7 +429,7 @@ struct MessageRoute: Hashable {
 
     func answerWaiting(_ center: CallCenter, holdCurrent: Bool) {
         guard freshStatus, center === callCenter, !isOffline, !inBackground,
-              center.waitingCall != nil else { return }
+              center.waitingCall != nil, !holdCurrent || center.canHoldCurrent else { return }
         _ = center.beginAnswerWaiting(holdCurrent: holdCurrent) { try await self.prepareCall(center) }
     }
 
@@ -493,7 +509,8 @@ struct MessageRoute: Hashable {
         guard callCenter === center, case .connecting = center.phase else { throw CancellationError() }
         if let callKit {
             // Permission can return before the observation task runs.
-            callKit.apply(center.systemCalls.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall, switching: center.switching))
+            callKit.apply(center.systemCalls.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall,
+                                                  switching: center.switching || center.holdSettling))
             try await callKit.waitForStart()
         } else {
             try await center.prepareAudio(using: nil)

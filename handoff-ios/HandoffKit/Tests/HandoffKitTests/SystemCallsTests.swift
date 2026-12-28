@@ -121,4 +121,15 @@ import Testing
         #expect(try await task2.value == .app)
         #expect(!refused.providerReset())
     }
+
+    @Test func theSecondCallKeepsTheDialedOne() throws {
+        let system = SystemCalls()
+        let dialing = CallCenter.Phase.connecting(cardID: "c1", number: "10086")
+        let waiting = CallCenter.WaitingCall(cardID: "c1", call: liveCall("13900000003", name: "李四", state: "waiting", recordID: 43, generation: "g2"), aiAt: nil, silent: false)
+        _ = system.sync(phase: dialing, held: nil, waiting: nil)
+        let out = try #require(system.currentID)
+        #expect(system.sync(phase: dialing, held: nil, waiting: waiting).isEmpty)
+        #expect(system.sync(phase: dialing, held: nil, waiting: nil).isEmpty)
+        #expect(system.contains(out))
+    }
 }

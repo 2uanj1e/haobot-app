@@ -99,6 +99,12 @@ func callPath(_ cardID: String) -> String {
         var audioStarted = false
         var confirmed = false
         var uncertain = false
+        /// The owner ended it before the gateway had confirmed the answer.
+        var leaving = false
+        /// The assistant's call that this answer puts on hold.
+        var overtakes: CallID?
+        /// How often a status had to bring up an answer or End that got lost.
+        var asks = 0
 
         func matches(_ id: CallID, _ live: LiveCall) -> Bool {
             if let call { return call == id }
@@ -106,6 +112,17 @@ func callPath(_ cardID: String) -> String {
             return action == .dial && id.card == card && !live.incoming &&
                 live.operation == request.uuidString
         }
+    }
+
+    /// Our call that is on hold only because another one is being answered.
+    private struct ParkedCall {
+        let id: CallID
+        /// Not known until the hold is confirmed. Its reply may get lost.
+        var held = false
+        var tries = 3
+        var resuming: Task<Void, Never>?
+        /// Why its caller is back.
+        var note: String? = "来电已结束，或已在别处接听"
     }
 
     public let systemCalls = SystemCalls()
@@ -142,12 +159,29 @@ func callPath(_ cardID: String) -> String {
     @ObservationIgnored private var redialOrigin: RedialOrigin?
     @ObservationIgnored private var pendingRedial: (token: UUID, id: CallID)?
     private var protectedVoicemail: Set<String> = []
+    /// Until when each answered redial may be taken for a mailbox.
+    @ObservationIgnored private var voicemailDeadlines: [String: ContinuousClock.Instant?] = [:]
     public private(set) var ringerSilenced = false
     public private(set) var muted = false
     public var systemMuteEnabled = false
     public private(set) var requestedMute = false
     public private(set) var listening = false
     public private(set) var switching = false
+    /// The gateway confirmed a hold or resume that no status shows yet.
+    public private(set) var holdSettling = false
+    /// An answer is over, and the assistant's call it was made over may still
+    /// become ours. Only a status or our question tells, also in the background.
+    public private(set) var awaitsHandover = false
+    /// A call still connecting cannot be put on hold for another one.
+    public var canHoldCurrent: Bool {
+        if case .connecting = phase { return false }
+        return true
+    }
+    /// An answer the gateway has not confirmed. End gives it up even offline.
+    public var answering: Bool {
+        if case .connecting = phase { return local?.action == .answer }
+        return false
+    }
     public private(set) var heldCall: HeldCall?
     public private(set) var waitingCall: WaitingCall?
     public private(set) var otherRinging: LiveCall?
@@ -170,8 +204,27 @@ func callPath(_ cardID: String) -> String {
     @ObservationIgnored private var owned: Set<CallID> = []
     @ObservationIgnored private var endingCalls: Set<CallID> = []
     @ObservationIgnored private var mutedInQueue: Set<CallID> = []
+    /// Our calls the owner had muted when the sound went to another one.
+    @ObservationIgnored private var mutedCalls: Set<CallID> = []
+    @ObservationIgnored private var settling: [CallID: Bool] = [:]
+    @ObservationIgnored private var settleTimer: Task<Void, Never>?
     @ObservationIgnored private var activeAudioCall: CallID?
     @ObservationIgnored private var autoResuming: CallID?
+    @ObservationIgnored private var parked: ParkedCall?
+    /// The assistant's call that another one is being answered over, see
+    /// askWhose. Set again for the same call, it is asked about and waited
+    /// for afresh.
+    @ObservationIgnored private var overtaken: CallID? {
+        didSet {
+            asking?.cancel()
+            asking = nil
+            handoverLimit?.cancel()
+            handoverLimit = nil
+            if awaitsHandover { awaitsHandover = false }
+        }
+    }
+    @ObservationIgnored private var handoverLimit: Task<Void, Never>?
+    @ObservationIgnored private var asking: Task<Void, Never>?
     @ObservationIgnored private var controlChain: Task<Void, Never>?
     @ObservationIgnored private var endTimer: Task<Void, Never>?
     @ObservationIgnored private var startingAudio: Task<Void, any Error>?
@@ -182,6 +235,10 @@ func callPath(_ cardID: String) -> String {
     @ObservationIgnored private var ending: Task<Bool, Never>?
     @ObservationIgnored private var actionRevision = 0
     @ObservationIgnored private var switchingOps = 0
+    @ObservationIgnored var answerRetries: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2), .seconds(3)]
+    @ObservationIgnored var askAgain: Duration = .seconds(1)
+    /// A hold may still be agreed to this long after the answer failed.
+    @ObservationIgnored var handoverWait: Duration = .seconds(20)
 
     public init(api: API, audio: any CallAudio, recoveryLibrary: Library? = nil,
                 rules: @escaping @MainActor () -> CallRules?,
@@ -195,14 +252,17 @@ func callPath(_ cardID: String) -> String {
 
     deinit {
         reconcileTask?.cancel()
+        asking?.cancel()
+        handoverLimit?.cancel()
         claimTask?.cancel()
         endTimer?.cancel()
+        settleTimer?.cancel()
         startingAudio?.cancel()
     }
 
     // Selection is stable if the cards reorder. Only an explicit local action can claim a call.
     private static func derive(_ cards: [Card], focus: CallID?, local: LocalCall?, owned: Set<CallID>,
-                               previous: Phase, quiet: Bool)
+                               ending: Set<CallID>, previous: Phase, quiet: Bool)
         -> (phase: Phase, id: CallID?, held: HeldCall?, waiting: WaitingCall?)
     {
         let calls = cards.flatMap { card in card.calls.map { (card, $0) } }
@@ -217,15 +277,26 @@ func callPath(_ cardID: String) -> String {
                 .map { ringingOf($0.0, $0.1, $0.0.id == local.card) }
             return (.connecting(cardID: local.card, number: local.number), nil, nil, waiting)
         }
+        let going: (LiveCall) -> Bool = { $0.state != "held" && $0.state != "waiting" }
         // When answering a waiting call, keep it focused during .connecting.
-        let isAI: (Card, LiveCall) -> Bool = { card, call in
-            call.connected && card.assistant.active && (card.assistant.recordId == 0 || card.assistant.recordId == call.recordId)
-        }
         var selected: (Card, LiveCall)?
         if selected == nil { selected = calls.first { local?.matches(CallID($0.id, $1), $1) == true && local?.action != .takeover } }
-        if selected == nil { selected = calls.first { CallID($0.id, $1) == focus && $1.state != "held" && $1.state != "waiting" } }
+        // Then our own calls before anybody else's, even the one in focus: its
+        // page has no way back to ours, and no way to end them.
+        if selected == nil {
+            selected = calls.first { CallID($0.id, $1) == focus && going($1) && owned.contains(CallID($0.id, $1)) }
+        }
         if selected == nil { selected = calls.first { $1.state == "active" && owned.contains(CallID($0.id, $1)) } }
-        if selected == nil { selected = calls.first { $1.state == "active" && !isAI($0, $1) } }
+        if selected == nil { selected = calls.first { going($1) && owned.subtracting(ending).contains(CallID($0.id, $1)) } }
+        if selected == nil {
+            let parked = calls.filter { card, call in
+                call.state == "held" && owned.contains(CallID(card.id, call)) &&
+                    !calls.contains { $0.0.id == card.id && $0.1.state == "active" }
+            }
+            selected = parked.first { CallID($0.0.id, $0.1) == focus } ?? parked.first
+        }
+        if selected == nil { selected = calls.first { CallID($0.id, $1) == focus && going($1) } }
+        if selected == nil { selected = calls.first { $1.state == "active" && !hasAssistant($0, $1) } }
         if selected == nil { selected = calls.first { CallID($0.id, $1) == focus && $1.state != "waiting" } }
         if selected == nil { selected = calls.first { $1.state == "active" } }
         if selected == nil { selected = calls.first { $1.state == "held" } }
@@ -258,20 +329,31 @@ func callPath(_ cardID: String) -> String {
             phase = .elsewhere(cardID: card.id, call: call)
         }
 
-        let holdingPrev = local?.action == .answer && local?.holdCurrent == true
+        // The other one is listed even if it is not on hold (yet), unless it is being hung up.
         let held = calls.first {
             let cid = CallID($0.0.id, $0.1)
-            return cid != id && owned.contains(cid) && ($0.1.state == "held" || (holdingPrev && $0.1.state == "active"))
+            return cid != id && owned.contains(cid) &&
+                ($0.1.state == "held" || $0.1.state == "active" && local?.holdCurrent != false && !ending.contains(cid))
         }.map { HeldCall(cardID: $0.0.id, call: $0.1) }
         let waiting = calls.first { CallID($0.0.id, $0.1) != id && $0.1.incoming && !$0.1.connected && $0.1.state != "answering" }
             .map { ringingOf($0.0, $0.1, $0.0.id == card.id) }
         return (phase, id, held, waiting)
     }
 
+    private static func hasAssistant(_ card: Card, _ call: LiveCall) -> Bool {
+        call.connected && card.assistant.active && (card.assistant.recordId == 0 || card.assistant.recordId == call.recordId)
+    }
+
     private func confirmLocalCall() {
         local?.uncertain = false
         local?.confirmed = true
         if let id = local?.call { owned.insert(id) }
+        // The gateway took the assistant off the call it put on hold here, and
+        // gave that call to us. On another card the assistant goes on with it.
+        if let id = local?.overtakes {
+            owned.insert(id)
+            if overtaken == id { overtaken = nil }
+        }
         if let local, local.action == .dial {
             redialOrigin = local.redial
                 ? RedialOrigin(operation: local.request.uuidString, card: local.card, number: local.number) : nil
@@ -305,6 +387,39 @@ func callPath(_ cardID: String) -> String {
         if switchingOps == 0 && switching { switching = false }
     }
 
+    private func liveState(_ id: CallID) -> String? { live(id)?.call.state }
+
+    private func live(_ id: CallID) -> (card: Card, call: LiveCall)? {
+        guard let card = cards.first(where: { $0.id == id.card }),
+              let call = card.calls.first(where: { CallID(id.card, $0) == id }) else { return nil }
+        return (card, call)
+    }
+
+    /// The call that End is about. Until a status arrives, the focus is still on the one before.
+    private var current: CallID? { local?.call ?? focus }
+
+    // Until the status catches up, the system's screen must not be told to undo
+    // what was just done.
+    private func settle(_ id: CallID, held: Bool) {
+        guard let state = liveState(id), (state == "held") != held else { return }
+        settling[id] = held
+        if !holdSettling { holdSettling = true }
+        settleTimer?.cancel()
+        settleTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            self?.settled { _, _ in false }
+        }
+    }
+
+    private func settled(_ pending: (CallID, Bool) -> Bool) {
+        guard !settling.isEmpty else { return }
+        settling = settling.filter { pending($0.key, $0.value) }
+        guard settling.isEmpty else { return }
+        settleTimer?.cancel()
+        settleTimer = nil
+        holdSettling = false
+    }
+
     public func update(_ cards: [Card]) {
         self.cards = cards
         if let handle = recoveryLibrary?.lastOutgoing,
@@ -315,19 +430,34 @@ func callPath(_ cardID: String) -> String {
         owned.formIntersection(liveIDs)
         endingCalls.formIntersection(liveIDs)
         mutedInQueue.formIntersection(liveIDs)
+        mutedCalls.formIntersection(liveIDs)
+        settled { id, held in liveState(id).map { ($0 == "held") != held } ?? false }
         queueLocks.formIntersection(liveIDs)
         updateRedialProtection(liveIDs)
         if let control = local, control.uncertain, ending == nil,
            cards.contains(where: { card in card.calls.contains { control.matches(CallID(card.id, $0), $0) } }) {
             notice = nil
-            confirmLocalCall()
-            Task { [weak self] in
-                guard let self, local?.request == control.request, ending == nil else { return }
-                await startAudio(control.card, mic: true)
+            if control.action == .answer {
+                // That it is connected does not say to whom. The gateway does.
+                local?.uncertain = false
+                local?.asks += 1
+                if control.leaving { _ = beginEnd() } else if let again = local { run(again) }
+            } else {
+                confirmLocalCall()
+                Task { [weak self] in
+                    guard let self, local?.request == control.request, ending == nil else { return }
+                    await startAudio(control.card, mic: true)
+                }
             }
         }
+        if let control = local, control.action == .answer, let taken = control.call.flatMap(live),
+           Self.hasAssistant(taken.card, taken.call) {
+            if control.confirmed || control.appAudio { dropAudio() }
+            local = nil
+        }
         let prevPhase = phase
-        let next = Self.derive(cards, focus: focus, local: local, owned: owned, previous: phase, quiet: rules()?.isQuiet(now()) ?? true)
+        let next = Self.derive(cards, focus: focus, local: local, owned: owned, ending: endingCalls,
+                               previous: phase, quiet: rules()?.isQuiet(now()) ?? true)
         var progress: RedialProgress?
         if case .connecting = next.phase, let id = next.id {
             progress = cards.first { $0.id == id.card }?.calls.first { CallID(id.card, $0) == id }?.redial
@@ -355,6 +485,9 @@ func callPath(_ cardID: String) -> String {
         } == true
         if changedCall {
             ringerSilenced = false
+            if let focus, owned.contains(focus) {
+                if muted || requestedMute { mutedCalls.insert(focus) } else { mutedCalls.remove(focus) }
+            }
             if !switchingAudio && (local?.confirmed == true || activeAudioCall != nil) {
                 cancelControls()
                 local = nil
@@ -364,6 +497,11 @@ func callPath(_ cardID: String) -> String {
                 local = nil
                 if !switchingAudio { stopAudio() }
             }
+            keepMute(switchingAudio && next.id.map(mutedCalls.contains) == true)
+        } else if let control = local, let callID = control.call, !liveIDs.contains(callID) {
+            // Gone before any status had moved the focus to it.
+            cancelControls()
+            local = nil
         }
         focus = next.id
         heldCall = next.held
@@ -397,11 +535,12 @@ func callPath(_ cardID: String) -> String {
                 mutedInQueue.remove(id)
                 if !muted && !requestedMute && ending == nil { audio.setMic(true) }
             }
-            if claimTask == nil && local?.matches(id, call) == true && local?.confirmed == true {
-                local = nil
+            if local?.matches(id, call) == true && local?.confirmed == true {
+                parked = nil
+                if claimTask == nil { local = nil }
             }
             if call.state == "held" {
-                if activeAudioCall == id { stopAudio() }
+                if let playing = activeAudioCall, playing == id || !liveIDs.contains(playing) { pauseAudio() }
                 // Cross-card active call ended while our call was held on another card: auto-resume.
                 if next.held == nil && next.waiting == nil && local == nil && autoResuming != id,
                    case let .active(prevCard, prevCall) = prevPhase, prevCall.state == "active", prevCard != cardID,
@@ -411,12 +550,11 @@ func callPath(_ cardID: String) -> String {
                 }
             } else if call.state == "active" && owned.contains(id) && activeAudioCall != id && local == nil && ending == nil {
                 autoResuming = nil
-                Task { [weak self] in
-                    guard let self, case let .active(c, l) = phase, CallID(c, l) == id, l.state == "active", ending == nil else { return }
-                    await startAudio(c, mic: true)
-                }
+                Task { [weak self] in await self?.startOwnAudio() }
             }
         }
+        resumeParked()
+        askWhose()
         if local?.call != nil || local == nil { reconcileTask?.cancel(); reconcileTask = nil }
         if case .elsewhere = next.phase, listening { stopAudio() }
         guard phase != next.phase else { return }
@@ -432,6 +570,81 @@ func callPath(_ cardID: String) -> String {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
                 self?.phase = .idle
             }
+        }
+    }
+
+    private func startOwnAudio() async {
+        guard case let .active(card, call) = phase, call.state == "active", ending == nil, local == nil else { return }
+        let id = CallID(card, call)
+        // The gateway drops the sound of a call that is still on hold there.
+        guard owned.contains(id), activeAudioCall != id, parked?.id != id || parked?.held == false else { return }
+        await startAudio(card, mic: true)
+    }
+
+    /// Once the other call turns out not to be ours, the caller put on hold for it comes back.
+    @discardableResult private func resumeParked() -> Task<Void, Never>? {
+        guard let waiting = parked, local == nil else { return nil }
+        if let resuming = waiting.resuming { return resuming }
+        let id = waiting.id
+        guard let state = liveState(id), owned.contains(id), !endingCalls.contains(id),
+              !owned.contains(where: { $0 != id && liveState($0) == "active" }) else {
+            parked = nil
+            return nil
+        }
+        guard waiting.held || state == "held" else { return nil }
+        let task = Task { [weak self] in
+            guard let self, parked?.id == id else { return }
+            let ok = await setHeld(false, cardID: id.card, generation: id.generation, parked: true).value
+            guard parked?.id == id else { return }
+            if ok {
+                let note = parked?.note
+                parked = nil
+                if let note { notice = note }
+                await startOwnAudio()
+            } else if waiting.tries > 1 {
+                // Tried again when a status still shows it on hold.
+                parked?.held = false
+                parked?.tries -= 1
+                parked?.resuming = nil
+            } else { parked = nil }
+        }
+        parked?.resuming = task
+        return task
+    }
+
+    /// The hold for an answer takes the assistant off its call and gives that
+    /// call to us, even if the answer then fails or is given up. No status says
+    /// so. Unless we ask, its caller hears nobody, and nobody can end it.
+    private func askWhose() {
+        guard let id = overtaken, local == nil else { return }
+        guard let (card, call) = live(id), !owned.contains(id) else { overtaken = nil; return }
+        if handoverLimit == nil {
+            awaitsHandover = true
+            handoverLimit = Task { [weak self, handoverWait] in
+                do { try await Task.sleep(for: handoverWait) } catch { return }
+                self?.awaitsHandover = false
+            }
+        }
+        guard asking == nil, !Self.hasAssistant(card, call) else { return } // for now it goes on
+        asking = Task { [weak self, api, stream, askAgain] in
+            // It may take the gateway a moment to see that the assistant has left.
+            var refusals = 0
+            while refusals < 5, !Task.isCancelled {
+                let identity = CallScope(generation: id.generation, operation: UUID().uuidString, state: "owned", stream: stream)
+                let answer: DialStatus? = try? await api.send("POST", callPath(id.card) + "dial-status", call: identity)
+                guard !Task.isCancelled, let self else { return }
+                guard live(id) != nil, !owned.contains(id) else { overtaken = nil; return }
+                if answer?.state == "placed" {
+                    overtaken = nil
+                    owned.insert(id)
+                    if local == nil, !owned.contains(where: { $0 != id && liveState($0) == "active" }) { notice = "AI 已退出，这通电话转给你了" }
+                    update(cards)
+                    return
+                }
+                if answer != nil { refusals += 1 }
+                do { try await Task.sleep(for: askAgain) } catch { return }
+            }
+            if !Task.isCancelled { self?.overtaken = nil }
         }
     }
 
@@ -464,25 +677,45 @@ func callPath(_ cardID: String) -> String {
             switch phase {
             case let .active(cid, c): return (cid, c, false)
             case let .assistant(cid, c, _): return (cid, c, true)
-            case let .connecting(cid, _) where redialing:
-                guard let focus, let call = cards.first(where: { $0.id == cid })?.calls.first(where: {
-                    CallID(cid, $0) == focus && $0.redial != nil
-                }) else { return nil }
-                return (cid, call, false)
             default: return nil
             }
         }()
-        // An unanswered redial cannot be put on hold. Never abandon its
-        // operation while switching the same audio engine to a second card.
-        if redialing && (prev == nil || holdCurrent) {
-            notice = "请先停止重拨，再接听来电"
-            return nil
+        // A call still connecting cannot be put on hold. Never abandon its
+        // operation while switching the same audio engine to a second card:
+        // the gateway would go on dialing, and open the microphone to whoever
+        // answers.
+        if case .connecting = phase, ending == nil {
+            if holdCurrent && redialing {
+                notice = "请先停止重拨，再接听来电"
+                return nil
+            }
+            if holdCurrent, let local, local.action != .dial {
+                notice = "上一通正在接通，请稍后再接听"
+                return nil
+            }
+            _ = beginEnd()
+            stopAudio()
+        }
+        // The end of the call being left is not the new call's: detach it, and
+        // answer only once it is through.
+        let hangingUp = ending, leaving = focus
+        if hangingUp != nil {
+            if let leaving { endingCalls.insert(leaving) }
+            cancelControls()
         }
         var control = LocalCall(action: .answer, card: waiting.cardID, number: waiting.call.number,
                                 call: CallID(waiting.cardID, waiting.call))
         control.holdCurrent = holdCurrent
         control.previous = prev
-        return begin(control, prepare: prepare)
+        return begin(control) { [weak self] in
+            try await prepare()
+            guard let hangingUp, await !hangingUp.value, let self else { return }
+            guard let leaving else { throw APIError.rejected("上一通没能挂断，请重试") }
+            // It may have failed because the other side was faster.
+            guard liveState(leaving) != nil else { return }
+            endingCalls.remove(leaving)
+            throw APIError.rejected("上一通没能挂断，请重试")
+        }
     }
 
     public func declineWaiting() async {
@@ -492,6 +725,10 @@ func callPath(_ cardID: String) -> String {
     }
 
     public func setHeld(_ held: Bool, cardID: String? = nil, generation: String? = nil) -> Task<Bool, Never> {
+        setHeld(held, cardID: cardID, generation: generation, parked: false)
+    }
+
+    private func setHeld(_ held: Bool, cardID: String?, generation: String?, parked automatic: Bool) -> Task<Bool, Never> {
         let resolved: (cardID: String, call: LiveCall)? = {
             if let cardID, let generation {
                 if let c = cards.first(where: { $0.id == cardID })?.calls.first(where: { $0.generation == generation }) {
@@ -503,22 +740,28 @@ func callPath(_ cardID: String) -> String {
             return nil
         }()
         guard let (cid, live) = resolved else { return Task { false } }
+        // Resumed now, it would go on next to the one being answered.
+        if !held, let local, local.action == .answer, !local.confirmed { return Task { false } }
+        // From here on it is the owner's choice.
+        if !automatic, parked?.id == CallID(cid, live) { parked = nil }
         beginSwitch()
         return enqueueControl { [weak self] in
             guard let self else { return false }
             defer { self.endSwitch() }
+            guard !automatic || local == nil else { return false }
             // Cross-card resume: hold any other active card first.
             if !held, case let .active(otherCard, otherCall) = phase, otherCard != cid, otherCall.state == "active" {
+                if !automatic { parked = nil } // this hold is the owner's
                 let otherScope = CallScope(generation: otherCall.generation, operation: nil, state: "owned", stream: stream)
-                _ = await postBool("hold", cardID: otherCard, identity: otherScope, body: ["held": true])
+                guard await postBool("hold", cardID: otherCard, identity: otherScope, body: ["held": true]) else { return false }
+                settle(CallID(otherCard, otherCall), held: true)
             }
             let scope = CallScope(generation: live.generation, operation: nil, state: "owned", stream: stream)
             let ok = await postBool("hold", cardID: cid, identity: scope, body: ["held": held])
             if ok {
                 let targetID = CallID(cid, live)
-                if held, activeAudioCall == targetID {
-                    stopAudio()
-                }
+                settle(targetID, held: held)
+                if held, activeAudioCall == targetID { pauseAudio() }
             }
             return ok
         }
@@ -527,16 +770,19 @@ func callPath(_ cardID: String) -> String {
     public func swapCalls() -> Task<Bool, Never> {
         guard let held = heldCall else { return Task { false } }
         if case let .active(activeCard, activeCall) = phase, activeCard != held.cardID, activeCall.state == "active" {
-            let activeGen = activeCall.generation
-            let heldCard = held.cardID, heldGen = held.call.generation
+            let activeID = CallID(activeCard, activeCall), heldID = CallID(held.cardID, held.call)
+            parked = nil // from here on it is the owner's choice
             beginSwitch()
             return enqueueControl { [weak self] in
                 guard let self else { return false }
                 defer { self.endSwitch() }
-                let s1 = CallScope(generation: activeGen, operation: nil, state: "owned", stream: stream)
+                let s1 = CallScope(generation: activeID.generation, operation: nil, state: "owned", stream: stream)
                 guard await postBool("hold", cardID: activeCard, identity: s1, body: ["held": true]) else { return false }
-                let s2 = CallScope(generation: heldGen, operation: nil, state: "owned", stream: stream)
-                return await postBool("hold", cardID: heldCard, identity: s2, body: ["held": false])
+                settle(activeID, held: true)
+                let s2 = CallScope(generation: heldID.generation, operation: nil, state: "owned", stream: stream)
+                guard await postBool("hold", cardID: heldID.card, identity: s2, body: ["held": false]) else { return false }
+                settle(heldID, held: false)
+                return true
             }
         }
         return setHeld(false, cardID: held.cardID, generation: held.call.generation)
@@ -585,11 +831,12 @@ func callPath(_ cardID: String) -> String {
         endTimer?.cancel()
         local = control
         notice = nil
-        if control.action == .answer, control.previous != nil {
+        if control.action == .answer {
             if let prev = control.previous, control.holdCurrent, !prev.assistant,
                owned.contains(CallID(prev.cardID, prev.call)) {
                 heldCall = HeldCall(cardID: prev.cardID, call: prev.call)
             }
+            // A second tap must not find it waiting any more.
             if let waiting = waitingCall, let target = control.call,
                CallID(waiting.cardID, waiting.call) == target {
                 waitingCall = nil
@@ -597,7 +844,15 @@ func callPath(_ cardID: String) -> String {
             }
         }
         phase = .connecting(cardID: control.card, number: control.number)
-        let task = Task { await claim(control, prepare: prepare) }
+        return run(control, prepare: prepare)
+    }
+
+    @discardableResult private func run(_ control: LocalCall,
+                                        prepare: @escaping @MainActor () async throws -> Void = {}) -> Task<Void, Never> {
+        let task = Task {
+            await claim(control, prepare: prepare)
+            await resumeParked()?.value
+        }
         claimTask = task
         return task
     }
@@ -619,8 +874,13 @@ func callPath(_ cardID: String) -> String {
 
     private func abandonPreparation() {
         if local?.action == .takeover && listening { audio.restoreListening() }
-        else if local?.appAudio == true { stopAudio() }
+        else if local?.appAudio == true { dropAudio() }
         local = nil
+    }
+
+    /// Stops the sound of a call given up. A mute still set is that of the one left for it.
+    private func dropAudio() {
+        if let prev = local?.previous, owned.contains(CallID(prev.cardID, prev.call)) { pauseAudio() } else { stopAudio() }
     }
 
     private func claim(_ control: LocalCall, prepare: @MainActor () async throws -> Void) async {
@@ -629,6 +889,7 @@ func callPath(_ cardID: String) -> String {
         if control.action != .takeover && listening {
             stopAudio()
         }
+        var uncertain: APIError? = control.submitted ? .lost : nil
         do {
             try await prepare()
             try Task.checkCancellation()
@@ -642,34 +903,83 @@ func callPath(_ cardID: String) -> String {
                 }
                 return false
             }()
-            if control.action == .answer, let prev = control.previous, prev.cardID != control.card, !prevEnding {
+            if control.action == .answer, !control.submitted, let prev = control.previous, prev.cardID != control.card,
+               !prevEnding, live(CallID(prev.cardID, prev.call)) != nil {
                 let prevScope = CallScope(generation: prev.call.generation, operation: nil,
                                           state: prev.assistant ? "assistant" : "owned", stream: stream)
                 if control.holdCurrent && prev.call.state == "active" && !prev.assistant {
-                    let _: OK = try await api.send("POST", callPath(prev.cardID) + "hold", ["held": true],
-                                                   timeout: 15, call: prevScope)
+                    let id = CallID(prev.cardID, prev.call)
+                    parked = ParkedCall(id: id)
+                    let isHeld = try await leave { [api] in
+                        let _: OK = try await api.send("POST", callPath(prev.cardID) + "hold", ["held": true],
+                                                       timeout: 15, call: prevScope)
+                    }
+                    if parked?.id == id, !isHeld {
+                        parked = nil
+                    } else if parked?.id == id {
+                        parked?.held = true
+                        // The gateway drops the sound of a call on hold. Left
+                        // running, it would not be started again on resume.
+                        if activeAudioCall == id { pauseAudio() }
+                    }
+                    try Task.checkCancellation()
+                    guard local?.request == control.request else { return }
                 } else if !control.holdCurrent {
-                    let _: OK = try await api.send("POST", callPath(prev.cardID) + "hangup", nil,
-                                                   timeout: 15, call: prevScope)
+                    _ = try await leave { [api] in
+                        let _: OK = try await api.send("POST", callPath(prev.cardID) + "hangup", nil,
+                                                       timeout: 15, call: prevScope)
+                    }
                 }
             }
+            // A call on another card has been dealt with. "Hang up" was not
+            // about anyone else's call on this one, such as the assistant's.
+            let hold = control.previous?.cardID != control.card || control.holdCurrent && !prevEnding
             let body: (any Encodable & Sendable)? = switch control.action {
             case .dial: ["to": control.number]
-            case .answer where control.previous != nil: ["hold": control.holdCurrent && !prevEnding]
+            case .answer where control.previous != nil: ["hold": hold]
             default: nil
             }
             local?.submitted = true
+            // An assistant that has no sound yet is not in the status, so this
+            // may be somebody else's call too. Then the gateway will say so.
+            if control.action == .answer, hold, let card = cards.first(where: { $0.id == control.card }),
+               let call = card.calls.first(where: {
+                   $0.connected && CallID(card.id, $0) != control.call && !owned.contains(CallID(card.id, $0))
+               }) {
+                let id = CallID(card.id, call), assistant = Self.hasAssistant(card, call)
+                // Somebody else's call on another card is no reason to stop
+                // waiting for the one the assistant had.
+                if assistant || overtaken.map({ $0.card == id.card || live($0) == nil }) ?? true { overtaken = id }
+                // Asked again after a lost reply, the assistant may have left already.
+                if assistant { local?.overtakes = id }
+            }
             let answerScope = CallScope(generation: control.call?.generation ?? focus?.generation,
                                         operation: control.action == .dial ? control.request.uuidString : nil,
                                         state: control.expectedState, stream: stream)
             // A gateway without redial must reject this, never silently dial once.
             let endpoint = control.redial ? "redial" : control.action.rawValue
-            let _: OK = try await api.send("POST", callPath(control.card) + endpoint, body,
-                                          timeout: control.action == .takeover ? 15 : 30,
-                                          call: answerScope)
+            var retries = answerRetries
+            while true {
+                do {
+                    let _: OK = try await api.send("POST", callPath(control.card) + endpoint, body,
+                                                  timeout: control.action == .takeover ? 15 : 30,
+                                                  call: answerScope)
+                    break
+                } catch let error as APIError {
+                    // The reply to an answer got lost, and the caller may be
+                    // listening to nobody. Asking again is safe: the gateway
+                    // confirms a call this phone already has.
+                    guard control.action == .answer,
+                          error == .lost || error == .badData || uncertain != nil && error == .unreachable else { throw error }
+                    uncertain = error
+                    if retries.isEmpty { throw error }
+                    try await Task.sleep(for: retries.removeFirst())
+                    guard local?.request == control.request else { return }
+                }
+            }
         } catch {
             guard local?.request == control.request else { return }
-            if ending != nil || Task.isCancelled && local?.submitted == true { return }
+            if ending != nil || local?.leaving == true || Task.isCancelled && local?.submitted == true { return }
             if control.action == .dial, local?.submitted == true,
                error as? APIError == .lost || error as? APIError == .badData {
                 notice = "正在确认拨号结果，请勿重拨"
@@ -678,8 +988,15 @@ func callPath(_ cardID: String) -> String {
                 reconcileDial(control)
                 return
             }
+            if let uncertain, error as? APIError == uncertain, control.asks < 3 {
+                // The call may be ours. The next status that shows it asks again.
+                notice = "正在确认接听结果，请稍候"
+                local?.uncertain = true
+                return
+            }
             abandonPreparation()
             if control.action == .answer, error as? APIError == .rejected("没有正在响铃的来电") {
+                if let uncertain, parked == nil { notice = callError(uncertain) }
                 // Do not re-ring from a snapshot the answer response just invalidated.
                 if cards.first(where: { $0.id == control.card })?.calls.contains(where: \.connected) == true {
                     update(cards)
@@ -687,8 +1004,11 @@ func callPath(_ cardID: String) -> String {
                 return
             }
             if control.action == .dial && focus == nil { phase = .idle }
+            let message = control.redial ? assistanceError(error) : callError(error)
+            parked?.note = message
             update(cards)
-            notice = control.redial ? assistanceError(error) : callError(error)
+            // Said once the first caller is back, if one has to be.
+            if parked?.resuming == nil { notice = message }
             return
         }
         guard local?.request == control.request, ending == nil, !Task.isCancelled else { return }
@@ -706,6 +1026,17 @@ func callPath(_ cardID: String) -> String {
         }
         if local?.request == control.request, local?.confirmed == true, local?.call != nil, case .active = phase {
             local = nil
+        }
+    }
+
+    /// Puts the call on another card on hold or hangs it up. False if that call
+    /// is over or no longer ours: this must not keep the next caller waiting.
+    private func leave(_ request: () async throws -> Void) async throws -> Bool {
+        do {
+            try await request()
+            return true
+        } catch APIError.rejected("通话已变化，请刷新后重试") {
+            return false
         }
     }
 
@@ -785,6 +1116,18 @@ func callPath(_ cardID: String) -> String {
         muted = false
         requestedMute = false
         listening = false
+    }
+
+    /// Stops the sound of a call that goes on hold, where it stays muted.
+    private func pauseAudio() {
+        let keep = muted || requestedMute
+        stopAudio()
+        keepMute(keep)
+    }
+
+    private func keepMute(_ on: Bool) {
+        if muted != on { muted = on }
+        if requestedMute != on { requestedMute = on }
     }
 
     public func listen(_ on: Bool) async {
@@ -890,8 +1233,9 @@ func callPath(_ cardID: String) -> String {
         cancelContinuedRedial()
         guard let targetCard, let targetGen else { return endCall() }
         protectFromVoicemail(generation: targetGen)
-        if let ending, focus?.card == targetCard, focus?.generation == targetGen { return ending }
+        if let ending, current?.card == targetCard, current?.generation == targetGen { return ending }
         if let call = cards.first(where: { $0.id == targetCard })?.calls.first(where: { $0.generation == targetGen }) {
+            if case .connecting = phase, current == CallID(targetCard, call) { return endCall() }
             let state: String = call.incoming && !call.connected ? "ringing"
                 : (cards.first(where: { $0.id == targetCard })?.assistant.active == true ? "assistant" : "owned")
             if let sysID = systemCalls.systemID(cardID: targetCard, recordID: call.recordId) {
@@ -930,6 +1274,13 @@ func callPath(_ cardID: String) -> String {
         let identity = scope(state)
         cancelControls()
         let revision = actionRevision
+        if parked?.id == current { parked = nil }
+        if local?.action == .answer, local?.confirmed == false {
+            if local?.leaving == false { local?.asks = 0 }
+            local?.leaving = true
+            local?.uncertain = false
+            parked?.note = nil
+        }
         let request = local
         // A lost hangup request must not leave a live audio socket authorizing
         // more retries. Keep the UI until the gateway confirms the call ended.
@@ -943,6 +1294,7 @@ func callPath(_ cardID: String) -> String {
         reconcileTask?.cancel()
         let task = Task { () -> Bool in
             defer { if actionRevision == revision { ending = nil } }
+            if let request, request.leaving { return await endAnswer(request) }
             if let request, !request.submitted {
                 if local?.request == request.request { abandonPreparation(); update(cards) }
                 return true
@@ -956,6 +1308,42 @@ func callPath(_ cardID: String) -> String {
         }
         ending = task
         return task
+    }
+
+    /// Ends a call whose answer the gateway has not confirmed: either it has
+    /// picked up for us, or the call still rings there and is declined.
+    private func endAnswer(_ control: LocalCall) async -> Bool {
+        let revision = actionRevision
+        notice = nil
+        var states = control.submitted ? ["owned", "ringing"] : ["ringing"]
+        var failure: APIError?
+        while !states.isEmpty {
+            let state = states.removeFirst()
+            // Another phone or the AI may have it by now. The gateway checks that too.
+            if state == "ringing", let call = control.call.flatMap(live)?.call, call.connected || call.state == "answering" { break }
+            do {
+                let _: OK = try await api.send("POST", callPath(control.card) + "hangup",
+                                               call: CallScope(generation: control.call?.generation, operation: nil,
+                                                               state: state, stream: stream))
+                return true
+            } catch {
+                failure = error as? APIError
+                guard case .rejected? = failure else { break }
+            }
+        }
+        if let failure, revision == actionRevision { notice = callError(failure) }
+        guard local?.request == control.request else { return failure == nil }
+        switch failure {
+        case nil, .rejected?: break
+        default:
+            guard control.asks < 3 else { break }
+            // Home may not have heard it. The next status that shows the call tries again.
+            local?.uncertain = true
+            return false
+        }
+        abandonPreparation()
+        update(cards)
+        return failure == nil
     }
 
     public func providerReset(_ id: UUID) async -> Bool {
@@ -978,6 +1366,11 @@ func callPath(_ cardID: String) -> String {
         if !protectedVoicemail.isEmpty {
             let stillLive = protectedVoicemail.intersection(liveIDs.map(\.generation))
             if stillLive != protectedVoicemail { protectedVoicemail = stillLive }
+        }
+        let answered = cards.flatMap(\.calls).filter { $0.redial != nil && $0.connected && !$0.generation.isEmpty }
+        voicemailDeadlines = voicemailDeadlines.filter { known in answered.contains { $0.generation == known.key } }
+        for call in answered where voicemailDeadlines[call.generation] == nil {
+            voicemailDeadlines[call.generation] = .some(VoicemailCheck.deadline(answered: call.answeredAt, now: now()))
         }
         for card in cards {
             for call in card.calls where call.redial != nil {
@@ -1019,6 +1412,12 @@ func callPath(_ cardID: String) -> String {
         !protectedVoicemail.contains(generation) && canContinueRedial(cardID: cardID, generation: generation)
     }
 
+    /// Nil once the time for it is over, or when it was never known.
+    public func voicemailDeadline(generation: String) -> ContinuousClock.Instant? {
+        guard let known = voicemailDeadlines[generation], let deadline = known, .now < deadline else { return nil }
+        return deadline
+    }
+
     public func cancelContinuedRedial() {
         guard pendingRedial != nil else { return }
         pendingRedial = nil
@@ -1042,8 +1441,8 @@ func callPath(_ cardID: String) -> String {
         continuingRedial = true
         defer { if pendingRedial?.token == token { cancelContinuedRedial() } }
         let keepMuted = muted || requestedMute
-        let deadline = ContinuousClock.now + .seconds(8)
         guard await beginEnd().value else { return false }
+        let deadline = ContinuousClock.now + .seconds(8)
         while pendingRedial?.token == token, !Task.isCancelled, ready(), ContinuousClock.now < deadline {
             if self.focus == nil && cards.allSatisfy({ $0.calls.isEmpty }) {
                 guard cards.contains(where: { $0.id == cardID }) else { return false }
@@ -1065,6 +1464,8 @@ func callPath(_ cardID: String) -> String {
             }
             do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
         }
+        // Still wanted by the caller, who should not go on waiting for it.
+        if pendingRedial?.token == token, !Task.isCancelled { notice = "电话已挂断，没能继续重拨" }
         return false
     }
 
@@ -1095,7 +1496,7 @@ func callPath(_ cardID: String) -> String {
         let enabled: Bool
         let speakOnHuman: Bool?
         let initialKey: String?
-        let initialKeyExpiresAt: Int64?
+        let initialKeyExpiresAt: Int64? // by the gateway's clock
         let queueRevision: Int?
     }
 
@@ -1137,7 +1538,10 @@ func callPath(_ cardID: String) -> String {
             }
             let request = QueueControl(enabled: enabled,
                                        speakOnHuman: enabled && call.queueFeatures == true ? speakOnHuman : nil,
-                                       initialKey: initialKey?.key, initialKeyExpiresAt: initialKey?.expiresAt(),
+                                       initialKey: initialKey?.key,
+                                       initialKeyExpiresAt: initialKey.map {
+                                           (api.gatewayTime() ?? Int64(now().timeIntervalSince1970 * 1000)) + $0.timeLeft()
+                                       },
                                        queueRevision: call.queueFeatures == true ? call.queueRevision : nil)
             do {
                 let _: OK = try await api.send("POST", callPath(card) + "queue", request, call: identity)

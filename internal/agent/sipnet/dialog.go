@@ -75,6 +75,16 @@ func (d *Dialog) Answered(res *sip.Response) {
 	d.Routes = rr
 }
 
+// Refreshed takes the other side's new address from a target refresh request
+// of its own that we accept, such as a re-INVITE, or from the 2xx to one of
+// ours. The route set stays as the dialog began with it, whatever the message
+// carries (RFC 3261 12.2).
+func (d *Dialog) Refreshed(m interface{ Contact() *sip.ContactHeader }) {
+	if c := m.Contact(); c != nil {
+		d.Target = c.Address
+	}
+}
+
 // UASDialog is the dialog an INVITE to us starts (RFC 3261 12.1.1).
 func UASDialog(req *sip.Request, localTag string) Dialog {
 	d := Dialog{LocalTag: localTag, Routes: Values(req, "Record-Route")}
@@ -128,12 +138,12 @@ func SessionExpires(m sip.Message) (int, string) {
 		v = Value(m, "x")
 	}
 	n, params, _ := strings.Cut(v, ";")
-	secs, err := strconv.Atoi(strings.TrimSpace(n))
-	if err != nil || secs <= 0 {
+	secs, ok := Uint(n, 31) // far more would overflow a time.Duration
+	if !ok || secs == 0 {
 		return 0, ""
 	}
 	refresher, _ := HeaderParams(params).Get("refresher")
-	return secs, strings.ToLower(refresher)
+	return int(secs), strings.ToLower(refresher)
 }
 
 // RSeq is the RSeq of a reliable provisional response (RFC 3262).

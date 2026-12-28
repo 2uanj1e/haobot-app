@@ -115,7 +115,7 @@ nonisolated enum QueueSpeech {
                     if !result.text.characters.isEmpty {
                         await onFinal(result.isFinal ? String(result.text.characters) : nil)
                     }
-                    if finalOnly && !result.isFinal && started.duration(to: .now) < .seconds(VoicemailCheck.window) { continue }
+                    if finalOnly && !result.isFinal && started.duration(to: .now) < VoicemailCheck.window { continue }
                     if let text = phrase.update(result) { await onText(text) }
                 }
             }
@@ -164,7 +164,7 @@ nonisolated enum QueueSpeech {
     /// Restrict to the opening window and at most one flush per pause.
     private struct OpeningPause {
         var listening = false
-        private var remaining = Int(VoicemailCheck.window * 50)
+        private var remaining = Int(VoicemailCheck.window / .milliseconds(20)) // a frame each
         private var voiced = 0
         private var quiet = 0
 

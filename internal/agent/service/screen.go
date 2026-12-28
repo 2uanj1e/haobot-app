@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/callrules"
@@ -63,7 +62,7 @@ func (s *Service) Decline(ctx context.Context, toAssistant bool) (string, error)
 		}
 		t := s.ringingTarget(ctx)
 		if t == nil || !s.allowed(ctx, t, "ringing") || t.rejected || t.byAI {
-			return errors.New("没有正在响铃的来电")
+			return errNotRinging
 		}
 		if len(s.calls.tracked) > 1 {
 			hl, err := s.holdLine(m)

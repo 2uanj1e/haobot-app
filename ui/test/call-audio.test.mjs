@@ -7,12 +7,20 @@ let nodes = {};
 let sockets = [];
 let codecs = [];
 
+let contexts = [];
 class Context {
+  constructor() {
+    contexts.push(this);
+  }
   audioWorklet = { addModule: async () => {} };
   sampleRate = 48000;
   destination = {};
-  resume = async () => {};
-  close = async () => {};
+  resume = async () => {
+    this.resumed = true;
+  };
+  close = async () => {
+    this.closed = true;
+  };
   createMediaStreamSource = () => ({ connect() {} });
   createGain = () => ({ gain: {}, connect() {} });
 }
@@ -76,7 +84,11 @@ class Plain {
 }
 
 Object.assign(globalThis, { AudioContext: Context, AudioWorkletNode: WorkletNode, WebSocket: Socket, AudioData: Plain, EncodedAudioChunk: Plain });
-globalThis.window = { isSecureContext: true };
+let pageEvents = {};
+globalThis.window = { isSecureContext: true, addEventListener: (name, f) => (pageEvents[name] = f) };
+let stored = new Map();
+const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v), removeItem: (k) => stored.delete(k) };
+Object.defineProperty(globalThis, "sessionStorage", { value: storage, configurable: true });
 globalThis.location = { protocol: "https:", host: "gateway.test" };
 const track = { stop() {}, getSettings: () => ({ sampleRate: 48000 }), label: "" };
 Object.defineProperty(globalThis, "navigator", { value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }) } }, configurable: true });
@@ -283,4 +295,133 @@ test("only the current blocked microphone authorizes a local replay", async () =
   assert.equal(callAudio.canReplay("original"), false);
   callAudio.stop();
   assert.equal(callAudio.canReplay("original"), false);
+});
+
+test("a failed start still belongs to its call", async () => {
+  const { callAudio, say } = await call("no");
+  globalThis.AudioContext = class extends Context {
+    audioWorklet = {
+      addModule: async () => {
+        throw new Error("offline");
+      },
+    };
+  };
+  try {
+    await callAudio.start("dev", "failed");
+  } finally {
+    globalThis.AudioContext = Context;
+  }
+  callAudio.setMuted(true); // on the call the page still shows
+  await callAudio.start("dev", "failed");
+  const socket = sockets.at(-1);
+  socket.onopen();
+  await settle();
+  say(160);
+  assert.equal(socket.sent.length, 0);
+  callAudio.stop();
+  callAudio.syncCalls([]);
+});
+
+// load opens the page anew, as a reload or another tab does.
+const load = async () => {
+  pageEvents = {};
+  return { ...(await import(`../src/lib/callAudio.ts?${copies++}`)), events: pageEvents };
+};
+
+test("a reload keeps the page's identity and its calls, a duplicated tab gets neither", async () => {
+  stored = new Map();
+  const first = await load();
+  await first.callAudio.start("dev", "mine");
+  sockets.at(-1).onopen();
+  await first.callAudio.start("dev", "listened", true);
+  sockets.at(-1).onopen();
+  assert.equal(stored.size, 0, "nothing for a duplicated tab to copy");
+  const copy = await load();
+  assert.notEqual(copy.pageStream, first.pageStream);
+
+  first.callAudio.stop();
+  first.events.pagehide();
+  const reloaded = await load();
+  assert.equal(reloaded.pageStream, first.pageStream);
+  assert.equal(stored.size, 0);
+  // The next reload still knows the call, though its sound was not opened again.
+  reloaded.events.pagehide();
+  const { had, stream } = JSON.parse([...stored.values()][0]);
+  assert.deepEqual([had, stream], [["mine"], first.pageStream]);
+  // Back from the browser's cache the page goes on as it was.
+  reloaded.events.pageshow({ persisted: true });
+  assert.equal(stored.size, 0);
+
+  await reloaded.callAudio.start("dev", "mine");
+  assert.equal(sockets.at(-1).query.get("stream"), first.pageStream);
+  reloaded.callAudio.stop();
+});
+
+test("the page remembers a dial and a call it asked for, but not one refused", async () => {
+  stored = new Map();
+  const { callAudio, events } = await load();
+  const had = () => {
+    events.pagehide();
+    return JSON.parse([...stored.values()][0]).had;
+  };
+  await callAudio.start("dev", "", false, "our-dial");
+  assert.deepEqual(had(), []);
+  callAudio.syncCalls([{ incoming: false, operation: "our-dial", generation: "dialed" }]);
+  callAudio.keep("assisted", "answered");
+  assert.deepEqual(had(), ["dialed", "assisted", "answered"]);
+  callAudio.forget("answered");
+  callAudio.syncCalls([]); // a status may miss a call for a moment
+  assert.deepEqual(had(), ["dialed", "assisted"]);
+  callAudio.stop();
+  await callAudio.start("dev", "dialed");
+  sockets.at(-1).onopen();
+  assert.deepEqual(had(), ["assisted", "dialed"], "the one heard last at the end");
+  // The gateway refuses the sound of a call that another page has.
+  await callAudio.start("dev", "elsewhere");
+  sockets.at(-1).onclose();
+  assert.deepEqual(had(), ["assisted", "dialed"]);
+  callAudio.stop();
+});
+
+test("taking over reconnects a sound that was lost while listening", async () => {
+  const { callAudio } = await call("no");
+  await callAudio.start("dev", "x", true);
+  const listening = sockets.at(-1);
+  listening.onopen();
+  assert.equal(listening.query.get("state"), "assistant");
+  const opened = sockets.length;
+  callAudio.takeMicrophone();
+  await settle();
+  assert.equal(sockets.length, opened, "the one still open only gets the microphone");
+  callAudio.stop();
+
+  await callAudio.start("dev", "x", true);
+  sockets.at(-1).onopen();
+  sockets.at(-1).onclose();
+  callAudio.takeMicrophone();
+  await settle();
+  const talking = sockets.at(-1);
+  assert.equal(sockets.length, opened + 2);
+  assert.deepEqual([talking.query.get("generation"), talking.query.get("state")], ["x", "owned"]);
+  callAudio.stop();
+});
+
+test("the audio opened in the click is the one the call uses", async () => {
+  const { callAudio } = await call("no");
+  contexts = [];
+  callAudio.prepare();
+  const [ready] = contexts;
+  assert.ok(ready.resumed);
+  callAudio.stop(); // the call before goes on hold meanwhile
+  const starting = callAudio.start("dev", "x");
+  callAudio.release();
+  assert.equal(contexts.length, 1);
+  await starting;
+  assert.ok(!ready.closed);
+  callAudio.stop();
+  assert.ok(ready.closed);
+
+  callAudio.prepare();
+  callAudio.release(); // refused
+  assert.ok(contexts.at(-1).closed);
 });

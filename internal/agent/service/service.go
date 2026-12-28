@@ -293,9 +293,17 @@ func (s *Service) serve(ctx context.Context, port io.ReadWriteCloser) error {
 	m := modem.New(session)
 	s.port, s.calls = port, callState{tracked: map[int]*trackedCall{}}
 	// The audio port borrows this connection; close it first.
+	defer s.saveOpenRecordings(context.WithoutCancel(ctx))
 	defer s.stopAudio(context.WithoutCancel(ctx), nil)
 	defer s.disconnectMedia()
 	defer s.update(func(snap *Snapshot) { snap.Calls, snap.Assistant = nil, AssistantState{} })
+	defer func() { // handoff: see noteUnheard
+		for _, t := range s.calls.tracked {
+			if unheard(t) {
+				s.noteUnheard(ctx, t, "")
+			}
+		}
+	}()
 	if err := m.Init(ctx); err != nil {
 		return err
 	}

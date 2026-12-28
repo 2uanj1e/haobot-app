@@ -176,3 +176,42 @@ func TestPhoneDialOperation(t *testing.T) {
 		t.Fatal("unexpected redial")
 	}
 }
+
+// The page may neither hold nor end a phone's call, so it has to know of it.
+func TestOnlyThePageSeesAPhonesCallMarked(t *testing.T) {
+	s, d := phoneCallServer(t)
+	svc := s.Devices.Device(d.IMEI())
+	if err := d.IncomingCall("101"); err != nil {
+		t.Fatal(err)
+	}
+	awaitCall(t, func() bool { return len(svc.Snapshot().Calls) == 1 })
+	gen := svc.Snapshot().Calls[0].Generation
+	status := func(ctx context.Context) string {
+		t.Helper()
+		devices, err := s.devices(httptest.NewRequestWithContext(ctx, "GET", "/api/status", nil), nil)
+		if err != nil || len(devices[0].Calls) != 1 {
+			t.Fatal("no call in the status:", err)
+		}
+		data, _ := json.Marshal(devices)
+		return string(data)
+	}
+	page := func() string { return status(t.Context()) }
+	if strings.Contains(page(), "onPhone") {
+		t.Error("marked while it rings")
+	}
+	if w := postPhoneCall(t, s, d.IMEI(), "answer", gen, "ringing", "{}"); w.Code != 200 {
+		t.Fatalf("answer: %d %s", w.Code, w.Body)
+	}
+	if strings.Contains(page(), "unowned") {
+		t.Error("a phone's call is offered to the page")
+	}
+	if !strings.Contains(page(), `"onPhone":true`) {
+		t.Error("the page is not told that a phone has the call")
+	}
+	own := svc.Snapshot().Calls[0].Owner.Phone
+	for _, phone := range []int64{own, own + 1} {
+		if strings.Contains(status(context.WithValue(t.Context(), phoneIDKey{}, phone)), "onPhone") {
+			t.Error("a phone's status changed")
+		}
+	}
+}

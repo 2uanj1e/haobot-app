@@ -853,6 +853,9 @@ func TestLikeChinaMobile(t *testing.T) {
 				t.Fatalf("refresh in %v", in)
 			}
 			for i := range 3 {
+				// The NOTIFY may come before the 200 to its SUBSCRIBE is taken
+				// in, which sets until anew.
+				waitFor(t, 3*time.Second, "the subscription", e.subscribed)
 				e.ua.mu.Lock()
 				e.ua.reg.sub.until = time.Now().Add(761 * time.Second) // as 50 minutes later
 				e.ua.mu.Unlock()

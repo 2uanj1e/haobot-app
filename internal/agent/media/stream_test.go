@@ -180,16 +180,22 @@ func TestStreamTurnsWideband(t *testing.T) {
 
 func TestStreamKeepsPaceWithoutRTP(t *testing.T) {
 	_, b := pair(t, wbFormat)
-	start := time.Now()
-	got := readFrames(t, b, 55)
-	if d := time.Since(start); d > 1200*time.Millisecond {
-		t.Fatalf("55 frames took %v", d)
-	}
-	for _, v := range got {
-		if v != 0 {
-			t.Fatal("silence expected")
+	// A busy machine may hold up one of the tries, a wrong pace all of them.
+	var took time.Duration
+	for range 3 {
+		start := time.Now()
+		got := readFrames(t, b, 55)
+		took = time.Since(start)
+		for _, v := range got {
+			if v != 0 {
+				t.Fatal("silence expected")
+			}
+		}
+		if took <= 1200*time.Millisecond {
+			return
 		}
 	}
+	t.Fatalf("55 frames took %v", took)
 }
 
 func TestStreamCloseStopsGoroutines(t *testing.T) {

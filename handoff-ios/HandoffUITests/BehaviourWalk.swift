@@ -125,6 +125,66 @@ nonisolated final class BehaviourWalk: WalkCase {
         }
     }
 
+    func test04ThreadSelectText() throws {
+        try prepare()
+        let survey = "工号：0000001"
+        let bubble = matches(app.staticTexts, [survey])
+        let text = app.textViews["selectableText"].firstMatch
+        // The bubble turns into selectable text in its place, with everything selected.
+        func select() throws -> CGRect {
+            let before = try frame(of: bubble, named: "the survey message")
+            bubble.press(forDuration: 1)
+            try tap("选择文字")
+            // The system's menu may miss a tap while it is still opening.
+            if !text.waitForExistence(timeout: 2), button("选择文字").exists { try tap("选择文字") }
+            let after = try frame(of: see(text, "the selectable text"), named: "the selectable text")
+            guard abs(after.minX - before.minX) <= 1, abs(after.minY - before.minY) <= 1, abs(after.height - before.height) <= 1 else {
+                throw WalkIssue("The text moved from \(before) to \(after) when selecting.")
+            }
+            return after
+        }
+        func ended(_ how: String) throws {
+            try wait("The selection stayed after \(how).") { !text.exists && visible(bubble) }
+        }
+        visit("select-text") {
+            try tab("短信")
+            try openRow(row(survey), "the survey thread")
+            try see(bubble, "the newest survey message")
+            guard let body = bubble.current?.label else { throw WalkIssue("The bubble has no text.") }
+            let place = try select()
+            // Drag the first handle down to the second line.
+            let corner = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: place.minX, dy: place.minY))
+            corner.withOffset(CGVector(dx: 0, dy: -4)).press(
+                forDuration: 0.1, thenDragTo: corner.withOffset(CGVector(dx: 80, dy: 34)), withVelocity: .slow, thenHoldForDuration: 0.3)
+            try shot("select-text-part")
+            try tap(app.menuItems["拷贝"].firstMatch, "拷贝 for the selected part")
+            try see(app.staticTexts["已复制"].firstMatch, "the copy confirmation")
+            let copied = String(decoding: try control("pasteboard"), as: UTF8.self)
+            guard !copied.isEmpty, copied.count < body.count, body.hasSuffix(copied) else {
+                throw WalkIssue("Expected the end of the message on the clipboard, found \(copied.count) of \(body.count) characters.")
+            }
+            try ended("copying")
+            _ = try select()
+            app.scrollViews.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+            try ended("tapping beside the bubble")
+            _ = try select()
+            try tap(input, "the thread input")
+            try ended("tapping the input")
+            try back()
+        }
+        visit("call-while-selecting") {
+            try tab("短信")
+            try openRow(row(survey), "the survey thread")
+            _ = try select()
+            try modem("call", ["from": "13900000004"])
+            try see(button("接听"), "the incoming call", seconds: 12)
+            try modem("hangup")
+            try wait("The call page stayed.", seconds: 15) { !button("接听").exists }
+            try ended("a call")
+            try back()
+        }
+    }
+
     func test05SearchOpensAtOldMessage() throws {
         try prepare()
         visit("old-search-result") {
@@ -228,8 +288,10 @@ nonisolated final class BehaviourWalk: WalkCase {
             try tab("首页")
             try modem("call", ["from": "13900000004"])
             do {
-                try see(label("老王"), "the caller on the full-screen incoming call", seconds: 12)
-                try see(button("接听"), "the ringing call's answer button")
+                // The button first: until it is there, the name may be found in
+                // the banner on its way out, whose place fails the hit test.
+                try see(button("接听"), "the ringing call's answer button", seconds: 12)
+                try see(app.staticTexts["老王"].firstMatch, "the caller on the full-screen incoming call")
                 try control("history-ringing")
             } catch {
                 try? modem("hangup")

@@ -92,6 +92,7 @@
 - `handoff-ios/` 下的录音保留新增 `HandoffKit/Sources/HandoffKit/RecordingRetention.swift`、`HandoffKit/Tests/HandoffKitTests/RecordingRetentionTests.swift`、`Handoff/Settings/RecordingRetentionView.swift`、`HandoffUITests/RecordingWalk.swift`（第 3 阶段录音保留）。
 
 - iPhone App 和 HandoffKit 包在 `handoff-ios/`，真机重新编译安装脚本为 `handoff-ios/dev/install-device.sh`。
+- 短信气泡里选一部分文字拷贝：`handoff-ios/Handoff/Messages/SelectableText.swift`。长按气泡点「选择文字」后，气泡里的文字原地换成系统的可选文字框，断行设置和 SwiftUI 的 `Text` 对齐，换过去时文字不动。
 - 部署与开发工具包括 `deploy/`（Dockerfile、Compose 配置、烟测脚本和部署说明）、`.dockerignore`、`scripts/env.sh`、`scripts/check.sh` 和 `FORK.md`。
 - 模拟模组在 `internal/agent/simmodem/`，含说明和测试。接入文件为 `internal/agent/transport/sim.go`、`cmd/haobot-agent/sim.go` 和 `cmd/haobot-agent/sim_test.go`。
 - 呼出电话的录音归属在 `internal/agent/service/dial_audio.go`，拨号音频和录音测试在 `internal/agent/service/dial_audio_test.go`。通话声音通道常开及拨号和接听前的等待在 `internal/agent/service/voice_ready.go`，测试在 `internal/agent/service/voice_ready_test.go`。

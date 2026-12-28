@@ -93,6 +93,31 @@ nonisolated final class PageWalk: WalkCase {}
 
     }
 
+    func test07ThreadMargins() {
+        page("thread-margins", from: "首页") {
+            let survey = "工号：0000001"
+            // Straight to the thread, as from a notification: only then did it open moved sideways.
+            app.open(URL(string: "phonehandoff://messages?card=866000000001001&peer=10010")!)
+            let newest = matches(app.staticTexts, [survey])
+            try see(newest, "the newest survey message")
+            try shot("thread-margins")
+            // 16 pt to the bubble and 12 pt inside it.
+            @MainActor func checkMargins(_ moment: String) throws {
+                let left = try frame(of: newest, named: "the newest survey message").minX - app.frame.minX
+                if abs(left - 28) > 1 { XCTFail("The text sat \(left) pt from the left edge \(moment); expected 28 pt.") }
+            }
+            try checkMargins("on entry")
+            swipe(up: false)
+            swipe(up: true)
+            try see(newest, "the newest survey message after scrolling")
+            try checkMargins("after scrolling")
+            newest.press(forDuration: 1)
+            try tap("选择文字")
+            try see(app.textViews["selectableText"].firstMatch, "the selectable text in the bubble")
+            try shot("select-text")
+        }
+    }
+
     func test08LinkMenu() {
         page("link-menu", from: "短信") {
             let body = "查看通知 https://example.com/walk"

@@ -23,6 +23,14 @@ SELECT device, peer, peer, direction, status, error, read, unixepoch() - minutes
 	UNION ALL SELECT 10, '866000000001001', '95555', 'in', '', '', 0, 15, '【招商银行】验证码384921，您正在登录手机银行，5分钟内有效，请不要告诉别人。'
 ) ORDER BY n;
 
+-- A conversation a little longer than the page. It opened moved sideways, without its left margin.
+INSERT INTO messages (sender, peer, device_id, body, category, sent_at, received_at, parts, complete, read)
+SELECT '10010', '10010', '866000000001001', body, '营销推广', unixepoch() - minutes * 60, unixepoch() - minutes * 60, 2, 1, 1 FROM (
+	SELECT 18720 AS minutes, '尊敬的客户，您好！您昨天在营业厅办理了宽带移机，诚邀您点击 https://example.com/survey/first 给这次服务打分，预计不超过一分钟。您的意见会帮助我们改进，也会转给当天为您办理的同事。如果已经评价过，请忽略这条短信。回复 T 可不再接收评价邀请。【示例运营商】' AS body
+	UNION ALL SELECT 18660, '尊敬的客户，您好！感谢您使用手机营业厅的智能助理，请对我们的服务进行评价：https://example.com/survey/second ，评价后可以参加抽奖，结果会在下个月月初用短信通知。如果已经评价过，请忽略这条短信。感谢您的支持，回复 T 可不再接收评价邀请。【示例运营商】'
+	UNION ALL SELECT 17280, '尊敬的客户，您好！您今天接听了客服电话（工号：0000001），请点击链接对本次通话进行评价：https://example.com/survey/third ，这个链接三天内有效。如果已经评价过，请忽略这条短信。感谢您的支持，回复 T 可不再接收评价邀请。【示例运营商】'
+) ORDER BY minutes DESC;
+
 INSERT INTO calls (device_id, peer, number, direction, status, started_at, answered_at, ended_at, seen, handled_by, recording, summary, transcript)
 SELECT device, peer, peer, direction, status, unixepoch() - minutes * 60,
 	iif(talk > 0, unixepoch() - minutes * 60 + ring, 0), unixepoch() - minutes * 60 + ring + talk, seen, handled, recording, summary, transcript FROM (

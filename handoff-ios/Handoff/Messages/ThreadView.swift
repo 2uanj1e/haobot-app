@@ -8,6 +8,8 @@ struct ThreadView: View {
     @State private var followsNewest = true
     @State private var position = ScrollPosition(idType: Int.self)
     @State private var retry: Message?
+    /// The message whose text is being selected, in its bubble.
+    @State private var selecting: Int?
     let library: Library
     let route: MessageRoute
     private var id: Conversation.ID { route.conversation }
@@ -39,15 +41,17 @@ struct ThreadView: View {
                             }
                         }
                         MessageBubble(message: message, library: library,
-                                      resending: library.resending.contains(message.id)) {
-                            retry = message
-                        }
+                                      resending: library.resending.contains(message.id),
+                                      selecting: selection(of: message.id),
+                                      askToResend: { retry = message })
                     }
+                    // Scrolling to a row lines its leading edge up with the screen's. With the margin
+                    // around the stack instead, that moved the whole thread sideways by the margin.
+                    .padding(.horizontal)
                     .id(message.id)
                 }
             }
             .scrollTargetLayout()
-            .padding(.horizontal)
             .padding(.vertical, 8)
         }
         .scrollPosition($position)
@@ -97,6 +101,7 @@ struct ThreadView: View {
         .onChange(of: unread) { previous, current in
             if !current.isSubset(of: previous) { Task { await markRead() } }
         }
+        .onChange(of: model.callPage) { selecting = nil }
         .alert("再发一次？", isPresented: Binding(
             get: { retry != nil }, set: { if !$0 { retry = nil } }
         ), presenting: retry) { message in
@@ -107,8 +112,16 @@ struct ThreadView: View {
         }
     }
 
+    private func selection(of message: Int) -> Binding<Bool> {
+        Binding {
+            selecting == message
+        } set: { selects in
+            if selects { selecting = message } else if selecting == message { selecting = nil }
+        }
+    }
+
     private var inputBar: some View {
-        ThreadInputBar(composer: composer) {
+        ThreadInputBar(composer: composer, focused: { selecting = nil }) {
             followsNewest = true
             position.scrollTo(edge: .bottom)
             Task { await model.send(to: id, newMessage: false, library: library) }
@@ -169,6 +182,8 @@ private struct ThreadViewport: Equatable {
 private struct ThreadInputBar: View {
     @ScaledMetric(relativeTo: .body) private var cornerRadius = 22.0
     @Bindable var composer: Composer
+    @FocusState private var isFocused: Bool
+    let focused: () -> Void
     let send: () -> Void
 
     var body: some View {
@@ -179,6 +194,8 @@ private struct ThreadInputBar: View {
                     .textFieldStyle(.plain)
                     .lineLimit(1...6)
                     .accessibilityIdentifier("messageBody")
+                    .focused($isFocused)
+                    .onChange(of: isFocused) { if isFocused { focused() } }
                     .padding(.leading, 16)
                     .padding(.trailing, composer.text.isEmpty ? 16 : 0)
                     .padding(.vertical, 10)
@@ -257,6 +274,7 @@ private struct MessageBubble: View {
     let message: Message
     let library: Library
     let resending: Bool
+    @Binding var selecting: Bool
     let askToResend: () -> Void
 
     private var own: Bool { message.direction == "out" }
@@ -268,8 +286,12 @@ private struct MessageBubble: View {
         VStack(alignment: own ? .trailing : .leading, spacing: 3) {
             VStack(alignment: .leading, spacing: 4) {
                 let attachments = message.mmsAttachments
-                let text = attachments.contains(where: \.isImage) ? message.mmsText : message.displayBody
-                if attachments.isEmpty || !text.isEmpty {
+                let text = message.displayText
+                if selecting {
+                    SelectableText(text: text, color: UIColor(textColor), tint: own ? .white : nil,
+                                   copy: model.copy) { selecting = false }
+                        .onDisappear { selecting = false }
+                } else if attachments.isEmpty || !text.isEmpty {
                     Text(verbatim: text)
                         .foregroundStyle(textColor)
                 }
@@ -305,11 +327,15 @@ private struct MessageBubble: View {
             .background(own ? Color.accentColor : Color(uiColor: .secondarySystemBackground),
                         in: RoundedRectangle(cornerRadius: 17, style: .continuous))
             .contextMenu {
-                Section(message.sentAt.formatted(date: .abbreviated, time: .standard)) {
-                    Button("拷贝") { model.copy(message.displayBody) }
-                    ForEach(links(in: message.displayBody), id: \.self) { url in
-                        if let host = url.host() {
-                            Button("打开 \(host)") { openURL(url) }
+                // Without items there is no menu, so a long press selects a word.
+                if !selecting {
+                    Section(message.sentAt.formatted(date: .abbreviated, time: .standard)) {
+                        Button("拷贝") { model.copy(message.displayBody) }
+                        if !message.displayText.isEmpty { Button("选择文字") { selecting = true } }
+                        ForEach(links(in: message.displayBody), id: \.self) { url in
+                            if let host = url.host() {
+                                Button("打开 \(host)") { openURL(url) }
+                            }
                         }
                     }
                 }
@@ -378,6 +404,11 @@ private struct MessageBubble: View {
         }
         return own ? .white : .primary
     }
+}
+
+private extension Message {
+    /// What the bubble says next to its pictures.
+    var displayText: String { mmsAttachments.contains(where: \.isImage) ? mmsText : displayBody }
 }
 
 private struct MMSImage: View {

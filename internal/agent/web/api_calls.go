@@ -29,6 +29,8 @@ type callJSON struct {
 	Generation    string              `json:"generation"`
 	Operation     string              `json:"operation,omitempty"`
 	Silent        bool                `json:"silent"`
+	OnPhone       bool                `json:"onPhone,omitempty"` // for the web page: an iPhone has this call
+	Unowned       bool                `json:"unowned,omitempty"` // for the web page: its caller hears nobody
 	owner         int64
 	ID            int        `json:"id"`
 	Incoming      bool       `json:"incoming"`
@@ -66,7 +68,7 @@ func (s *Server) toCallsJSON(snap service.Snapshot) ([]callJSON, audioJSON) {
 			state = "answering"
 		}
 		calls = append(calls, callJSON{
-			Generation: c.Generation, Operation: c.Operation, owner: c.Owner.Phone,
+			Generation: c.Generation, Operation: c.Operation, owner: c.Owner.Phone, Unowned: c.Unowned && snap.Audio.Listeners == 0,
 			Redial: c.Redial, Queue: c.Queue, QueueFeatures: !c.Incoming, QueueRevision: c.QueueRevision,
 			ID: c.ID, Incoming: c.Incoming, State: state, Number: c.Number, StartedAt: c.StartedAt,
 			AnsweredAt: timePtr(c.AnsweredAt), RecordID: c.RecordID, Codec: c.Codec, Rate: c.Rate, caller: s.caller(c.Number),

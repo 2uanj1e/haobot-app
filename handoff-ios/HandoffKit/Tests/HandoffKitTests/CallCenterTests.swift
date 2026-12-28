@@ -1585,6 +1585,22 @@ extension CallCenterTests {
         expectPosts(["dial","queue","queue"])
     }
 
+    /// The two clocks may differ by minutes, and only the gateway's counts.
+    @Test(arguments: [-420.0, 0, 420]) func queueKeyExpiresByTheGatewayClock(ahead: TimeInterval) async throws {
+        defer { server.close() }
+        let center = center
+        func gatewayNow() -> Int64 { Int64((Date.now.timeIntervalSince1970 + ahead) * 1000) }
+        server.reply(headers: ["X-Gateway-Time": String(gatewayNow())])
+        await center.dial("13900000002", cardID: "sim")
+        let op = try #require(server.requests[0].value(forHTTPHeaderField: "X-Call-Operation"))
+        center.update([try card("active", incoming: false, operation: op, features: true)])
+        server.reply()
+        let offer = QueueKeyOffer(generation: "call-31", key: "7", deadline: .now + .seconds(4))
+        #expect(await center.setQueue(true, cardID: "sim", generation: "call-31", initialKey: offer))
+        let expires = try #require(callRequestBody(server.requests[1])["initialKeyExpiresAt"] as? Int64)
+        #expect((1...4005).contains(expires - gatewayNow()))
+    }
+
     @Test func queueReplayIsOwnerScopedAndTakeoverStopsNewRequests() async throws {
         defer { server.close() }
         let center = center
@@ -1633,5 +1649,1365 @@ extension CallCenterTests {
             #expect(!center.queuePending)
             #expect(audio.events.last == .mic(!muted))
         }
+    }
+}
+
+/// Two calls at once, and what goes wrong between them.
+@MainActor extension CallCenterTests {
+    private func dialed(_ state: String, record: Int, operation: String) -> [String: Any] {
+        var call = leg(state, record: record)
+        call["incoming"] = false
+        call["operation"] = operation
+        return call
+    }
+
+    private var paths: [String] {
+        server.requests.compactMap { $0.url?.path.replacingOccurrences(of: "/api/devices/", with: "") }
+    }
+
+    /// Our call 1 on sim1, answered here.
+    private func talking(_ center: CallCenter, id: String = "sim1") async throws {
+        center.update([try cardWithCalls([leg("incoming", record: 1)], id: id)])
+        server.reply()
+        await center.answer()
+        center.update([try cardWithCalls([leg("active", record: 1)], id: id)])
+    }
+
+    @Test func systemHangupWhileAnswering() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("incoming", record: 1)])])
+        server.reply()
+        await center.answer()
+        center.update([try cardWithCalls([leg("answering", record: 1)])])
+        server.reply()
+        #expect(await center.endCall(cardID: "sim", generation: "call-1").value)
+        #expect(server.requests.last?.url?.path == "/api/devices/sim/call/hangup")
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-State") == "owned")
+    }
+
+    @Test(arguments: [true, false]) func answeringEndsAnUnansweredDial(hold: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID: "sim1")
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        center.update([try cardWithCalls([dialed("alerting", record: 1, operation: operation)], id: "sim1"),
+                       try cardWithCalls([leg("incoming", record: 2)], id: "sim2")])
+        #expect(!center.canHoldCurrent)
+        server.reply()
+        server.reply()
+        await center.beginAnswerWaiting(holdCurrent: hold)?.value
+        #expect(paths == ["sim1/call/dial", "sim1/call/hangup", "sim2/call/answer"])
+        let active = try cardWithCalls([leg("active", record: 2)], id: "sim2")
+        center.update([active])
+        #expect(center.phase == .active(cardID: "sim2", call: active.calls[0]))
+        #expect(audio.events.last == .start("sim2", mic: true))
+    }
+
+    @Test func answeringWaitsForTheHangupUnderWay() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID: "sim1")
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        let ringing = try cardWithCalls([leg("incoming", record: 2)], id: "sim2")
+        center.update([try cardWithCalls([dialed("alerting", record: 1, operation: operation)], id: "sim1"), ringing])
+        let hangup = server.exchange()
+        let ending = center.endCall()
+        try await waitUntil { paths.last == "sim1/call/hangup" }
+        let start = SystemCallStart()
+        start.accept()
+        start.activate()
+        let answer = try #require(center.beginAnswerWaiting(holdCurrent: true) { try await center.prepareAudio(using: start) })
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(paths.last == "sim1/call/hangup")
+        server.reply()
+        finishReply(hangup, "{}")
+        #expect(await ending.value)
+        await answer.value
+        #expect(paths == ["sim1/call/dial", "sim1/call/hangup", "sim2/call/answer"])
+        let active = try cardWithCalls([leg("active", record: 2)], id: "sim2")
+        center.update([active])
+        #expect(center.phase == .active(cardID: "sim2", call: active.calls[0]))
+        #expect(audio.events.last == .start("sim2", mic: true))
+    }
+
+    @Test func failedHangupKeepsTheWaitingCallRinging() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID: "sim1")
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        center.update([try cardWithCalls([dialed("alerting", record: 1, operation: operation)], id: "sim1"),
+                       try cardWithCalls([leg("incoming", record: 2)], id: "sim2")])
+        server.reply(422, #"{"error":"模组忙，请稍后重试"}"#)
+        await center.beginAnswerWaiting(holdCurrent: false)?.value
+        #expect(paths == ["sim1/call/dial", "sim1/call/hangup"])
+        #expect(center.notice == "上一通没能挂断，请重试")
+    }
+
+    @Test func systemEndAndAcceptDuringRedial() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.beginDial("13900000002", cardID: "sim", redial: true)?.value
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        center.update([try card("alerting", incoming: false, operation: operation, attempt: 2), try card("incoming", id: "other")])
+        server.reply()
+        server.reply()
+        let ending = center.endCall()
+        let answer = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        #expect(await ending.value)
+        await answer.value
+        #expect(paths == ["sim/call/redial", "sim/call/hangup", "other/call/answer"])
+    }
+
+    @Test func callTakenFromTheAssistantOnHoldIsOurs() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2)], ai: true, aiRecord: 1)])
+        server.reply()
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        #expect(try callRequestBody(#require(server.requests.last)) == ["hold": true])
+        center.update([try cardWithCalls([leg("held", record: 1), leg("active", record: 2)])])
+        #expect(center.heldCall?.call.recordId == 1)
+        let resumed = try cardWithCalls([leg("active", record: 1)])
+        center.update([resumed])
+        #expect(center.phase == .active(cardID: "sim", call: resumed.calls[0]))
+        try await waitUntil { audio.events.filter { $0 == .start("sim", mic: true) }.count == 2 }
+    }
+
+    @Test func systemHoldIsNotUndoneByAnOldStatus() async throws {
+        defer { server.close() }
+        let center = center, system = center.systemCalls
+        func sync() -> [SystemCallCommand] {
+            system.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall,
+                        switching: center.switching || center.holdSettling)
+        }
+        center.update([try cardWithCalls([leg("incoming", record: 1)])])
+        _ = sync()
+        let id = systemCallID(cardID: "sim", recordID: 1)
+        #expect(system.systemAnswered(id))
+        server.reply()
+        await center.answer()
+        let active = try cardWithCalls([leg("active", record: 1)])
+        center.update([active])
+        #expect(sync().isEmpty)
+        system.systemHeld(id, onHold: true)
+        server.reply()
+        #expect(await center.setHeld(true).value)
+        #expect(!center.switching && center.holdSettling)
+        #expect(sync().isEmpty)
+        center.update([active])
+        #expect(sync().isEmpty)
+        center.update([try cardWithCalls([leg("held", record: 1)])])
+        #expect(!center.holdSettling)
+        #expect(sync().isEmpty)
+        // A resume that never shows is told to the system after all.
+        system.systemHeld(id, onHold: false)
+        server.reply()
+        #expect(await center.setHeld(false).value)
+        #expect(sync().isEmpty)
+        try await Task.sleep(for: .milliseconds(3200))
+        #expect(!center.holdSettling)
+        #expect(sync() == [.setHeld(id, onHold: true)])
+    }
+
+    @Test func firstCallResumesWhenTheSecondIsGone() async throws {
+        defer { server.close() }
+        let center = center
+        try await talking(center)
+        let active = try cardWithCalls([leg("active", record: 1)], id: "sim1")
+        let held = try cardWithCalls([leg("held", record: 1)], id: "sim1")
+        let ringing = try cardWithCalls([leg("incoming", record: 2)], id: "sim2")
+        center.update([active, ringing])
+        server.reply()
+        let answer = server.exchange()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { paths.last == "sim2/call/answer" }
+        center.update([held, ringing])
+        server.reply()
+        reject(answer, "没有正在响铃的来电")
+        await task.value
+        #expect(paths == ["sim1/call/answer", "sim1/call/hold", "sim2/call/answer", "sim1/call/hold"])
+        #expect(try callRequestBody(#require(server.requests.last)) == ["held": false])
+        #expect(center.notice == "来电已结束，或已在别处接听")
+        audio.events = []
+        center.update([active])
+        try await waitUntil { audio.events.last == .start("sim1", mic: true) }
+    }
+
+    @Test func muteStaysWithItsCall() async throws {
+        defer { server.close() }
+        let center = center
+        try await talking(center, id: "sim")
+        center.setMuted(true)
+        server.reply()
+        #expect(await center.setHeld(true).value)
+        center.update([try cardWithCalls([leg("held", record: 1)])])
+        server.reply()
+        #expect(await center.setHeld(false).value)
+        audio.events = []
+        center.update([try cardWithCalls([leg("active", record: 1)])])
+        try await waitUntil { audio.events.contains(.start("sim", mic: false)) }
+        #expect(center.muted && center.requestedMute)
+        #expect(!audio.events.contains(.start("sim", mic: true)))
+        #expect(audio.events.last == .mic(false))
+
+        // The next caller is heard and hears us; the first one still doesn't.
+        center.update([try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2)])])
+        audio.events = []
+        server.reply()
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        center.update([try cardWithCalls([leg("held", record: 1), leg("active", record: 2)])])
+        #expect(!center.muted && !center.requestedMute)
+        #expect(audio.events.last == .start("sim", mic: true))
+        audio.events = []
+        center.update([try cardWithCalls([leg("active", record: 1)])])
+        try await waitUntil { audio.events.last == .mic(false) }
+        #expect(center.muted && center.requestedMute)
+        #expect(!audio.events.contains(.start("sim", mic: true)))
+    }
+
+    @Test func ownHeldCallComesBeforeSomebodyElses() async throws {
+        defer { server.close() }
+        let center = center
+        try await talking(center)
+        let other = try cardWithCalls([leg("active", record: 2)], id: "sim2")
+        let held = try cardWithCalls([leg("held", record: 1)], id: "sim1")
+        center.update([other, try cardWithCalls([leg("active", record: 1)], id: "sim1")])
+        server.reply()
+        #expect(await center.setHeld(true).value)
+        center.update([other, held])
+        #expect(center.phase == .active(cardID: "sim1", call: held.calls[0]))
+    }
+
+    @Test func soundOfAnEndedCallStopsAndTheNextStartsOnce() async throws {
+        defer { server.close() }
+        let center = center
+        try await talking(center, id: "sim")
+        center.update([try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2)])])
+        server.reply()
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        center.update([try cardWithCalls([leg("held", record: 1), leg("active", record: 2)])])
+        center.update([try cardWithCalls([leg("held", record: 1)])])
+        #expect(audio.events.last == .stop)
+        audio.events = []
+        let active = try cardWithCalls([leg("active", record: 1)])
+        center.update([active])
+        center.update([active])
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(audio.events == [.start("sim", mic: true)])
+    }
+
+    @Test func lostAnswerIsAskedAgain() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("incoming", record: 1)])])
+        server.fail(.networkConnectionLost)
+        server.fail(.cannotConnectToHost)
+        server.reply()
+        let answer = try #require(center.beginAnswer())
+        try await waitUntil { server.requests.count == 1 }
+        let active = try cardWithCalls([leg("active", record: 1)])
+        center.update([active])
+        #expect(center.phase == .connecting(cardID: "sim", number: "13900000002"))
+        await answer.value
+        #expect(paths == ["sim/call/answer", "sim/call/answer", "sim/call/answer"])
+        #expect(center.phase == .active(cardID: "sim", call: active.calls[0]))
+        #expect(audio.events.last == .start("sim", mic: true))
+    }
+
+    @Test func lostAnswerThatSomebodyElseTook() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try cardWithCalls([leg("incoming", record: 1)])])
+        server.fail(.networkConnectionLost)
+        server.reply(422, #"{"error":"没有正在响铃的来电"}"#)
+        let answer = try #require(center.beginAnswer())
+        try await waitUntil { server.requests.count == 1 }
+        let active = try cardWithCalls([leg("active", record: 1)])
+        center.update([active])
+        await answer.value
+        #expect(center.phase == .elsewhere(cardID: "sim", call: active.calls[0]))
+        #expect(center.notice == "网断了，不知道有没有成功")
+        #expect(audio.events.isEmpty)
+    }
+}
+
+/// The first call while a second one, on another card, is answered or not.
+@MainActor extension CallCenterTests {
+    private var states: [String] {
+        server.requests.map { $0.value(forHTTPHeaderField: "X-Call-State") ?? "" }
+    }
+
+    private func sync(_ center: CallCenter) -> [SystemCallCommand] {
+        center.systemCalls.sync(phase: center.phase, held: center.heldCall, waiting: center.waitingCall,
+                                switching: center.switching || center.holdSettling)
+    }
+
+    private func first(_ state: String) throws -> Card { try cardWithCalls([leg(state, record: 1)], id: "sim1") }
+    private func second(_ state: String, ai: Bool = false) throws -> Card {
+        try cardWithCalls([leg(state, record: 2)], id: "sim2", ai: ai, aiRecord: ai ? 2 : 0)
+    }
+
+    /// Our call 1 is under way on sim1 and call 2 rings on sim2.
+    private func ringingSecond(_ center: CallCenter) async throws {
+        center.answerRetries = [.milliseconds(5), .milliseconds(5)]
+        try await talking(center)
+        center.update([try first("active"), try second("incoming")])
+    }
+
+    private var resumes: Int {
+        server.requests.count {
+            $0.url?.path == "/api/devices/sim1/call/hold" && (try? callRequestBody($0))?["held"] as? Bool == false
+        }
+    }
+
+    enum Taker: CaseIterable, Sendable { case otherPhone, assistant, nobody }
+
+    @Test(arguments: Taker.allCases) func firstCallIsShownAgainWhenTheSecondIsRefused(taker: Taker) async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try first("incoming")])
+        _ = sync(center)
+        let id = systemCallID(cardID: "sim1", recordID: 1)
+        #expect(center.systemCalls.systemAnswered(id))
+        try await ringingSecond(center)
+        _ = sync(center)
+        #expect(center.systemCalls.systemAnswered(systemCallID(cardID: "sim2", recordID: 2)))
+        center.systemCalls.systemHeld(id, onHold: true)
+        server.reply()
+        let answer = server.exchange()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { paths.last == "sim2/call/answer" }
+        // The focus moves to the second call before it is refused.
+        center.update([try first("held"), try second("incoming")])
+        server.reply()
+        reject(answer, taker == .nobody ? "模组忙，请稍后重试" : "没有正在响铃的来电")
+        await task.value
+        #expect(resumes == 1)
+        audio.events = []
+        let other = try second(taker == .nobody ? "incoming" : "active", ai: taker == .assistant)
+        let active = try first("active")
+        center.update([active, other])
+        #expect(center.phase == .active(cardID: "sim1", call: active.calls[0]))
+        #expect(center.waitingCall?.cardID == (taker == .nobody ? "sim2" : nil))
+        try await waitUntil { audio.events == [.start("sim1", mic: true)] }
+        let ended = sync(center).contains { if case .end(id, _) = $0 { true } else { false } }
+        #expect(!ended)
+        #expect(center.systemCalls.systemID(cardID: "sim1", recordID: 1) == id)
+        server.reply()
+        #expect(await center.endCall().value)
+        #expect(paths.last == "sim1/call/hangup")
+    }
+
+    @Test func refusedHoldKeepsTheFirstCallOnScreen() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        audio.events = []
+        let hold = server.exchange()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { paths.last == "sim1/call/hold" }
+        let active = try first("active"), ringing = try second("incoming")
+        center.update([active, ringing])
+        reject(hold, "当前线路不支持呼叫等待或保持")
+        await task.value
+        #expect(center.phase == .active(cardID: "sim1", call: active.calls[0]))
+        #expect(center.waitingCall?.cardID == "sim2")
+        #expect(center.notice == "当前线路不支持呼叫等待或保持")
+        center.update([active, ringing])
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(resumes == 0)
+        #expect(audio.events.isEmpty)
+    }
+
+    /// `seen`: a status had already moved the focus to the second call.
+    @Test(arguments: [true, false], [true, false])
+    func firstCallResumesWhenTheSecondGoesDuringTheHold(assistant: Bool, seen: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        let hold = server.exchange()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { paths.last == "sim1/call/hold" }
+        if seen { center.update([try first("active"), try second("incoming")]) }
+        let rest = assistant ? [try second("active", ai: true)] : []
+        let before = try first("active")
+        center.update([before] + rest)
+        #expect(center.phase == .active(cardID: "sim1", call: before.calls[0]))
+        #expect(resumes == 0)
+        server.reply()
+        finishReply(hold, "{}")
+        await task.value
+        #expect(paths == ["sim1/call/answer", "sim1/call/hold", "sim1/call/hold"])
+        #expect(resumes == 1)
+        #expect(center.notice == "来电已结束，或已在别处接听")
+        let held = try first("held"), active = try first("active")
+        center.update([held] + rest)
+        #expect(center.phase == .active(cardID: "sim1", call: held.calls[0]))
+        audio.events = []
+        center.update([active] + rest)
+        #expect(center.phase == .active(cardID: "sim1", call: active.calls[0]))
+        try await waitUntil { audio.events == [.start("sim1", mic: true)] }
+        // End is about this call again, not the one that is gone.
+        server.reply()
+        #expect(await center.endCall().value)
+        #expect(paths.last == "sim1/call/hangup")
+        #expect(resumes == 1)
+    }
+
+    @Test(arguments: [true, false]) func firstCallResumesWhenTheReplyToTheHoldIsLost(held: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.fail(.networkConnectionLost)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        #expect(paths.last == "sim1/call/hold")
+        #expect(center.notice == "网断了，不知道有没有成功")
+        #expect(resumes == 0)
+        if held { server.reply() }
+        for _ in 0..<2 { center.update([try first(held ? "held" : "active"), try second("incoming")]) }
+        if held { try await waitUntil { resumes == 1 } } else { try await Task.sleep(for: .milliseconds(30)) }
+        #expect(resumes == (held ? 1 : 0))
+        let active = try first("active")
+        center.update([active, try second("incoming")])
+        #expect(center.phase == .active(cardID: "sim1", call: active.calls[0]))
+        // From now on a hold is the owner's own.
+        try await waitUntil { !center.switching }
+        server.reply()
+        #expect(await center.setHeld(true).value)
+        center.update([try first("held"), try second("incoming")])
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(resumes == (held ? 1 : 0))
+    }
+
+    @Test(arguments: [true, false]) func firstCallResumesWhenTheSecondIsEnded(answering: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        let hold = server.exchange()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { paths.last == "sim1/call/hold" }
+        if answering {
+            server.exchange()
+            finishReply(hold, "{}")
+            try await waitUntil { paths.last == "sim2/call/answer" }
+        }
+        server.reply()
+        // No status has come since the tap: the focus is still on the first call.
+        #expect(await center.endCall(cardID: "sim2", generation: "call-2").value)
+        #expect(paths.last == "sim2/call/hangup")
+        #expect(states.last == (answering ? "owned" : "ringing"))
+        if !answering { finishReply(hold, "{}") }
+        await task.value
+        #expect(resumes == 0)
+        server.reply()
+        center.update([try first("held")])
+        try await waitUntil { resumes == 1 }
+        center.update([try first("held")])
+        let active = try first("active")
+        audio.events = []
+        center.update([active])
+        try await waitUntil { audio.events == [.start("sim1", mic: true)] }
+        #expect(center.phase == .active(cardID: "sim1", call: active.calls[0]))
+        #expect(center.notice == nil)
+        #expect(paths.count { $0 == "sim2/call/answer" } == (answering ? 1 : 0))
+        #expect(resumes == 1)
+    }
+
+    @Test func firstCallResumesWhenTheAnsweredOneEndsAtOnce() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        server.reply()
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        #expect(audio.events.last == .start("sim2", mic: true))
+        server.reply()
+        center.update([try first("held")])
+        try await waitUntil { resumes == 1 }
+        #expect(audio.events.last == .stop)
+        center.update([try first("active")])
+        try await waitUntil { audio.events.last == .start("sim1", mic: true) }
+        #expect(resumes == 1)
+    }
+
+    @Test func failedResumeIsTriedAgainWhileOnHold() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        server.reply(422, #"{"error":"没有正在响铃的来电"}"#)
+        server.fail(.cannotConnectToHost)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        #expect(resumes == 1)
+        #expect(center.notice == "连不上家里")
+        server.reply()
+        let held = try first("held")
+        center.update([held])
+        #expect(center.phase == .active(cardID: "sim1", call: held.calls[0]))
+        try await waitUntil { resumes == 2 && center.notice == "来电已结束，或已在别处接听" }
+        center.update([held])
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(resumes == 2)
+    }
+
+    @Test func firstCallIsHeardOnlyOnceItIsBack() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        server.reply(422, #"{"error":"没有正在响铃的来电"}"#)
+        let resume = server.exchange()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { resumes == 1 }
+        audio.events = []
+        // A status from before the hold. The gateway still drops its sound.
+        center.update([try first("active")])
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(audio.events.isEmpty)
+        finishReply(resume, "{}")
+        await task.value
+        #expect(audio.events == [.start("sim1", mic: true)])
+    }
+
+    @Test func endedFirstCallIsNotResumed() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        server.reply(422, #"{"error":"没有正在响铃的来电"}"#)
+        server.fail(.cannotConnectToHost)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        #expect(resumes == 1)
+        server.reply()
+        #expect(await center.endCall().value)
+        #expect(paths.last == "sim1/call/hangup")
+        center.update([try first("held")])
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(resumes == 1)
+        center.update([])
+        #expect(center.phase == .ended("通话结束"))
+    }
+
+    @Test func firstCallIsNotResumedOnceAnotherIsBeingAnswered() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        let third = try cardWithCalls([leg("incoming", record: 3)], id: "sim3")
+        server.fail(.networkConnectionLost)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        center.update([try first("active"), try second("incoming"), third])
+        // Something else is still on its way when the resume is due.
+        let decline = server.exchange()
+        let declining = center.endCall(cardID: "sim3", generation: "call-3")
+        try await waitUntil { paths.last == "sim3/call/hangup" }
+        center.update([try first("held"), try second("incoming"), third])
+        #expect(center.waitingCall?.cardID == "sim2")
+        try await Task.sleep(for: .milliseconds(10))
+        let answer = server.exchange()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { paths.last == "sim2/call/answer" }
+        finishReply(decline, "{}")
+        #expect(await declining.value)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(resumes == 0)
+        finishReply(answer, "{}")
+        await task.value
+        center.update([try first("held"), try second("active")])
+        #expect(center.heldCall?.cardID == "sim1")
+        #expect(resumes == 0)
+    }
+
+    @Test func bothStayOnHoldWhenTheOwnerWantsThat() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        server.reply()
+        var ready: CheckedContinuation<Void, Never>?
+        audio.beforeStart = { await withCheckedContinuation { ready = $0 } }
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        // The sound takes longer than the first status.
+        try await waitUntil { ready != nil }
+        center.update([try first("held"), try second("active")])
+        server.reply()
+        #expect(await center.setHeld(true).value)
+        #expect(paths.last == "sim2/call/hold")
+        center.update([try first("held"), try second("held")])
+        audio.beforeStart = nil
+        ready?.resume()
+        await task.value
+        center.update([try first("held"), try second("held")])
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(resumes == 0)
+        #expect(center.heldCall?.cardID == "sim1")
+    }
+
+    @Test func endOfTheFirstCallIsNotTakenForThatOfTheSecond() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        server.exchange()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { paths.last == "sim2/call/answer" }
+        let end = server.exchange()
+        let ending = center.endCall()
+        try await waitUntil { paths.last == "sim2/call/hangup" }
+        server.reply()
+        #expect(await center.endCall(cardID: "sim1", generation: "call-1").value)
+        #expect(paths.last == "sim1/call/hangup")
+        finishReply(end, "{}")
+        #expect(await ending.value)
+        await task.value
+        center.update([try first("held")])
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(resumes == 0)
+        center.update([])
+        #expect(center.phase == .ended("通话结束"))
+    }
+
+    @Test func firstCallStaysOnHoldWhileTheSecondIsAnswered() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        let answer = server.exchange()
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { paths.last == "sim2/call/answer" }
+        center.update([try first("held"), try second("incoming")])
+        #expect(await !center.swapCalls().value)
+        #expect(await !center.setHeld(false, cardID: "sim1", generation: "call-1").value)
+        finishReply(answer, "{}")
+        await task.value
+        let active = try second("active")
+        center.update([try first("held"), active])
+        #expect(center.phase == .active(cardID: "sim2", call: active.calls[0]))
+        #expect(center.heldCall?.cardID == "sim1")
+        // Now they can be switched, and call 1 is not resumed on its own later.
+        server.reply()
+        server.reply()
+        #expect(await center.swapCalls().value)
+        center.update([try first("active"), try second("held")])
+        server.reply()
+        #expect(await center.setHeld(true).value)
+        center.update([try first("held"), try second("held")])
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(resumes == 1)
+    }
+
+    @Test func firstCallStaysOnHoldWhenTheOtherCannotBeHeld() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        server.reply()
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        let active = try second("active"), held = try first("held")
+        center.update([held, active])
+        server.reply(422, #"{"error":"模组忙，请稍后重试"}"#)
+        #expect(await !center.setHeld(false, cardID: "sim1", generation: "call-1").value)
+        #expect(paths.last == "sim2/call/hold")
+        #expect(center.notice == "卡正忙，请稍后重试")
+        #expect(resumes == 0)
+        center.update([held, active])
+        #expect(center.phase == .active(cardID: "sim2", call: active.calls[0]))
+        #expect(center.heldCall?.cardID == "sim1")
+    }
+
+    @Test func bothOwnCallsStayReachable() async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        server.reply()
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        // The other line gave call 1 back by itself.
+        let both = [try first("active"), try second("active")]
+        for _ in 0..<2 { center.update(both) }
+        #expect(center.phase == .active(cardID: "sim2", call: both[1].calls[0]))
+        #expect(center.heldCall?.cardID == "sim1")
+        server.reply()
+        #expect(await center.endCall(cardID: "sim1", generation: "call-1").value)
+        #expect(paths.last == "sim1/call/hangup")
+        center.update(both)
+        #expect(center.heldCall == nil)
+    }
+
+    @Test func refusedSecondCallKeepsTheFirstMuted() async throws {
+        defer { server.close() }
+        let center = center
+        try await talking(center)
+        center.setMuted(true)
+        center.update([try first("active"), try second("incoming")])
+        server.reply()
+        server.reply(422, #"{"error":"没有正在响铃的来电"}"#)
+        server.reply()
+        audio.events = []
+        // The system would not take the second call, which opens the app's own audio.
+        await center.beginAnswerWaiting(holdCurrent: true) { try await center.prepareAudio(using: nil) }?.value
+        #expect(resumes == 1)
+        center.update([try first("active")])
+        try await waitUntil { audio.events.last == .mic(false) }
+        #expect(center.muted && center.requestedMute)
+        #expect(!audio.events.contains(.start("sim1", mic: true)))
+    }
+
+    @Test func muteEndsWithItsCall() async throws {
+        defer { server.close() }
+        let center = center
+        try await talking(center)
+        center.setMuted(true)
+        server.reply()
+        #expect(await center.setHeld(true).value)
+        center.update([try first("held")])
+        #expect(center.muted)
+        center.update([try second("incoming")])
+        #expect(!center.muted && !center.requestedMute)
+        audio.events = []
+        server.reply()
+        await center.answer()
+        #expect(audio.events == [.start("sim2", mic: true)])
+    }
+
+    // MARK: The assistant's call that the second one was answered over
+
+    /// The assistant talks on call 1, and call 2 waits on the same card.
+    private func waitingOverAssistant(_ center: CallCenter) throws {
+        center.answerRetries = []
+        center.askAgain = .milliseconds(5)
+        center.update([try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2)], ai: true, aiRecord: 1)])
+    }
+
+    private func alone(_ state: String) throws -> Card { try cardWithCalls([leg(state, record: 1)]) }
+
+    private var asked: [String] {
+        server.requests.filter { $0.url?.path.hasSuffix("/dial-status") == true }
+            .map { $0.value(forHTTPHeaderField: "X-Call-Generation") ?? "" }
+    }
+
+    @Test(arguments: ["active", "held"]) func assistantsCallIsOursAfterAFailedAnswer(state: String) async throws {
+        defer { server.close() }
+        let center = center
+        try waitingOverAssistant(center)
+        server.reply(422, #"{"error":"网络没有及时回应，请重试"}"#)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        audio.events = []
+        server.reply(200, #"{"state":"ended"}"#) // the gateway has not seen it yet
+        server.fail(.networkConnectionLost)
+        server.reply(200, #"{"state":"placed"}"#)
+        center.update([try alone(state)])
+        try await waitUntil { if case .active = center.phase { true } else { false } }
+        #expect(asked == ["call-1", "call-1", "call-1"])
+        if state == "active" { try await waitUntil { audio.events == [.start("sim", mic: true)] } }
+        server.reply()
+        #expect(await center.endCall().value)
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-Generation") == "call-1")
+        #expect(states.last == "owned")
+    }
+
+    @Test func assistantsCallIsOursAfterEndWhileAnswering() async throws {
+        defer { server.close() }
+        let center = center
+        try waitingOverAssistant(center)
+        let answer = server.exchange()
+        defer { answer.finish() }
+        let task = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { server.requests.last?.url?.path.hasSuffix("/answer") == true }
+        server.reply()
+        #expect(await center.endCall().value)
+        await task.value
+        server.reply(200, #"{"state":"placed"}"#)
+        for state in ["held", "active"] { center.update([try alone(state)]) }
+        try await waitUntil { audio.events.last == .start("sim", mic: true) }
+        #expect(asked == ["call-1"])
+        server.reply()
+        #expect(await center.endCall().value)
+    }
+
+    @Test func assistantsCallTakenBySomebodyElseIsNotOurs() async throws {
+        defer { server.close() }
+        let center = center
+        try waitingOverAssistant(center)
+        server.reply(422, #"{"error":"没有正在响铃的来电"}"#)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        // The assistant goes on, so there is nothing to ask.
+        for _ in 0..<3 { center.update([try cardWithCalls([leg("active", record: 1)], ai: true, aiRecord: 1)]) }
+        #expect(asked.isEmpty)
+        for _ in 0..<5 { server.reply(200, #"{"state":"ended"}"#) }
+        center.update([try alone("active")])
+        try await waitUntil { asked.count == 5 }
+        try await Task.sleep(for: .milliseconds(50))
+        center.update([try alone("active")])
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(asked.count == 5)
+        guard case .elsewhere = center.phase else { Issue.record("\(center.phase)"); return }
+    }
+
+    /// What goes on on another card must not hide the assistant's call on this one.
+    @Test(arguments: ["ours", "somebody else's", "the assistant's"], [true, false])
+    func assistantsCallIsOursWhateverElseGoesOn(other: String, answered: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        center.answerRetries = []
+        center.askAgain = .milliseconds(5)
+        func third(_ state: String) throws -> Card {
+            try cardWithCalls([leg(state, record: 3)], id: "sim3", ai: other == "the assistant's", aiRecord: 3)
+        }
+        if other == "ours" {
+            center.update([try cardWithCalls([leg("incoming", record: 3)], id: "sim3")])
+            server.reply()
+            await center.answer()
+        }
+        center.update([try third("active")])
+        center.update([try third("active"),
+                       try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2)], ai: true, aiRecord: 1)])
+        if other == "ours" { server.reply() } // put on hold for the answer
+        if answered { server.reply() } else { server.reply(422, #"{"error":"网络没有及时回应，请重试"}"#) }
+        if other == "ours", !answered { server.reply() } // and resumed
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        if answered {
+            center.update([try third(other == "ours" ? "held" : "active"),
+                           try cardWithCalls([leg("held", record: 1), leg("active", record: 2)])])
+            #expect(asked.isEmpty)
+        } else {
+            server.reply(200, #"{"state":"placed"}"#)
+            center.update([try third("active"), try alone("active")])
+            try await waitUntil { asked == ["call-1"] }
+        }
+        // Only the call the assistant had is left, and the line has resumed it.
+        try await waitUntil {
+            if let status = try? alone("active") { center.update([status]) }
+            guard case let .active(_, call) = center.phase else { return false }
+            return call.generation == "call-1"
+        }
+        server.reply()
+        #expect(await center.endCall().value)
+        #expect(states.last == "owned")
+    }
+
+    /// The assistant has answered and its sound does not open, so no status
+    /// names it. The gateway still gives us its call.
+    @Test(arguments: [true, false]) func unheardAssistantsCallIsOurs(answered: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        center.answerRetries = []
+        center.askAgain = .milliseconds(5)
+        center.update([try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2)])])
+        if answered { server.reply() } else { server.reply(422, #"{"error":"网络没有及时回应，请重试"}"#) }
+        server.reply(200, #"{"state":"placed"}"#)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        center.update([try answered ? cardWithCalls([leg("held", record: 1), leg("active", record: 2)]) : alone("held")])
+        try await waitUntil { asked == ["call-1"] }
+        if answered { try await waitUntil { center.heldCall?.call.generation == "call-1" } }
+        #expect((center.notice == nil) == answered)
+        center.update([try alone("active")])
+        try await waitUntil { if case .active = center.phase { true } else { false } }
+        server.reply()
+        #expect(await center.endCall().value)
+        #expect(states.last == "owned")
+    }
+
+    /// Our own call on another card is hung up. The assistant's caller on this
+    /// one has nothing to do with that.
+    @Test(arguments: [true, false]) func hangingUpOnAnotherCardKeepsTheAssistantsCaller(first: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        center.answerRetries = []
+        func third(_ state: String) throws -> Card { try cardWithCalls([leg(state, record: 3)], id: "sim3") }
+        center.update([try third("incoming")])
+        server.reply()
+        await center.answer()
+        center.update([try third("active"),
+                       try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2)], ai: true, aiRecord: 1)])
+        server.reply(); server.reply()
+        let end = first ? center.endCall() : nil
+        await center.beginAnswerWaiting(holdCurrent: first)?.value
+        _ = await end?.value
+        #expect(server.requests.filter { $0.url?.path.hasSuffix("/hangup") == true }.map { $0.url?.path } == ["/api/devices/sim3/call/hangup"])
+        let answer = try #require(server.requests.last { $0.url?.path == "/api/devices/sim/call/answer" })
+        #expect(try callRequestBody(answer) == ["hold": true])
+        center.update([try cardWithCalls([leg("held", record: 1), leg("active", record: 2)])])
+        #expect(center.heldCall?.call.generation == "call-1")
+    }
+
+    /// The first call is over before the answer to the second one goes out,
+    /// whether the status or only the gateway knows it.
+    @Test(arguments: [true, false], [true, false])
+    func secondCallIsAnsweredAfterTheFirstOneEnded(hold: Bool, known: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        let before = server.requests.count
+        var go: CheckedContinuation<Void, Never>?
+        let tap = try #require(center.beginAnswerWaiting(holdCurrent: hold) { await withCheckedContinuation { go = $0 } })
+        try await waitUntil { go != nil }
+        if known { center.update([try second("incoming")]) }
+        else { server.reply(422, #"{"error":"通话已变化，请刷新后重试"}"#) }
+        server.reply()
+        go?.resume()
+        await tap.value
+        #expect(paths.dropFirst(before) == (known ? [] : [hold ? "sim1/call/hold" : "sim1/call/hangup"]) + ["sim2/call/answer"])
+        center.update([try second("active")])
+        guard case let .active(_, call) = center.phase else { Issue.record("\(center.phase)"); return }
+        #expect(call.generation == "call-2")
+        #expect(center.notice == nil)
+        #expect(center.heldCall == nil)
+    }
+
+    /// The same when the owner has ended it: End and the answer cross.
+    @Test(arguments: [true, false]) func secondCallIsAnsweredAfterEndingTheFirst(hold: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        let before = server.requests.count
+        server.reply()
+        let end = center.endCall()
+        var go: CheckedContinuation<Void, Never>?
+        let tap = try #require(center.beginAnswerWaiting(holdCurrent: hold) { await withCheckedContinuation { go = $0 } })
+        _ = await end.value
+        try await waitUntil { go != nil }
+        center.update([try second("incoming")])
+        server.reply()
+        go?.resume()
+        await tap.value
+        #expect(paths.dropFirst(before) == ["sim1/call/hangup", "sim2/call/answer"])
+        center.update([try second("active")])
+        guard case .active = center.phase else { Issue.record("\(center.phase)"); return }
+    }
+
+    /// Another answer is tried while the gateway is still asked about the first
+    /// one. What it says of the first counts for nothing then.
+    @Test(arguments: ["ended", "placed"]) func anotherTryIsAskedAboutAfresh(late: String) async throws {
+        defer { server.close() }
+        let center = center
+        center.answerRetries = []
+        center.askAgain = .milliseconds(5)
+        let ringing = try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2)])
+        center.update([ringing])
+        server.reply(422, #"{"error":"网络没有及时回应，请重试"}"#)
+        for _ in 0..<4 { server.reply(200, #"{"state":"ended"}"#) }
+        let fifth = server.exchange()
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        center.update([ringing])
+        try await waitUntil { asked.count == 5 }
+        let answer = server.exchange()
+        let tap = try #require(center.beginAnswerWaiting(holdCurrent: true))
+        try await waitUntil { paths.last == "sim/call/answer" }
+        finishReply(fifth, #"{"state":"\#(late)"}"#)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(center.notice == nil)
+        finishReply(answer, "{}")
+        await tap.value
+        server.reply(200, #"{"state":"placed"}"#)
+        center.update([try cardWithCalls([leg("held", record: 1), leg("active", record: 2)])])
+        try await waitUntil { center.heldCall?.call.generation == "call-1" }
+        #expect(asked.count == 6)
+        #expect(center.notice == nil)
+    }
+
+    /// The answer waits for something else while the first call becomes ours.
+    @Test func handoverIsNotAnnouncedWhileAnotherCallIsAnswered() async throws {
+        defer { server.close() }
+        let center = center
+        try waitingOverAssistant(center)
+        server.reply(422, #"{"error":"网络没有及时回应，请重试"}"#)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        let ask = server.exchange()
+        center.update([try cardWithCalls([leg("active", record: 1), leg("waiting", record: 2)])])
+        try await waitUntil { asked == ["call-1"] }
+        var go: CheckedContinuation<Void, Never>?
+        let tap = try #require(center.beginAnswerWaiting(holdCurrent: true) { await withCheckedContinuation { go = $0 } })
+        try await waitUntil { go != nil }
+        finishReply(ask, #"{"state":"placed"}"#)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(center.notice == nil)
+        server.reply()
+        go?.resume()
+        await tap.value
+        center.update([try cardWithCalls([leg("held", record: 1), leg("active", record: 2)])])
+        #expect(center.heldCall?.call.generation == "call-1")
+        #expect(center.notice == nil)
+    }
+
+    @Test func somebodyElsesCallDoesNotEndTheWaitForTheAssistants() async throws {
+        defer { server.close() }
+        let center = center
+        func other(_ a: String, _ b: String) throws -> Card {
+            try cardWithCalls([leg(a, record: 3), leg(b, record: 4)], id: "sim3")
+        }
+        try waitingOverAssistant(center)
+        server.reply(422, #"{"error":"网络没有及时回应，请重试"}"#)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        center.update([try cardWithCalls([leg("active", record: 1)], ai: true, aiRecord: 1), try other("active", "waiting")])
+        server.reply()
+        server.reply(200, #"{"state":"placed"}"#)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        #expect(paths.last == "sim3/call/answer")
+        center.update([try alone("held"), try other("held", "active")])
+        try await waitUntil { center.heldCall?.call.generation == "call-1" }
+        #expect(asked == ["call-1"])
+    }
+
+    /// The first answer got through and took the assistant off, its reply was lost.
+    @Test func assistantsCallIsOursAfterALostReply() async throws {
+        defer { server.close() }
+        let center = center
+        try waitingOverAssistant(center)
+        server.fail(.networkConnectionLost)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        server.reply()
+        let both = try cardWithCalls([leg("held", record: 1), leg("active", record: 2)])
+        center.update([both])
+        try await waitUntil { if case .active = center.phase { true } else { false } }
+        center.update([both])
+        #expect(center.heldCall?.call.generation == "call-1")
+        #expect(asked.isEmpty)
+    }
+
+    /// In the background only this keeps the status coming.
+    @Test func handoverIsWaitedForButNotForever() async throws {
+        defer { server.close() }
+        let center = center
+        center.handoverWait = .milliseconds(100)
+        try waitingOverAssistant(center)
+        #expect(!center.awaitsHandover)
+        server.reply(422, #"{"error":"网络没有及时回应，请重试"}"#)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        guard case .assistant = center.phase else { Issue.record("\(center.phase)"); return }
+        #expect(center.awaitsHandover)
+        try await waitUntil { !center.awaitsHandover }
+        // They ring again, and answering fails once more.
+        server.reply(422, #"{"error":"网络没有及时回应，请重试"}"#)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        #expect(center.awaitsHandover)
+        try await waitUntil { !center.awaitsHandover }
+        // In the foreground it is still not too late.
+        server.reply(200, #"{"state":"placed"}"#)
+        center.update([try alone("held")])
+        try await waitUntil { if case .active = center.phase { true } else { false } }
+        #expect(!center.awaitsHandover)
+    }
+
+    @Test func handoverEndsTheWait() async throws {
+        defer { server.close() }
+        let center = center
+        try waitingOverAssistant(center)
+        server.reply(422, #"{"error":"网络没有及时回应，请重试"}"#)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        #expect(center.awaitsHandover)
+        server.reply(200, #"{"state":"placed"}"#)
+        center.update([try alone("active")])
+        try await waitUntil { !center.awaitsHandover }
+        guard case .active = center.phase else { Issue.record("\(center.phase)"); return }
+    }
+
+    @Test func swapIsNotUndoneByAnOldHold() async throws {
+        defer { server.close() }
+        let center = center
+        center.answerRetries = []
+        func third(_ state: String) throws -> Card { try cardWithCalls([leg(state, record: 3)], id: "sim3") }
+        center.update([try third("incoming")])
+        server.reply()
+        await center.answer()
+        center.update([try third("active"), try first("incoming")])
+        server.reply(); server.reply()
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        center.update([try third("held"), try first("active"), try second("incoming")])
+        server.fail(.cannotConnectToHost) // call 1 stays as it is
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        center.update([try third("held"), try first("active")])
+        let before = server.requests.count
+        server.reply()
+        let resume = server.exchange()
+        let swap = center.swapCalls()
+        try await waitUntil { server.requests.count == before + 2 }
+        // The status between the two halves of the swap.
+        center.update([try third("held"), try first("held")])
+        finishReply(resume, "{}")
+        #expect(await swap.value)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(server.requests.count == before + 2)
+    }
+
+    // MARK: Taps and End while a call is being answered
+
+    @Test func secondTapDoesNotEndTheCallBeingAnswered() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID: "sim1")
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        let dial = try cardWithCalls([dialed("alerting", record: 1, operation: operation)], id: "sim1")
+        center.update([dial, try second("incoming")])
+        server.reply()
+        let answer = server.exchange()
+        let tap = try #require(center.beginAnswerWaiting(holdCurrent: false))
+        #expect(center.phase == .connecting(cardID: "sim2", number: "13900000002"))
+        #expect(center.waitingCall == nil && center.otherRinging == nil)
+        #expect(center.beginAnswerWaiting(holdCurrent: false) == nil)
+        try await waitUntil { paths.last == "sim2/call/answer" }
+        #expect(center.beginAnswerWaiting(holdCurrent: false) == nil)
+        // The system may end the dialed call once more. The focus is still on it.
+        server.reply(422, #"{"error":"通话已变化，请刷新后重试"}"#)
+        #expect(await !center.endCall(cardID: "sim1", generation: "call-1").value)
+        finishReply(answer, "{}")
+        await tap.value
+        #expect(paths == ["sim1/call/dial", "sim1/call/hangup", "sim2/call/answer", "sim1/call/hangup"])
+        let active = try second("active")
+        center.update([active])
+        #expect(center.phase == .active(cardID: "sim2", call: active.calls[0]))
+    }
+
+    @Test func dialThatCouldNotBeEndedStaysOnScreen() async throws {
+        defer { server.close() }
+        let center = center
+        server.reply()
+        await center.dial("13900000002", cardID: "sim1")
+        let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
+        let dial = try cardWithCalls([dialed("alerting", record: 1, operation: operation)], id: "sim1")
+        center.update([dial, try second("incoming")])
+        let hangup = server.exchange()
+        let tap = try #require(center.beginAnswerWaiting(holdCurrent: false))
+        try await waitUntil { paths.last == "sim1/call/hangup" }
+        center.update([dial, try second("incoming")])
+        reject(hangup, "模组忙，请稍后重试")
+        await tap.value
+        #expect(center.notice == "上一通没能挂断，请重试")
+        #expect(center.phase == .connecting(cardID: "sim1", number: "13900000002"))
+        #expect(center.waitingCall?.cardID == "sim2")
+        server.reply()
+        #expect(await center.endCall().value)
+        #expect(paths.last == "sim1/call/hangup")
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-Generation") == "call-1")
+    }
+
+    @Test(arguments: [true, false]) func endBeforeTheAnswerIsSentDeclines(system: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try second("incoming")])
+        // The microphone question, say, stays open longer than the End takes.
+        var ready: CheckedContinuation<Void, Never>?
+        let answer = try #require(center.beginAnswer { await withCheckedContinuation { ready = $0 } })
+        try await waitUntil { ready != nil }
+        server.reply()
+        #expect(await (system ? center.endCall(cardID: "sim2", generation: "call-2") : center.endCall()).value)
+        ready?.resume()
+        await answer.value
+        #expect(paths == ["sim2/call/hangup"])
+        #expect(states == ["ringing"])
+        #expect(server.requests.last?.value(forHTTPHeaderField: "X-Call-Generation") == "call-2")
+        // Not a second ring before the line has let go of it.
+        center.update([try second("incoming")])
+        #expect(center.phase == .connecting(cardID: "sim2", number: "13900000002"))
+        center.update([])
+        #expect(center.phase == .ended("通话结束"))
+        #expect(server.requests.count == 1)
+    }
+
+    @Test func endWhileTheGatewayHoldsTheAnswerBackDeclines() async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try second("incoming")])
+        server.exchange()
+        let answer = try #require(center.beginAnswer())
+        try await waitUntil { paths.last == "sim2/call/answer" }
+        server.reply(422, #"{"error":"通话已变化，请刷新后重试"}"#)
+        server.reply()
+        #expect(await center.endCall().value)
+        await answer.value
+        #expect(paths == ["sim2/call/answer", "sim2/call/hangup", "sim2/call/hangup"])
+        #expect(states == ["ringing", "owned", "ringing"])
+        #expect(center.notice == nil)
+        center.update([])
+        #expect(center.phase == .ended("通话结束"))
+    }
+
+    @Test func refusedEndGivesTheRingingCallBack() async throws {
+        defer { server.close() }
+        let center = center
+        let ringing = try second("incoming")
+        center.update([ringing])
+        server.exchange()
+        let answer = try #require(center.beginAnswer())
+        try await waitUntil { paths.last == "sim2/call/answer" }
+        server.reply(422, #"{"error":"通话已变化，请刷新后重试"}"#)
+        server.reply(422, #"{"error":"模组忙，请稍后重试"}"#)
+        #expect(await !center.endCall().value)
+        await answer.value
+        #expect(center.phase == .ringing(cardID: "sim2", call: ringing.calls[0], aiAt: nil, silent: false))
+        #expect(center.notice == "卡正忙，请稍后重试")
+        server.reply()
+        await center.beginAnswer()?.value
+        #expect(paths.last == "sim2/call/answer")
+    }
+
+    @Test(arguments: [true, false]) func endDoesNotDeclineACallAnsweredElsewhere(sent: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        center.update([try second("incoming")])
+        let start = SystemCallStart(timeout: .seconds(60))
+        if sent {
+            start.refuse()
+            server.exchange()
+        }
+        let answer = try #require(center.beginAnswer { try await center.prepareAudio(using: start) })
+        try await waitUntil { sent ? paths.last == "sim2/call/answer" : start.isWaiting }
+        let taken = try second("active")
+        center.update([taken])
+        if sent { server.reply(422, #"{"error":"通话已变化，请刷新后重试"}"#) }
+        #expect(await center.endCall().value == !sent)
+        await answer.value
+        #expect(states == (sent ? ["ringing", "owned"] : []))
+        #expect(center.phase == .elsewhere(cardID: "sim2", call: taken.calls[0]))
+    }
+
+    @Test func endThatGotLostIsSentAgainAndNothingIsAnswered() async throws {
+        defer { server.close() }
+        let center = center
+        center.answerRetries = []
+        center.update([try second("incoming")])
+        server.fail(.networkConnectionLost)
+        await center.answer()
+        #expect(center.answering)
+        server.fail(.cannotConnectToHost)
+        #expect(await !center.endCall().value)
+        #expect(center.notice == "连不上家里")
+        server.reply()
+        center.update([try second("active")])
+        try await waitUntil { server.requests.count == 3 }
+        #expect(paths == ["sim2/call/answer", "sim2/call/hangup", "sim2/call/hangup"])
+        #expect(states == ["ringing", "owned", "owned"])
+        center.update([])
+        #expect(center.phase == .ended("通话结束"))
+        #expect(!audio.events.contains(.start("sim2", mic: true)))
+    }
+
+    @Test func endIsNotTriedForEver() async throws {
+        defer { server.close() }
+        let center = center
+        center.answerRetries = []
+        center.update([try second("incoming")])
+        server.fail(.networkConnectionLost)
+        await center.answer()
+        // Asked for as often as allowed. End starts to count again.
+        let active = try second("active")
+        for ask in 1...2 {
+            server.fail(.timedOut)
+            center.update([active])
+            try await waitUntil { server.requests.count == 1 + ask && center.notice != nil }
+        }
+        server.exchange()
+        center.update([active])
+        try await waitUntil { server.requests.count == 4 }
+        server.fail(.cannotConnectToHost)
+        #expect(await !center.endCall().value)
+        for end in 1...3 {
+            #expect(center.phase == .connecting(cardID: "sim2", number: "13900000002"))
+            server.fail(.cannotConnectToHost)
+            center.update([active])
+            try await waitUntil { server.requests.count == 5 + end && center.notice != nil }
+        }
+        for _ in 0..<2 { center.update([active]) }
+        #expect(center.phase == .elsewhere(cardID: "sim2", call: active.calls[0]))
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(paths.count { $0 == "sim2/call/answer" } == 4)
+        #expect(paths.count { $0 == "sim2/call/hangup" } == 4)
+    }
+
+    // MARK: An answer whose reply never came
+
+    @Test(arguments: [true, false]) func answerIsAskedAgainOnceHomeIsBack(ours: Bool) async throws {
+        defer { server.close() }
+        let center = center
+        try await ringingSecond(center)
+        server.reply()
+        server.fail(.networkConnectionLost)
+        server.fail(.cannotConnectToHost)
+        server.fail(.cannotConnectToHost)
+        await center.beginAnswerWaiting(holdCurrent: true)?.value
+        #expect(center.phase == .connecting(cardID: "sim2", number: "13900000002"))
+        #expect(center.notice == "正在确认接听结果，请稍候")
+        #expect(resumes == 0)
+        #expect(paths.count == 5)
+        let answer = server.exchange()
+        audio.events = []
+        let active = try second("active")
+        center.update([try first("held"), active])
+        // Connected, but the status does not say to whom.
+        #expect(center.phase == .connecting(cardID: "sim2", number: "13900000002"))
+        try await waitUntil { paths.count == 6 }
+        center.update([try first("held"), active])
+        #expect(paths.last == "sim2/call/answer")
+        #expect(states.last == "ringing")
+        if ours {
+            finishReply(answer, "{}")
+            try await waitUntil { audio.events == [.start("sim2", mic: true)] }
+            #expect(center.phase == .active(cardID: "sim2", call: active.calls[0]))
+            #expect(center.heldCall?.cardID == "sim1")
+            #expect(center.notice == nil)
+            server.reply()
+            #expect(await center.endCall().value)
+            #expect(paths.last == "sim2/call/hangup")
+            #expect(resumes == 0)
+        } else {
+            server.reply()
+            reject(answer, "没有正在响铃的来电")
+            try await waitUntil { center.notice == "来电已结束，或已在别处接听" }
+            let back = try first("active")
+            center.update([back, active])
+            #expect(center.phase == .active(cardID: "sim1", call: back.calls[0]))
+            try await waitUntil { audio.events == [.start("sim1", mic: true)] }
+            #expect(resumes == 1)
+        }
+        #expect(paths.count == 7)
+    }
+
+    @Test func answerIsNotAskedForEver() async throws {
+        defer { server.close() }
+        let center = center
+        center.answerRetries = []
+        center.update([try second("incoming")])
+        server.fail(.networkConnectionLost)
+        await center.answer()
+        let active = try second("active")
+        for ask in 1...3 {
+            #expect(center.phase == .connecting(cardID: "sim2", number: "13900000002"))
+            server.fail(.timedOut)
+            center.update([active])
+            try await waitUntil { server.requests.count == 1 + ask && center.notice != nil }
+        }
+        #expect(center.notice == "网断了，不知道有没有成功")
+        for _ in 0..<2 { center.update([active]) }
+        #expect(center.phase == .elsewhere(cardID: "sim2", call: active.calls[0]))
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(server.requests.count == 4)
+    }
+
+    @Test func unconfirmedAnswerCanBeEnded() async throws {
+        defer { server.close() }
+        let center = center
+        center.answerRetries = []
+        center.update([try second("incoming")])
+        server.fail(.networkConnectionLost)
+        await center.answer()
+        let ask = server.exchange()
+        center.update([try second("active")])
+        try await waitUntil { server.requests.count == 2 }
+        server.reply()
+        #expect(await center.endCall().value)
+        ask.finish()
+        #expect(paths == ["sim2/call/answer", "sim2/call/answer", "sim2/call/hangup"])
+        #expect(states.last == "owned")
+        center.update([try second("active")])
+        #expect(center.phase == .connecting(cardID: "sim2", number: "13900000002"))
+        center.update([])
+        #expect(center.phase == .ended("通话结束"))
+        #expect(server.requests.count == 3)
+        #expect(audio.events.allSatisfy { $0 == .stop })
     }
 }

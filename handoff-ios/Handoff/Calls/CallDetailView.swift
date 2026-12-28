@@ -62,7 +62,7 @@ struct CallDetailView: View {
                     if !outcome.isEmpty { Text(verbatim: outcome) }
                     if showsSound, let sound = call.sound { FieldRow(label: "编码", value: sound) }
                 }
-                if let summary = call.summary { SummarySection(summary: summary) }
+                if let summary = call.summary { SummarySection(summary: summary, hasLines: call.transcript?.isEmpty == false) }
                 if let transcript = call.transcript, !transcript.isEmpty {
                     Section("对话") {
                         ForEach(Array(transcript.enumerated()), id: \.offset) { _, line in
@@ -125,10 +125,11 @@ struct CallDetailView: View {
 private struct SummarySection: View {
     @Environment(AppModel.self) private var model
     let summary: CallSummary
+    let hasLines: Bool
 
     var body: some View {
         let brief = summary.brief?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let failed = summary.error?.isEmpty == false
+        let failed = summary.error?.isEmpty == false && hasLines
         let caller = summary.caller?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fields = [("谁", caller == "未说明" ? nil : caller), ("什么事", summary.purpose),
                       ("急不急", urgency), ("回电", summary.callback)].compactMap { label, field -> (String, String)? in

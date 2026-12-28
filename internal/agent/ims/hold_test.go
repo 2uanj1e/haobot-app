@@ -1,8 +1,11 @@
 package ims
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,6 +266,147 @@ func TestHoldAndAcceptRollbackOnEarlyCancel(t *testing.T) {
 	<-done
 	waitCalls(t, e, func(c []Call) bool { return len(c) == 1 && c[0].ID == first.ID && c[0].State == Active }, "first resumed after rollback")
 	waitFor(t, 2*time.Second, "core sees first unheld", func() bool { return !e.core.CallHeld(testNumber, 0) })
+}
+
+// heldAndActive has the first of two calls on hold and the second active.
+func heldAndActive(t *testing.T, e *env) (first, second Call) {
+	t.Helper()
+	first = incomingAnswered(t, e)
+	if err := e.core.Invite(testNumber, caller2); err != nil {
+		t.Fatal(err)
+	}
+	second = waitCalls(t, e, func(c []Call) bool { return len(c) == 2 && c[1].State == Waiting }, "waiting")[1]
+	if err := e.ua.AnswerCall(ctxT(t), second.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	waitCalls(t, e, func(c []Call) bool { return len(c) == 2 && c[0].State == Held && c[1].State == Active }, "held/active")
+	return first, second
+}
+
+// Whoever is on hold hangs up during the swap: the call the user talked on
+// comes back.
+func TestSwapUndoneWhenTheHeldCallEnds(t *testing.T) {
+	for _, during := range []string{"hold", "resume"} {
+		t.Run(during, func(t *testing.T) {
+			e := registered(t, simims.Config{SlowReinvite: 200 * time.Millisecond})
+			first, second := heldAndActive(t, e)
+			before := count(e.core.Requests(testNumber), "INVITE esp")
+			swapped := make(chan error, 1)
+			go func() { swapped <- e.ua.HoldCall(ctxT(t), first.ID, false) }()
+			sent := before + 1
+			if during == "resume" {
+				sent++
+			}
+			waitFor(t, 2*time.Second, "the re-INVITE", func() bool { return count(e.core.Requests(testNumber), "INVITE esp") == sent })
+			if err := e.core.HangupFrom(testNumber, caller); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-swapped; !errors.Is(err, ErrNoCall) {
+				t.Errorf("got %v, want %v", err, ErrNoCall)
+			}
+			waitCalls(t, e, func(c []Call) bool { return len(c) == 1 && c[0].ID == second.ID && c[0].State == Active }, "the call before the swap")
+			if e.core.CallHeld(testNumber, 0) {
+				t.Error("the network still has it on hold")
+			}
+		})
+	}
+}
+
+// The held side refuses to come back, or does not answer. The error is that
+// one's, however the undo goes and whether or not the caller waits for it.
+func TestSwapUndoneWhenRefused(t *testing.T) {
+	refusing := func(refuse *atomic.Int32) simims.Config {
+		return simims.Config{SlowReinvite: 100 * time.Millisecond, RefuseReinvite: func(req *sip.Request) int {
+			if strings.Contains(string(req.Body()), "a=sendonly") || refuse.Add(-1) < 0 {
+				return 0
+			}
+			return 500
+		}}
+	}
+	t.Run("refused", func(t *testing.T) {
+		var refuse atomic.Int32
+		e := registered(t, refusing(&refuse))
+		first, second := heldAndActive(t, e)
+		refuse.Store(1)
+		if err := e.ua.HoldCall(ctxT(t), first.ID, false); err == nil || !strings.Contains(err.Error(), "500") {
+			t.Errorf("got %v, want the refusal", err)
+		}
+		waitCalls(t, e, func(c []Call) bool {
+			return len(c) == 2 && c[0].State == Held && c[1].ID == second.ID && c[1].State == Active
+		}, "as before the swap")
+	})
+	t.Run("without its caller", func(t *testing.T) {
+		var refuse atomic.Int32
+		e := registered(t, refusing(&refuse))
+		first, second := heldAndActive(t, e)
+		refuse.Store(1)
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if err := e.ua.HoldCall(ctx, first.ID, false); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want the caller's deadline", err)
+		}
+		waitFor(t, 2*time.Second, "the refusal", func() bool { return refuse.Load() <= 0 })
+		waitCalls(t, e, func(c []Call) bool {
+			return len(c) == 2 && c[0].State == Held && c[1].ID == second.ID && c[1].State == Active
+		}, "as before the swap")
+	})
+	t.Run("the undo too", func(t *testing.T) {
+		var refuse atomic.Int32
+		e := registered(t, refusing(&refuse))
+		first, second := heldAndActive(t, e)
+		refuse.Store(2)
+		if err := e.ua.HoldCall(ctxT(t), first.ID, false); err == nil || !strings.Contains(err.Error(), "500") {
+			t.Errorf("got %v, want the refusal", err)
+		}
+		if refuse.Load() != 0 {
+			t.Error("the undo was not tried")
+		}
+		if err := e.ua.HoldCall(ctxT(t), second.ID, false); err != nil {
+			t.Error("not even by hand:", err)
+		}
+	})
+	t.Run("no longer there", func(t *testing.T) {
+		e := registered(t, simims.Config{})
+		first, second := heldAndActive(t, e)
+		if err := e.core.Forget(testNumber, caller); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.ua.HoldCall(ctxT(t), first.ID, false); !errors.Is(err, ErrNoCall) || !strings.Contains(err.Error(), "481") {
+			t.Errorf("got %v, want the 481", err)
+		}
+		waitCalls(t, e, func(c []Call) bool { return len(c) == 1 && c[0].ID == second.ID && c[0].State == Active }, "the call before the swap")
+	})
+	t.Run("no answer to anything", func(t *testing.T) {
+		e := registered(t, simims.Config{SlowReinvite: 100 * time.Millisecond})
+		first, _ := heldAndActive(t, e)
+		before := count(e.core.Requests(testNumber), "INVITE esp")
+		swapped := make(chan error, 1)
+		go func() { swapped <- e.ua.HoldCall(ctxT(t), first.ID, false) }()
+		waitFor(t, 2*time.Second, "the hold", func() bool { return count(e.core.Requests(testNumber), "INVITE esp") > before })
+		e.tap.cut.Store(true)
+		if err := <-swapped; !errors.Is(err, ErrNoCall) || !strings.Contains(err.Error(), "没有回应") {
+			t.Errorf("got %v, want that nobody answered", err)
+		}
+		noCalls(t, e)
+	})
+}
+
+// The first caller is gone and the BYE got lost: nothing is in the way of
+// answering the second.
+func TestAnswerWaitingWhenTheFirstIsGone(t *testing.T) {
+	e := registered(t, simims.Config{})
+	incomingAnswered(t, e)
+	if err := e.core.Invite(testNumber, caller2); err != nil {
+		t.Fatal(err)
+	}
+	second := waitCalls(t, e, func(c []Call) bool { return len(c) == 2 && c[1].State == Waiting }, "waiting")[1]
+	if err := e.core.Forget(testNumber, caller); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ua.AnswerCall(ctxT(t), second.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	waitCalls(t, e, func(c []Call) bool { return len(c) == 1 && c[0].ID == second.ID && c[0].State == Active }, "the second answered")
 }
 
 func TestWaitingDuringOutgoingAlerting(t *testing.T) {

@@ -91,3 +91,61 @@ import Testing
     hints.stop(ifCurrent: now)
     #expect(hints.shownFor == nil)
 }
+
+@MainActor @Test func expiredHintRestsAndThenListensAgain() async throws {
+    let hints = QueueSuggestion()
+    let transcribe: QueueSuggestion.Transcribe = { packets, emit in
+        for await _ in packets { await emit("当前所有坐席均忙") }
+    }
+    let packet = Data([42])
+    let session = hints.start(generation: "a", lifetime: .milliseconds(60), rest: .milliseconds(300),
+                              transcribe: transcribe, classify: { _ in true })
+    hints.receive(packet)
+    try await waitUntil { hints.shownFor == "a" }
+    try await waitUntil { hints.shownFor == nil }
+    hints.receive(packet)
+    try await Task.sleep(for: .milliseconds(60))
+    #expect(hints.shownFor == nil) // resting
+    try await waitUntil { hints.receive(packet); return hints.shownFor == "a" }
+    hints.dismiss("a")
+    try await Task.sleep(for: .milliseconds(500))
+    hints.receive(packet)
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(hints.shownFor == nil) // the owner said no
+    #expect(hints.start(generation: "a", transcribe: transcribe, classify: { _ in true }) == nil)
+    #expect(session != nil)
+}
+
+@MainActor @Test func leavingDuringTheRestEndsIt() async throws {
+    let hints = QueueSuggestion()
+    let session = hints.start(generation: "a", lifetime: .milliseconds(30), rest: .milliseconds(100), transcribe: { packets, emit in
+        for await _ in packets { await emit("当前所有坐席均忙") }
+    }, classify: { _ in true })
+    hints.receive(Data([42]))
+    try await waitUntil { hints.shownFor == "a" }
+    try await waitUntil { hints.shownFor == nil }
+    hints.stop(ifCurrent: session)
+    try await Task.sleep(for: .milliseconds(200))
+    hints.receive(Data([42]))
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(hints.shownFor == nil)
+}
+
+/// The announcement names its key just before the hint would go away.
+@MainActor @Test func hintStaysForAKeyOfferedAtItsEnd() async throws {
+    let hints = QueueSuggestion()
+    hints.start(generation: "a", lifetime: .milliseconds(300), rest: .milliseconds(100), offerKey: true, transcribe: { packets, emit in
+        for await _ in packets { await emit("当前所有坐席均忙") }
+    }, classify: { _ in true })
+    hints.receive(Data([42]))
+    try await waitUntil { hints.shownFor == "a" }
+    hints.offerFinal("如需继续等待，请按1。", for: "a")
+    let offer = try #require(hints.keyOffer)
+    try await Task.sleep(for: .milliseconds(600))
+    #expect(hints.shownFor == "a")
+    #expect(hints.consume(offer, for: "a"))
+    // The hint has not become permanent.
+    try await waitUntil { offer.isCurrent(for: "a") == false }
+    try await waitUntil { hints.shownFor == nil }
+    hints.stop()
+}

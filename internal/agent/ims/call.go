@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -101,6 +102,11 @@ type call struct {
 	sentSDP    bool // our answer went out in a reliable provisional response
 
 	acks map[uint32]*pendingACK // of the 2xx we sent to INVITEs, by CSeq
+
+	offer     *media.SDP   // of our re-INVITE that waits for its answer
+	refresh   *time.Ticker // of keepSession, while it runs
+	refreshIn int          // the session interval it keeps to, in seconds
+	minSE     int          // the shortest one the network takes, once it said so
 }
 
 // pendingACK is the ACK a 2xx of ours waits for.
@@ -298,7 +304,9 @@ func (u *UA) endCall(c *call) {
 }
 
 func (u *UA) autoResume(c *call) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Two re-INVITEs may be ahead of it, as when the user swaps the calls just
+	// then. Giving up sooner would leave the caller on hold with no one there.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*64*sip.T1)
 	defer cancel()
 	if err := u.HoldCall(ctx, c.ID, false); err != nil && !errors.Is(err, ErrNoCall) {
 		u.log.Warn("自动恢复保持通话失败", "id", c.ID, "err", err)
@@ -635,7 +643,7 @@ func (u *UA) inviteResponse(c *call, res *sip.Response) {
 			}
 			u.mu.Unlock()
 			if fresh {
-				go u.prack(c, n)
+				go u.prack(c, n, c.inviteSeq)
 			}
 		}
 	case code < 300:
@@ -654,7 +662,7 @@ func (u *UA) inviteResponse(c *call, res *sip.Response) {
 			return
 		}
 		if secs, refresher := sipnet.SessionExpires(res); secs > 0 && refresher == "uac" {
-			go u.keepSession(c, secs, "uac")
+			u.refreshSession(c, secs)
 		}
 	default:
 		u.unansweredInvite(c, res)
@@ -663,12 +671,13 @@ func (u *UA) inviteResponse(c *call, res *sip.Response) {
 	}
 }
 
-// prack acknowledges a reliable provisional response (RFC 3262).
-func (u *UA) prack(c *call, n uint32) {
+// prack acknowledges a reliable provisional response to our INVITE with CSeq
+// seq (RFC 3262).
+func (u *UA) prack(c *call, n, seq uint32) {
 	ctx, cancel := timeout()
 	defer cancel()
 	_, err := u.inDialog(ctx, c, sip.PRACK, func(req *sip.Request) {
-		header(req, "RAck", fmt.Sprintf("%d %d INVITE", n, c.inviteSeq))
+		header(req, "RAck", fmt.Sprintf("%d %d INVITE", n, seq))
 	})
 	if err != nil {
 		u.log.Warn("PRACK 没有回应", "err", err)
@@ -706,145 +715,216 @@ func (u *UA) ackSeq(c *call, seq uint32) {
 	u.traceCall("→", req, req.Transport())
 }
 
-// reinviteOut sends an in-dialog re-INVITE carrying offer and updates the call
-// media when accepted. Caller holds u.holdMu.
-func (u *UA) reinviteOut(ctx context.Context, c *call, offer *media.SDP, localHeld bool) error {
+// serially runs op, which sends re-INVITEs or answers, once those before it are
+// done. A re-INVITE cannot be taken back and a second one must wait for it (RFC
+// 3261 14.1), so op goes on to its end when the caller stops waiting; the
+// call's state then follows what was agreed.
+func (u *UA) serially(ctx context.Context, op func() error) error {
+	select {
+	case u.holding <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	result := make(chan error, 1)
+	go func() {
+		defer func() { <-u.holding }()
+		result <- op()
+	}()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// reinviteOut offers the other side of c a hold or its end, and moves the media
+// when it takes it. It runs within serially.
+func (u *UA) reinviteOut(c *call, held bool) error {
 	const maxGlareRetries = 2
 	for attempt := 0; ; attempt++ {
-		u.mu.Lock()
-		r := u.reg
-		if !u.hasCall(c) {
-			u.mu.Unlock()
-			return ErrNoCall
-		}
-		if r == nil || r.sec == nil {
-			u.mu.Unlock()
-			return ErrNotRegistered
-		}
-		req := c.dlg.Request(sip.INVITE)
-		seq := req.CSeq().SeqNo
-		req.AppendHeader(u.callContact(r))
-		header(req, "Supported", "100rel, precondition, timer")
-		header(req, "Allow", allowed)
-		u.toNetwork(req, r)
-		setSDP(req, offer)
-		ports, to := r.sec.ports(), netip.AddrPortFrom(r.pcscf, r.sec.server.portS)
-		u.mu.Unlock()
-
-		actx, cancel := context.WithTimeout(ctx, 64*sip.T1)
-		tx, reset, err := u.begin(actx, req, ports, to, sipnet.MaxUDP(u.st.MTU()))
+		final, seq, err := u.sendReinvite(c, held)
 		if err != nil {
-			cancel()
 			return err
 		}
-		u.traceCall("→", req, req.Transport())
-		tx.OnRetransmission(func(res *sip.Response) {
-			if res.StatusCode >= 200 && res.StatusCode < 300 {
-				go u.ackSeq(c, seq)
-			}
-		})
-		var final *sip.Response
-		heard := false
-	wait:
-		for {
-			select {
-			case res := <-tx.Responses():
-				heard = true
-				u.traceCall("←", res, res.Transport())
-				if res.StatusCode >= 200 {
-					final = res
-					break wait
-				}
-			case <-tx.Done():
-				break wait
-			case <-c.ended:
-				tx.Terminate()
-				cancel()
-				return ErrNoCall
-			case <-actx.Done():
-				tx.Terminate()
-				cancel()
-				return actx.Err()
-			}
-		}
-		tx.Terminate()
-		cancel()
-		if final == nil {
-			if !heard {
-				reset()
-			}
-			u.endCall(c)
-			return fmt.Errorf("re-INVITE 没有回应：%w", tx.Err())
-		}
 		code := final.StatusCode
-		if code >= 200 && code < 300 {
-			u.mu.Lock()
-			if !u.hasCall(c) {
-				u.mu.Unlock()
-				return ErrNoCall
-			}
-			c.dlg.Answered(final)
-			c.local = offer
-			u.mu.Unlock()
-			u.ackSeq(c, seq)
-			if sdp := sdpBody(final); len(sdp) > 0 {
-				ans, err := media.ParseSDP(sdp, u.cfg.EVS)
-				if err != nil || len(ans.Formats) == 0 {
-					u.log.Warn("re-INVITE 应答的 SDP 用不了", "err", err)
-				} else {
-					f := ans.Formats[0]
-					u.mu.Lock()
-					c.remoteHeld = ans.Mute()
-					f.Mute = localHeld || ans.Mute()
-					u.mu.Unlock()
-					u.startMedia(c, ans.RemoteRTP(), f)
-				}
-			}
+		if code < 300 {
+			u.reinvited(c, final, seq, held)
 			return nil
 		}
 		if code == 491 && attempt < maxGlareRetries {
-			delay := time.Duration(200+randUint32()%300) * time.Millisecond
 			select {
-			case <-time.After(delay):
+			case <-time.After(time.Duration(200+randUint32()%300) * time.Millisecond):
 				continue
 			case <-c.ended:
 				return ErrNoCall
-			case <-ctx.Done():
-				return ctx.Err()
 			}
 		}
 		if code == 481 || code == 408 {
-			u.endCall(c)
+			u.loseCall(c)
 		}
 		return fmt.Errorf("re-INVITE 被拒：%d %s", code, final.Reason)
 	}
 }
 
+// sendReinvite sends one re-INVITE and waits for its final response, up to a
+// transaction's time. With none the call is over (RFC 3261 14.1).
+func (u *UA) sendReinvite(c *call, held bool) (final *sip.Response, seq uint32, err error) {
+	u.mu.Lock()
+	r := u.reg
+	if !u.hasCall(c) {
+		u.mu.Unlock()
+		return nil, 0, ErrNoCall
+	}
+	if r == nil || r.sec == nil {
+		u.mu.Unlock()
+		return nil, 0, ErrNotRegistered
+	}
+	req := c.dlg.Request(sip.INVITE)
+	seq = req.CSeq().SeqNo
+	req.AppendHeader(u.callContact(r))
+	header(req, "Supported", "100rel, precondition, timer")
+	header(req, "Allow", allowed)
+	u.toNetwork(req, r)
+	// Not the offer of the try before: the other side may have changed the
+	// session since, and what we answered took its version (RFC 3264 8).
+	dir := ""
+	if held {
+		if c.stream != nil {
+			c.stream.SetMuted(true) // at once, not when the other side agrees
+		}
+		dir = "sendonly"
+		if c.remoteHeld {
+			dir = "inactive"
+		}
+	}
+	c.offer = c.local.Hold(dir)
+	setSDP(req, c.offer)
+	ports, to := r.sec.ports(), netip.AddrPortFrom(r.pcscf, r.sec.server.portS)
+	u.mu.Unlock()
+	defer func() {
+		if final == nil || final.StatusCode >= 300 { // else hold clears it, with the new state
+			u.mu.Lock()
+			c.offer = nil
+			u.mu.Unlock()
+		}
+	}()
+
+	// Not ended with this function: the transaction outlives it, see linger.
+	tx, reset, err := u.begin(context.Background(), req, ports, to, sipnet.MaxUDP(u.st.MTU()))
+	if err != nil {
+		return nil, 0, err
+	}
+	u.traceCall("→", req, req.Transport())
+	tx.OnRetransmission(func(res *sip.Response) {
+		if res.StatusCode >= 200 && res.StatusCode < 300 {
+			go u.ackSeq(c, seq) // our ACK was lost
+		}
+	})
+	deadline := time.NewTimer(64 * sip.T1)
+	defer deadline.Stop()
+	heard, lastRSeq := false, uint32(0)
+	for {
+		select {
+		case res := <-tx.Responses():
+			heard = true
+			u.traceCall("←", res, res.Transport())
+			if res.StatusCode >= 200 {
+				go linger(c, tx)
+				return res, seq, nil
+			}
+			if n, ok := sipnet.RSeq(res); ok && n > lastRSeq {
+				lastRSeq = n
+				go u.prack(c, n, seq)
+			}
+			continue
+		case <-c.ended:
+			tx.Terminate()
+			return nil, 0, ErrNoCall
+		case <-tx.Done():
+		case <-deadline.C:
+		}
+		err := cmp.Or(tx.Err(), sip.ErrTransactionTimeout)
+		tx.Terminate()
+		if !heard {
+			reset()
+		}
+		u.loseCall(c)
+		return nil, 0, fmt.Errorf("re-INVITE 没有回应：%w", err)
+	}
+}
+
+// linger keeps the transaction of an answered re-INVITE for as long as its
+// final response may come again, so that it is acknowledged each time.
+func linger(c *call, tx sip.ClientTransaction) {
+	defer tx.Terminate()
+	for {
+		select {
+		case <-tx.Responses():
+		case <-tx.Done():
+			return
+		case <-c.ended:
+			return
+		}
+	}
+}
+
+// loseCall ends a call whose other side no longer answers for it. It still gets
+// a BYE: it may be there, and count the call as going on.
+func (u *UA) loseCall(c *call) {
+	u.endCall(c)
+	go u.bye(context.Background(), c)
+}
+
+// reinvited takes in the 2xx to our re-INVITE.
+func (u *UA) reinvited(c *call, res *sip.Response, seq uint32, localHeld bool) {
+	u.mu.Lock()
+	c.dlg.Refreshed(res)
+	c.local = c.offer
+	u.mu.Unlock()
+	u.ackSeq(c, seq)
+	if secs, refresher := sipnet.SessionExpires(res); secs > 0 && refresher == "uac" {
+		u.refreshSession(c, secs) // the network now leaves it to us
+	}
+	sdp := sdpBody(res)
+	if len(sdp) == 0 {
+		return
+	}
+	ans, err := media.ParseSDP(sdp, u.cfg.EVS)
+	if err != nil || len(ans.Formats) == 0 {
+		u.log.Warn("re-INVITE 应答的 SDP 用不了", "err", err)
+		return
+	}
+	f := ans.Formats[0]
+	u.mu.Lock()
+	c.remoteHeld = ans.Mute()
+	f.Mute = localHeld || ans.Mute()
+	u.mu.Unlock()
+	u.startMedia(c, ans.RemoteRTP(), f)
+}
+
 // HoldCall puts call id on hold (held=true) or resumes it (held=false),
 // holding any other active call first when resuming.
 func (u *UA) HoldCall(ctx context.Context, id int, held bool) error {
-	u.holdMu.Lock()
-	defer u.holdMu.Unlock()
-	u.mu.Lock()
-	c := u.callByID(id)
-	u.mu.Unlock()
-	if c == nil {
-		return ErrNoCall
-	}
-	return u.holdCallLocked(ctx, c, held)
+	return u.serially(ctx, func() error {
+		u.mu.Lock()
+		c := u.callByID(id)
+		u.mu.Unlock()
+		if c == nil {
+			return ErrNoCall
+		}
+		return u.hold(c, held)
+	})
 }
 
-func (u *UA) holdCallLocked(ctx context.Context, c *call, held bool) error {
+// hold is HoldCall within serially.
+func (u *UA) hold(c *call, held bool) error {
 	u.mu.Lock()
 	if !u.hasCall(c) || (c.State != Active && c.State != Held) {
 		u.mu.Unlock()
 		return ErrNoCall
 	}
-	if held && c.localHeld && c.State == Held {
-		u.mu.Unlock()
-		return nil
-	}
-	if !held && !c.localHeld && c.State == Active {
+	if held && c.localHeld && c.State == Held || !held && !c.localHeld && c.State == Active {
 		u.mu.Unlock()
 		return nil
 	}
@@ -859,60 +939,69 @@ func (u *UA) holdCallLocked(ctx context.Context, c *call, held bool) error {
 	}
 	u.mu.Unlock()
 
-	if !held && other != nil {
-		if err := u.holdCallLocked(ctx, other, true); err != nil {
+	if other != nil {
+		if err := u.hold(other, true); errors.Is(err, ErrNoCall) {
+			other = nil // gone meanwhile is as good as held
+		} else if err != nil {
 			return err
 		}
 	}
+	err := u.offerHold(c, held)
+	if err != nil && other != nil {
+		u.takeBack(other)
+	}
+	return err
+}
 
+// takeBack resumes a call we put on hold for something that then failed, or
+// whoever is on it would be left there. It does not need the caller any more,
+// and ends by itself: a re-INVITE without an answer is over after 64*T1.
+func (u *UA) takeBack(c *call) {
+	if err := u.hold(c, false); err != nil && !errors.Is(err, ErrNoCall) {
+		u.log.Warn("原来的通话没能恢复", "id", c.ID, "err", err)
+	}
+}
+
+// offerHold has the other side of c agree to a hold or its end. The error is an
+// ErrNoCall if the call turns out to be over.
+func (u *UA) offerHold(c *call, held bool) error {
 	u.mu.Lock()
 	if !u.hasCall(c) || (c.State != Active && c.State != Held) {
 		u.mu.Unlock()
 		return ErrNoCall
 	}
-	prevMute := c.remoteHeld
-	var offer *media.SDP
-	if held {
-		if c.stream != nil {
-			c.stream.SetMuted(true)
-		}
-		dir := "sendonly"
-		if c.remoteHeld {
-			dir = "inactive"
-		}
-		offer = c.local.Hold(dir)
-	} else {
-		offer = c.local.Hold("")
-	}
 	u.mu.Unlock()
 
-	if err := u.reinviteOut(ctx, c, offer, held); err != nil {
-		if held {
-			u.mu.Lock()
-			if u.hasCall(c) && !c.localHeld && c.stream != nil {
-				c.stream.SetMuted(prevMute)
-			}
-			u.mu.Unlock()
-		}
-		return err
-	}
+	err := u.reinviteOut(c, held)
 
 	u.mu.Lock()
+	c.offer = nil
 	if !u.hasCall(c) {
 		u.mu.Unlock()
-		return ErrNoCall
+		if err == nil || errors.Is(err, ErrNoCall) {
+			return ErrNoCall
+		}
+		u.log.Warn("保持或恢复时发现通话已断", "id", c.ID, "err", err)
+		return fmt.Errorf("%w：%w", ErrNoCall, err)
 	}
-	if held {
-		c.localHeld = true
-		c.State = Held
-	} else {
-		c.localHeld = false
-		c.State = Active
-		if c.stream != nil {
+	if err == nil {
+		c.localHeld, c.State = held, Active
+		if held {
+			c.State = Held
+		}
+	}
+	if c.stream != nil {
+		// Whether it failed, or worked with no SDP in the answer to say so.
+		c.format.Mute = c.localHeld || c.remoteHeld
+		c.stream.SetMuted(c.format.Mute)
+		if err == nil && !held {
 			c.stream.Drain()
 		}
 	}
 	u.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	u.notify()
 	return nil
 }
@@ -1069,10 +1158,14 @@ func (u *UA) Answer(ctx context.Context) error {
 // ringing call ends before answering); otherwise the other call is hung up.
 // Unanswered outgoing calls are always hung up.
 func (u *UA) AnswerCall(ctx context.Context, id int, holdOthers bool) error {
-	u.holdMu.Lock()
-	defer u.holdMu.Unlock()
+	return u.serially(ctx, func() error { return u.answerCall(ctx, id, holdOthers) })
+}
+
+// answerCall is AnswerCall within serially. ctx only says whether whoever
+// answered still waits.
+func (u *UA) answerCall(ctx context.Context, id int, holdOthers bool) error {
 	u.mu.Lock()
-	var c *call
+	var c, other *call
 	if id != 0 {
 		c = u.callByID(id)
 		if c != nil && c.State != Incoming && c.State != Waiting {
@@ -1085,42 +1178,43 @@ func (u *UA) AnswerCall(ctx context.Context, id int, holdOthers bool) error {
 		u.mu.Unlock()
 		return ErrNoCall
 	}
-	var other *call
+	var state CallState
 	for _, x := range u.calls {
 		if x != c {
-			other = x
+			other, state = x, x.State
 			break
 		}
 	}
 	u.mu.Unlock()
 
-	var heldOther *call
-	if other != nil {
-		u.mu.Lock()
-		oState := other.State
-		u.mu.Unlock()
-		switch {
-		case oState == Active && holdOthers:
-			if err := u.holdCallLocked(ctx, other, true); err != nil {
-				return err
-			}
-			heldOther = other
-		case oState == Active, oState == Dialing, oState == Alerting, oState == Held && !holdOthers:
-			if err := u.hangupCall(ctx, other); err != nil {
-				return err
-			}
+	var held *call // by us, for this
+	switch {
+	case other == nil:
+	case state == Active && holdOthers:
+		if err := u.hold(other, true); err == nil {
+			held = other
+		} else if !errors.Is(err, ErrNoCall) {
+			return err
 		}
+	case state != Held || !holdOthers:
+		if err := u.hangupCall(context.Background(), other); err != nil {
+			return err
+		}
+	}
+	back := func(err error) error {
+		if held != nil {
+			u.takeBack(held)
+		}
+		return err
 	}
 
 	select {
 	case <-c.ended:
-		if heldOther != nil {
-			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = u.holdCallLocked(rctx, heldOther, false)
-		}
-		return errors.New("来电已经结束")
+		return back(errors.New("来电已经结束"))
 	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return back(err) // holding took too long: do not connect a caller to no one
 	}
 	select {
 	case c.decide <- 200:
@@ -1130,14 +1224,7 @@ func (u *UA) AnswerCall(ctx context.Context, id int, holdOthers bool) error {
 	case <-c.active:
 		return nil
 	case <-c.ended:
-		if heldOther != nil {
-			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = u.holdCallLocked(rctx, heldOther, false)
-		}
-		return errors.New("来电已经结束")
-	case <-ctx.Done():
-		return ctx.Err()
+		return back(errors.New("来电已经结束"))
 	}
 }
 
@@ -1374,7 +1461,7 @@ func (u *UA) ring(c *call, req *sip.Request, tx sip.ServerTransaction, offer *me
 	u.startMedia(c, remote, f)
 	u.activate(c)
 	if secs > 0 && refresher == "uas" {
-		go u.keepSession(c, secs, "uas")
+		u.refreshSession(c, secs)
 	}
 	untilACK()
 }
@@ -1518,9 +1605,14 @@ func (u *UA) handlePrack(req *sip.Request, tx sip.ServerTransaction) {
 func (u *UA) handleUpdate(req *sip.Request, tx sip.ServerTransaction) {
 	u.mu.Lock()
 	c := u.callFor(req)
+	glare := c != nil && c.offer != nil && len(req.Body()) > 0
 	u.mu.Unlock()
 	if c == nil {
 		tx.Respond(sip.NewResponseFromRequest(req, 481, "Call/Transaction Does Not Exist", nil))
+		return
+	}
+	if glare { // two offers at once (RFC 3311 5.2)
+		tx.Respond(sip.NewResponseFromRequest(req, 491, "Request Pending", nil))
 		return
 	}
 	res, ready, ok := u.offerAnswer(c, req)
@@ -1528,6 +1620,7 @@ func (u *UA) handleUpdate(req *sip.Request, tx sip.ServerTransaction) {
 		tx.Respond(sip.NewResponseFromRequest(req, 488, "Not Acceptable Here", nil))
 		return
 	}
+	u.targetRefreshed(c, req)
 	tx.Respond(res)
 	if ready {
 		c.qosReady() // not before the answer went: the 180 is next
@@ -1539,9 +1632,14 @@ func (u *UA) handleUpdate(req *sip.Request, tx sip.ServerTransaction) {
 func (u *UA) reinvite(req *sip.Request, tx sip.ServerTransaction) {
 	u.mu.Lock()
 	c := u.callFor(req)
+	glare := c != nil && c.offer != nil
 	u.mu.Unlock()
 	if c == nil {
 		tx.Respond(sip.NewResponseFromRequest(req, 481, "Call/Transaction Does Not Exist", nil))
+		return
+	}
+	if glare { // both sides asked at once (RFC 3261 14.2)
+		tx.Respond(sip.NewResponseFromRequest(req, 491, "Request Pending", nil))
 		return
 	}
 	res, _, ok := u.offerAnswer(c, req)
@@ -1549,6 +1647,7 @@ func (u *UA) reinvite(req *sip.Request, tx sip.ServerTransaction) {
 		tx.Respond(sip.NewResponseFromRequest(req, 488, "Not Acceptable Here", nil))
 		return
 	}
+	u.targetRefreshed(c, req)
 	offered := len(res.Body()) == 0
 	if offered {
 		// An offerless re-INVITE gets our offer: the call as it is, preserving
@@ -1639,10 +1738,46 @@ func (u *UA) handleBye(req *sip.Request, tx sip.ServerTransaction) {
 	u.endCall(c)
 }
 
+// targetRefreshed takes in what an UPDATE or re-INVITE that we answer with 200
+// changes besides the media: where the other side is now, and that the session
+// is ours to refresh from now on.
+func (u *UA) targetRefreshed(c *call, req *sip.Request) {
+	u.mu.Lock()
+	// Another branch of our own INVITE may ask too, before one of them answers.
+	if from := req.From(); from != nil {
+		if tag, _ := from.Params.Get("tag"); tag == c.dlg.RemoteTag {
+			c.dlg.Refreshed(req)
+		}
+	}
+	up := c.State == Active || c.State == Held // before that the INVITE's 200 decides
+	u.mu.Unlock()
+	if secs, refresher := sipnet.SessionExpires(req); up && secs > 0 && refresher == "uas" {
+		u.refreshSession(c, secs)
+	}
+}
+
+// refreshSession starts keepSession, or has the one that runs keep to a new
+// interval.
+func (u *UA) refreshSession(c *call, secs int) {
+	every := halfSession(secs)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	switch {
+	case c.refresh == nil:
+		c.refresh = time.NewTicker(every)
+		go u.keepSession(c, c.refresh)
+	case c.refreshIn != secs:
+		c.refresh.Reset(every)
+	}
+	c.refreshIn = secs
+}
+
+func halfSession(secs int) time.Duration { return time.Duration(secs) * time.Second / 2 }
+
 // keepSession keeps the session alive by UPDATE every half interval when
-// we are the refresher (RFC 4028).
-func (u *UA) keepSession(c *call, secs int, role string) {
-	t := time.NewTicker(time.Duration(secs) * time.Second / 2)
+// we are the refresher (RFC 4028). Whoever sends the UPDATE is its "uac": that
+// is how it says that this stays so, whichever side the call came from.
+func (u *UA) keepSession(c *call, t *time.Ticker) {
 	defer t.Stop()
 	for {
 		select {
@@ -1652,7 +1787,10 @@ func (u *UA) keepSession(c *call, secs int, role string) {
 		}
 		ctx, cancel := timeout()
 		res, err := u.inDialog(ctx, c, sip.UPDATE, func(req *sip.Request) {
-			header(req, "Session-Expires", strconv.Itoa(secs)+";refresher="+role)
+			header(req, "Session-Expires", strconv.Itoa(max(c.refreshIn, c.minSE))+";refresher=uac")
+			if c.minSE > 0 {
+				header(req, "Min-SE", strconv.Itoa(c.minSE))
+			}
 			header(req, "Supported", "timer")
 		})
 		cancel()
@@ -1661,7 +1799,39 @@ func (u *UA) keepSession(c *call, secs int, role string) {
 			u.bye(context.Background(), c)
 			return
 		}
+		if !u.refreshed(c, t, res) {
+			return
+		}
 	}
+}
+
+// refreshed takes in the answer to our refresh, and sets t to when the next is
+// due. It reports false when the other side sees to that from now on.
+func (u *UA) refreshed(c *call, t *time.Ticker, res *sip.Response) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if res.StatusCode >= 300 {
+		// The session goes on, but still ends when it would have. That is half
+		// an interval away: time for three more tries.
+		t.Reset(halfSession(c.refreshIn) / 4)
+		if res.StatusCode == 422 { // too short for someone on the way (RFC 4028 7.3)
+			v, _, _ := strings.Cut(sipnet.Value(res, "Min-SE"), ";")
+			n, _ := sipnet.Uint(v, 31)
+			c.minSE = max(c.minSE, int(n))
+		}
+		u.log.Warn("会话刷新被拒，稍后再试", "status", res.StatusCode, "reason", res.Reason)
+		return true
+	}
+	secs, refresher := sipnet.SessionExpires(res)
+	if secs > 0 && refresher == "uas" {
+		c.refresh = nil
+		return false
+	}
+	if secs > 0 { // else the network keeps no timer, and going on does no harm
+		c.refreshIn = secs
+	}
+	t.Reset(halfSession(c.refreshIn))
+	return true
 }
 
 // dropCall ends all calls as the UA stops.

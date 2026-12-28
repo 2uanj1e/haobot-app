@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -140,7 +139,7 @@ func (s *Service) doPickup(ctx context.Context, fn func(context.Context, *modem.
 		}
 		t := s.ringingTarget(ctx)
 		if t == nil || !s.allowed(ctx, t, "ringing") || (first != nil && t != first) {
-			return errors.New("没有正在响铃的来电")
+			return errNotRinging
 		}
 		first = t
 		t.aiAt = time.Time{}

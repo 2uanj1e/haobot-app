@@ -70,6 +70,8 @@ func (s *Server) callDecisions(r *http.Request, devices []deviceJSON) {
 			if phone != c.owner {
 				c.Operation = ""
 			}
+			c.OnPhone = phone == 0 && c.owner != 0
+			c.Unowned = phone == 0 && c.Unowned
 			if !c.Incoming || c.AnsweredAt != nil {
 				continue
 			}

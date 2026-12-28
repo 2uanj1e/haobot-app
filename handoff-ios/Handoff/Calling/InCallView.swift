@@ -59,11 +59,10 @@ struct InCallView: View {
     }
 
     private func mailboxCheck(for target: HintTarget, locale: Locale) -> VoicemailCheck? {
-        guard target.voicemail, let call, let answered = call.answeredAt,
-              VoicemailCheck.withinWindow(answered),
+        guard target.voicemail, let deadline = center.voicemailDeadline(generation: target.generation),
               center.allowsVoicemailDetection(cardID: cardID, generation: target.generation) else { return nil }
         let card = cardID
-        return VoicemailCheck(answered: answered, locale: locale) { [weak center, weak model, weak voice] decision in
+        return VoicemailCheck(deadline: deadline, locale: locale) { [weak center, weak model, weak voice] decision in
             guard let center, let model, let voice, let link = voice.link, link.state == .open,
                   ObjectIdentifier(link) == target.audio else { return }
             if decision == .retry {
@@ -509,6 +508,7 @@ struct InCallView: View {
                 .contentShape(Rectangle())
             }
             .accessibilityHint("切换到这通电话")
+            .disabled(!center.canHoldCurrent)
             Button {
                 guard center.heldCall?.call.generation == held.call.generation else { return }
                 model.endHeld(center)
@@ -551,7 +551,7 @@ struct InCallView: View {
                     Text("挂断并接听")
                         .font(large ? .caption : .footnote.weight(.medium))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(large ? 2 : 1)
                         .minimumScaleFactor(0.8)
                 }
                 .frame(maxWidth: .infinity)
@@ -573,7 +573,7 @@ struct InCallView: View {
                     Text("拒接")
                         .font(large ? .caption : .footnote.weight(.medium))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(large ? 2 : 1)
                         .minimumScaleFactor(0.8)
                 }
                 .frame(maxWidth: .infinity)
@@ -600,7 +600,7 @@ struct InCallView: View {
                     Text("保持并接听")
                         .font(large ? .caption : .footnote.weight(.medium))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(large ? 2 : 1)
                         .minimumScaleFactor(0.8)
                 }
                 .frame(maxWidth: .infinity)
@@ -608,7 +608,7 @@ struct InCallView: View {
             }
             .buttonStyle(PhonePressStyle())
             .accessibilityLabel("保持并接听")
-            .disabled(center.redialing)
+            .disabled(!center.canHoldCurrent)
         }
         .disabled(model.isOffline)
 
@@ -675,7 +675,7 @@ struct InCallView: View {
                 PhoneControlButton(title: (center.redialing || center.continuingRedial) ? "停止重拨" : "挂断", icon: "phone.down.fill", color: Color(.systemRed)) {
                     if isCurrent { _ = center.endCall() }
                 }
-                .disabled(model.isOffline && !center.redialing && !center.continuingRedial)
+                .disabled(model.isOffline && !center.redialing && !center.continuingRedial && !center.answering)
 
                 moreActions(large: large)
             }
@@ -819,7 +819,7 @@ private struct PhoneControlCaption: View {
         Text(title)
             .font(typeSize.isAccessibilitySize ? .caption : .footnote.weight(.medium))
             .foregroundStyle(isEnabled ? Color.primary : Color(uiColor: .tertiaryLabel))
-            .lineLimit(1)
+            .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
             .minimumScaleFactor(0.85)
     }
 }

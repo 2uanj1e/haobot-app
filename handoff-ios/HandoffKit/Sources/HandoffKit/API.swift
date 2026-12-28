@@ -68,8 +68,34 @@ public struct Items<T: Decodable & Sendable>: Decodable, Sendable {
     }
 }
 
+/// The gateway's clock as its answers tell it. The phone's own may be minutes
+/// off, and a deadline is checked by the gateway.
+final class GatewayClock: Sendable {
+    private let reading = Mutex<(time: Int64, at: ContinuousClock.Instant)?>(nil)
+
+    /// An answer never arrives before it was sent, so no reading is ahead of
+    /// the real time and the largest is the best. After ten minutes any newer
+    /// one replaces it: clocks drift, and the gateway's may have been set back.
+    func note(_ header: String?, at instant: ContinuousClock.Instant) {
+        guard let time = header.flatMap({ Int64($0) }), (0..<1 << 50).contains(time) else { return }
+        reading.withLock { best in
+            if let best, best.at.duration(to: instant) < .seconds(600), Self.time(best, at: instant) > time { return }
+            best = (time, instant)
+        }
+    }
+
+    func time(at instant: ContinuousClock.Instant) -> Int64? {
+        reading.withLock { $0.map { Self.time($0, at: instant) } }
+    }
+
+    private static func time(_ reading: (time: Int64, at: ContinuousClock.Instant), at instant: ContinuousClock.Instant) -> Int64 {
+        reading.time + Int64(reading.at.duration(to: instant) / .milliseconds(1))
+    }
+}
+
 public struct API: Sendable {
     let pairing: Pairing
+    private let clock = GatewayClock()
     private let session: URLSession
     private let onUnpaired: @Sendable () -> Void
 
@@ -80,6 +106,10 @@ public struct API: Sendable {
     }
 
     var serverHost: String? { pairing.server.host() }
+
+    /// UTC milliseconds by the gateway's clock, never later than it shows.
+    /// Nil if it is unknown, as with a gateway that does not send its time.
+    func gatewayTime(at instant: ContinuousClock.Instant = .now) -> Int64? { clock.time(at: instant) }
 
     public static func makeSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
@@ -127,7 +157,7 @@ public struct API: Sendable {
                                               timeout: TimeInterval = 15, call: CallScope? = nil) async throws -> T {
         var req = try request(method, path, body: body, timeout: timeout)
         call?.apply(to: &req)
-        return try await Self.decode(Self.response(req, session: session, onUnpaired: onUnpaired))
+        return try await Self.decode(Self.response(req, session: session, clock: clock, onUnpaired: onUnpaired))
     }
 
     func audioTask(cardID: String, call: CallScope? = nil) throws -> URLSessionWebSocketTask {
@@ -159,14 +189,14 @@ public struct API: Sendable {
         var req = try request(method, path)
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        return try await Self.response(req, session: session, onUnpaired: onUnpaired)
+        return try await Self.response(req, session: session, clock: clock, onUnpaired: onUnpaired)
     }
 
     /// With `first`, asks for only that many bytes; a server may still send everything.
     public func data(_ path: String, first count: Int? = nil) async throws -> Data {
         var req = try request("GET", path)
         if let count { req.setValue("bytes=0-\(count - 1)", forHTTPHeaderField: "Range") }
-        return try await Self.response(req, session: session, onUnpaired: onUnpaired)
+        return try await Self.response(req, session: session, clock: clock, onUnpaired: onUnpaired)
     }
 
     private static func request(_ method: String, _ path: String, server: URL,
@@ -190,13 +220,15 @@ public struct API: Sendable {
         return request
     }
 
-    private static func response(_ request: URLRequest, session: URLSession,
+    private static func response(_ request: URLRequest, session: URLSession, clock: GatewayClock? = nil,
                                  onUnpaired: @Sendable () -> Void, pairingCode: Bool = false) async throws -> Data {
         let progress = RequestProgress()
         do {
             let (body, response) = try await session.data(for: request, delegate: progress)
+            let arrived = ContinuousClock.now
             try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else { throw APIError.badData }
+            clock?.note(http.value(forHTTPHeaderField: "X-Gateway-Time"), at: arrived)
             do { try validate(http.statusCode, body: body, onUnpaired: onUnpaired) }
             catch let rejection as APIError where pairingCode && http.statusCode == 403 {
                 throw ExpiredPairingCode(rejection: rejection)
@@ -242,6 +274,7 @@ public struct API: Sendable {
                     try await withTaskCancellationHandler {
                         try Task.checkCancellation()
                         guard let http = response as? HTTPURLResponse else { throw APIError.badData }
+                        clock.note(http.value(forHTTPHeaderField: "X-Gateway-Time"), at: .now)
                         if http.statusCode != 200 {
                             var body = Data()
                             for try await byte in bytes { body.append(byte) }

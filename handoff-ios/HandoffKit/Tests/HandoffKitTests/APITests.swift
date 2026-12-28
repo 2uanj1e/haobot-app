@@ -147,3 +147,52 @@ private func requestBody(_ request: URLRequest) throws -> Data {
     }
     #expect(operationErrorText(APIError.untrusted) == "家里的证书没通过检查，没有连")
 }
+
+private func milliseconds(_ date: Date = .now) -> Int64 { Int64(date.timeIntervalSince1970 * 1000) }
+
+@Test func everyAnswerTellsTheGatewayTime() async throws {
+    let server = StubServer()
+    defer { server.close() }
+    let api = server.api
+    let ahead: Int64 = 7 * 60_000
+    func sent(ago ms: Int64 = 0) -> [String: String] { ["X-Gateway-Time": String(milliseconds() + ahead - ms)] }
+    func error(sourceLocation: SourceLocation = #_sourceLocation) throws -> Int64 {
+        try #require(api.gatewayTime(), sourceLocation: sourceLocation) - milliseconds() - ahead
+    }
+
+    server.reply()
+    let _: OK = try await api.get("/api/status")
+    #expect(api.gatewayTime() == nil) // an older gateway
+
+    // An answer that was long on its way is replaced by the next one.
+    server.reply(headers: sent(ago: 9000))
+    let _: OK = try await api.get("/api/status")
+    #expect(try (-12_000 ... -8990).contains(error()))
+    server.reply(422, #"{"error":"不行"}"#, headers: sent())
+    await #expect(throws: APIError.rejected("不行")) { () -> OK in try await api.send("POST", "/api/messages/send") }
+    #expect(try (-3000...5).contains(error()))
+
+    // A slow one does not replace a better one, nor does nonsense.
+    for header in [sent(ago: 9000)["X-Gateway-Time"]!, "", "-5", "soon", String(Int64.max)] {
+        server.reply(headers: ["X-Gateway-Time": header])
+        let _: OK = try await api.get("/api/status")
+    }
+    #expect(try (-3000...5).contains(error()))
+    #expect(server.api.gatewayTime() == nil) // another pairing starts anew
+
+    let other = server.api
+    server.reply(200, "", headers: sent())
+    do { for try await _ in other.events() {} } catch {}
+    let streamed = try #require(other.gatewayTime())
+    #expect((-3000...5).contains(streamed - milliseconds() - ahead))
+}
+
+@Test func gatewayClockThatWasSetBackIsNoticed() {
+    let clock = GatewayClock()
+    let start = ContinuousClock.now
+    clock.note("1000000", at: start)
+    clock.note("700000", at: start + .seconds(100))
+    #expect(clock.time(at: start + .seconds(100)) == 1_100_000)
+    clock.note("1300000", at: start + .seconds(601))
+    #expect(clock.time(at: start + .seconds(602)) == 1_301_000)
+}

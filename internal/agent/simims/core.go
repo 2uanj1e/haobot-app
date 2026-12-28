@@ -40,6 +40,14 @@ type Config struct {
 	// resending on both sides.
 	DropACKs   int
 	IgnoreACKs int
+	// SlowReinvite is how long the UE's re-INVITEs wait for their answer.
+	SlowReinvite time.Duration
+	// RefuseReinvite, when set, gives the status code that refuses a re-INVITE
+	// of the UE, 0 to take it.
+	RefuseReinvite func(req *sip.Request) int
+	// AnswerUpdate, when set, gets the answer to an UPDATE of the UE before it
+	// goes, and gives the one to send.
+	AnswerUpdate func(req *sip.Request, res *sip.Response) *sip.Response
 	// How callers to the UE use preconditions. By default they say that their
 	// resources are up in an UPDATE, and only when the 183 asks them to: it
 	// requires the precondition tag and wants a confirmation (TS 24.229

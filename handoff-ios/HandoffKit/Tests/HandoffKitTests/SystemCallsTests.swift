@@ -736,4 +736,29 @@ import Testing
         #expect(holdIdx < startIdx)
         #expect(system.systemID(cardID: "c1", recordID: 42) == sys1)
     }
+
+    @Test func decliningTheSecondCallKeepsTheDialedOne() throws {
+        let system = SystemCalls()
+        let dialing = CallCenter.Phase.connecting(cardID: "c1", number: "10086")
+        let waiting = CallCenter.WaitingCall(cardID: "c1", call: try live(record: 43, state: "waiting", name: "李四"), aiAt: nil, silent: false)
+        _ = system.sync(phase: dialing, held: nil, waiting: nil)
+        let out = try #require(system.currentID)
+        #expect(system.connectingID == out)
+        #expect(system.sync(phase: dialing, held: nil, waiting: waiting).count == 1)
+        #expect(system.systemDeclined(systemCallID(cardID: "c1", recordID: 43)))
+        #expect(system.sync(phase: dialing, held: nil, waiting: waiting).isEmpty)
+        #expect(system.contains(out))
+    }
+
+    @Test func ringingIDOfAnotherCall() throws {
+        let system = SystemCalls()
+        let waiting = CallCenter.WaitingCall(cardID: "c2", call: try live(record: 43, state: "incoming", name: "李四"), aiAt: nil, silent: false)
+        _ = system.sync(phase: try ringing(record: 42, silent: true), held: nil, waiting: waiting)
+        #expect(system.ringingID(cardID: "c1", recordID: 42) == nil)
+        #expect(system.ringingID(cardID: "c2", recordID: 43) == systemCallID(cardID: "c2", recordID: 43))
+        let unread = SystemCalls()
+        _ = unread.pushed(.unreadable, now: .now)
+        #expect(unread.ringingID(cardID: "c1", recordID: 42) == unread.ringingID)
+        #expect(unread.ringingID != nil)
+    }
 }

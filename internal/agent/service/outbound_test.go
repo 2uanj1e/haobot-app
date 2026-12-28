@@ -368,3 +368,55 @@ func TestQueueEndsSafely(t *testing.T) {
 		})
 	}
 }
+
+// A call-forwarding query can keep the session busy for seconds, which must
+// not stop the listening.
+func TestQueueListensWhileSessionIsBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		port, remote := net.Pipe()
+		defer remote.Close()
+		q := &queueFake{make(chan QueueEvent, 1), make(chan []byte, 4), make(chan struct{})}
+		s, f := voiceReadyService(t, Options{Queue: q, OpenAudio: func() (io.ReadWriteCloser, error) { return port, nil }})
+		a, l := dialOwner(t, s, false)
+		go func() {
+			for {
+				select {
+				case <-l.Frames():
+				case <-l.Done():
+					return
+				}
+			}
+		}()
+		f.set(func(f *healthModem) { f.calls[0].State = modem.CallActive })
+		if err := s.SetQueue(WithCallTarget(t.Context(), a), true); err != nil {
+			t.Fatal(err)
+		}
+		stop, fed := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(fed)
+			tick := time.NewTicker(20 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-tick.C:
+					remote.Write(bytes.Repeat([]byte{50, 20}, audioFrame/2))
+				}
+			}
+		}()
+		time.Sleep(time.Second)
+		go s.Do(context.Background(), func(context.Context, *modem.Modem) error {
+			time.Sleep(3 * time.Second)
+			return nil
+		})
+		time.Sleep(50 * time.Millisecond)
+		q.events <- QueueEvent{Kind: "waiting"}
+		time.Sleep(5 * time.Second)
+		if c := s.Snapshot().Calls; len(c) != 1 || c[0].Queue == nil || c[0].Queue.State != "waiting" {
+			t.Errorf("calls %+v", c)
+		}
+		close(stop)
+		<-fed
+	})
+}

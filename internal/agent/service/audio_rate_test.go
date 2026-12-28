@@ -144,6 +144,18 @@ func speak(p []byte, frame int, write func([]byte)) {
 	}
 }
 
+// speakOn repeats p until stop, for a test that a busy machine may hold up.
+func speakOn(stop <-chan struct{}, p []byte, frame int, write func([]byte)) {
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+			speak(p, frame, write)
+		}
+	}
+}
+
 func TestListenersGetARateTheyKnow(t *testing.T) {
 	for _, rate := range callRates {
 		b := answered(t, rate)
@@ -190,9 +202,10 @@ func TestSpeakersAreConverted(t *testing.T) {
 				}
 				name := fmt.Sprintf("%d Hz call, one that knows %d and speaks %d", rate, best, speaks)
 				b := answered(t, rate)
-				go speak(make([]byte, 2*rate), pcm.FrameBytes(rate), func(f []byte) { b.far.Write(f) }) // the uplink follows it
+				stop := make(chan struct{})
+				go speakOn(stop, make([]byte, 2*rate), pcm.FrameBytes(rate), func(f []byte) { b.far.Write(f) }) // the uplink follows it
 				s := b.attach(best)
-				go speak(tones(speaks), pcm.FrameBytes(speaks), func(f []byte) { s.Write(f) })
+				go speakOn(stop, tones(speaks), pcm.FrameBytes(speaks), func(f []byte) { s.Write(f) })
 				var got []byte
 				for silent := 0; len(got) < 30*pcm.FrameBytes(rate); {
 					select {
@@ -209,6 +222,7 @@ func TestSpeakersAreConverted(t *testing.T) {
 						t.Fatalf("%s: no sound", name)
 					}
 				}
+				close(stop)
 				checkTones(t, name, got[2*pcm.FrameBytes(rate):], rate, min(rate, speaks))
 				s.Close()
 			}

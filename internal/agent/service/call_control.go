@@ -63,6 +63,7 @@ type pendingDial struct {
 	target          CallTarget
 	cancel          context.CancelFunc
 	accepted        bool
+	acceptedAt      time.Time
 	cancelOnArrival bool
 	number          string
 }
@@ -113,6 +114,23 @@ func (s *Service) finishDial(d *pendingDial) {
 		}
 		return nil
 	})
+}
+
+// legWait is how long the list of calls may take to show an accepted dial. A
+// module lists it late; the host line at once.
+const legWait = 5 * time.Second
+
+// dropPending forgets a dial whose call was over before the line ever listed
+// it, as when the network refuses it at once. Kept, it would block every later
+// one. A redial has its own way, see redialGap.
+func (s *Service) dropPending(now time.Time) {
+	d := s.calls.pending
+	if d == nil || !d.accepted || s.calls.redial != nil || len(s.calls.tracked) != 0 {
+		return
+	}
+	if s.host != nil || now.Sub(d.acceptedAt) >= legWait {
+		s.calls.pending = nil
+	}
 }
 
 func (s *Service) bindDial(t *trackedCall) {

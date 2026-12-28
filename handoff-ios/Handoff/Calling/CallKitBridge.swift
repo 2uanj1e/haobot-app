@@ -51,6 +51,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         var muted = false
         var muteRequest: UUID?
         var obsoleteMutes: Set<UUID> = []
+        var ending: Task<Bool, Never>?
         let start = SystemCallStart()
     }
     /// Calls the app and the system share once started or answered (up to 2).
@@ -270,6 +271,9 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
             return false
         }
     }
+
+    /// Whether the system has this call as one under way.
+    func shows(_ id: UUID) -> Bool { calls[id]?.started == true }
 
     func requestHoldAndAccept(activeID: UUID, waitingID: UUID) async -> Bool {
         guard ringing.contains(waitingID), calls[activeID]?.started == true else { return false }
@@ -773,7 +777,10 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         }
         guard let center, let entry = calls[id], entry.start.route != .app else { action.fail(); return }
         let result: Task<Bool, Never>
-        if let key = center.systemCalls.callKey(for: id),
+        if let ending = entry.ending {
+            // Asked twice, it must not end the call that is being answered since.
+            result = ending
+        } else if let key = center.systemCalls.callKey(for: id),
            let live = center.liveCall(cardID: key.cardID, recordID: key.recordID) {
             result = center.endCall(cardID: key.cardID, generation: live.generation)
         } else if center.systemCalls.contains(id) && center.systemCalls.callKey(for: id) == nil {
@@ -789,8 +796,10 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
             action.fulfill()
             return
         }
+        calls[id]?.ending = result
         Task {
             let success = await result.value
+            if !success { calls[id]?.ending = nil }
             guard !action.isComplete else { return }
             if success { action.fulfill() } else { action.fail() }
         }
@@ -983,7 +992,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
 
 /// Background time held for one piece of work, given back when it is done
 /// or when iOS says the time is up.
-private final class BackgroundTime {
+final class BackgroundTime {
     private var id = UIBackgroundTaskIdentifier.invalid
 
     init(name: String) {

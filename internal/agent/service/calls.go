@@ -83,6 +83,7 @@ type CallInfo struct {
 	Queue                 *QueueInfo
 	Redial                *RedialInfo
 	PickingUp             bool
+	Unowned               bool // up, but neither the assistant, a phone nor a page has it
 	Generation, Operation string
 	Owner                 CallTarget
 	ID                    int
@@ -122,10 +123,12 @@ type trackedCall struct {
 	superWideband      bool // handoff: what the line last said, see assistantRates
 	rejected           bool // hung up here while ringing
 
-	aiAt      time.Time // when the assistant answers; zero: it will not
-	byAI      bool      // the assistant answered
-	aiStarted bool      // the assistant was handed the call
-	rec       *recorder // handoff: kept across hold/resume until the call ends
+	aiAt      time.Time  // when the assistant answers; zero: it will not
+	byAI      bool       // the assistant answered and still has it
+	hadAI     bool       // the assistant answered, whoever has it now; for the recording
+	aiStarted bool       // the assistant was handed the call
+	next      CallTarget // who gets the call when a hold ends the assistant, see answerCall
+	rec       *recorder  // handoff: kept across hold/resume until the call ends
 }
 
 // callState is owned by the goroutine running serve.
@@ -195,13 +198,16 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 			s.detachAudio(ctx)
 		}
 		if t.rec != nil && t.info.RecordID != 0 {
-			go s.saveCallRecording(context.WithoutCancel(ctx), t.rec, t.info.RecordID, t.byAI)
+			go s.saveCallRecording(context.WithoutCancel(ctx), t.rec, t.info.RecordID, t.hadAI)
 		}
 		if !s.retryAfter(t.info, len(calls) == 0, now) {
 			s.closeGeneration(t.info.Generation)
 		}
 		if status == store.CallMissed {
 			s.callEvent(ctx, CallEventMissed, t.info.RecordID)
+		}
+		if status == store.CallCompleted && unheard(t) {
+			s.noteUnheard(ctx, t, "")
 		}
 		text := map[string]string{store.CallCompleted: "通话结束", store.CallRejected: "已拒接", store.CallMissed: "未接来电", store.CallCanceled: "未接通"}[status]
 		s.note(ctx, "info", text+"："+displayNumber(t.info.Number))
@@ -255,6 +261,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 	}
 
 	gap := s.redialGap(ctx, now)
+	s.dropPending(now)
 	active := false
 	var forAI *trackedCall
 	infos := make([]CallInfo, 0, len(cs.tracked))
@@ -263,7 +270,9 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 			continue
 		}
 		s.checkQueue(t)
+		s.checkAssistant(ctx, t)
 		t.info.PickingUp = t.pickup && t.info.AnsweredAt.IsZero()
+		t.info.Unowned = !t.byAI && !t.info.AnsweredAt.IsZero() && t.info.Owner.Phone == 0 && t.info.Owner.Stream == ""
 		infos = append(infos, t.info)
 		if t.info.State == modem.CallActive {
 			active = true
@@ -303,6 +312,9 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		s.startAudioFor(ctx, m, mediaCall)
 		if forAI != nil && s.audioRunning() {
 			s.startAssistant(ctx, forAI)
+		} else if forAI != nil && now.Sub(forAI.info.AnsweredAt) >= assistantAudioWait {
+			// Not before this last try to open it: the poll may be a late one.
+			s.releaseAssistant(ctx, forAI, CallTarget{})
 		}
 	} else if gap != nil {
 		if gap.Redial.NextAt != nil {
@@ -389,7 +401,7 @@ func (s *Service) dial(ctx context.Context, number string, repeat bool) error {
 		if err := s.line(m).Dial(ctx, number); err != nil { // handoff: host voice, see host_voice.go
 			return friendly(err)
 		}
-		d.accepted = true
+		d.accepted, d.acceptedAt = true, time.Now()
 		if repeat {
 			s.calls.redial = newRedial(d)
 		}

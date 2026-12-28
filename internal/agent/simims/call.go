@@ -46,7 +46,8 @@ type simCall struct {
 	remote netip.AddrPort
 	format media.Format
 	stream *media.Stream
-	held   bool // the UE put this call on hold
+	held   bool   // the UE put this call on hold
+	route  string // the Route its requests in this call must have, if we gave it one
 
 	// A call from the UE: the core answers.
 	rel     sipnet.Reliable
@@ -57,6 +58,7 @@ type simCall struct {
 	sentSDP bool
 	gotACK  chan struct{} // the UE's ACK to our 200
 	ackOnce sync.Once
+	reACKs  map[uint32]chan struct{} // the UE's ACKs to our 200s to its re-INVITEs, by CSeq
 
 	// A call to the UE.
 	invite    *sip.Request
@@ -141,6 +143,15 @@ func how(esp bool) string {
 // logRequest records a request from a subscriber's UE; c.mu is held.
 func logRequest(s *subscriber, method sip.RequestMethod, esp bool) {
 	s.requests = append(s.requests, string(method)+" "+how(esp))
+}
+
+// logInDialog records a request in a call, and that it left out the route set
+// the call began with (RFC 3261 12.2.1.1); c.mu is held.
+func logInDialog(call *simCall, req *sip.Request, esp bool) {
+	logRequest(call.s, req.Method, esp)
+	if got := strings.Join(sipnet.Values(req, "Route"), ","); got != call.route {
+		call.s.strayed = append(call.s.strayed, string(req.Method))
+	}
 }
 
 // callByID finds the call a request in a dialog belongs to; c.mu is held.
@@ -535,7 +546,7 @@ func (c *Core) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		c.endCall(call)
 		return
 	}
-	go c.resendOK(call, tx, res)
+	go c.resendOK(call, tx, res, call.gotACK)
 	c.startMedia(call)
 }
 
@@ -551,14 +562,40 @@ func (c *Core) reinvite(req *sip.Request, tx sip.ServerTransaction) {
 	c.mu.Lock()
 	call := c.callByID(req)
 	if call != nil {
-		logRequest(call.s, sip.INVITE, protected(tx))
+		logInDialog(call, req, protected(tx))
 	}
 	c.mu.Unlock()
 	if call == nil {
 		c.respond(req, tx, 481, "Call/Transaction Does Not Exist")
 		return
 	}
-	tx.Respond(c.offerAnswer(call, req))
+	if d := c.cfg.SlowReinvite; d > 0 {
+		tx.Respond(sip.NewResponseFromRequest(req, 100, "Trying", nil))
+		select {
+		case <-time.After(d):
+		case <-call.ended:
+		}
+	}
+	if c.cfg.RefuseReinvite != nil {
+		if code := c.cfg.RefuseReinvite(req); code != 0 {
+			tx.Respond(sip.NewResponseFromRequest(req, code, "Refused", nil))
+			return
+		}
+	}
+	res := c.offerAnswer(call, req)
+	if res.StatusCode >= 300 {
+		tx.Respond(res)
+		return
+	}
+	got := make(chan struct{})
+	c.mu.Lock()
+	if call.reACKs == nil {
+		call.reACKs = map[uint32]chan struct{}{}
+	}
+	call.reACKs[req.CSeq().SeqNo] = got
+	c.mu.Unlock()
+	tx.Respond(res)
+	c.resendOK(call, tx, res, got)
 }
 
 // offerAnswer answers an UPDATE or re-INVITE.
@@ -600,7 +637,7 @@ func (c *Core) onPrack(req *sip.Request, tx sip.ServerTransaction) {
 	c.mu.Lock()
 	call := c.callByID(req)
 	if call != nil {
-		logRequest(call.s, sip.PRACK, protected(tx))
+		logInDialog(call, req, protected(tx))
 	}
 	c.mu.Unlock()
 	var release func()
@@ -620,24 +657,30 @@ func (c *Core) onUpdate(req *sip.Request, tx sip.ServerTransaction) {
 	c.mu.Lock()
 	call := c.callByID(req)
 	if call != nil {
-		logRequest(call.s, sip.UPDATE, protected(tx))
+		logInDialog(call, req, protected(tx))
 		if h := req.Contact(); h != nil {
 			call.s.updContact = h.Value()
 		}
+		_, call.s.updRefresher = sipnet.SessionExpires(req)
 	}
 	c.mu.Unlock()
 	if call == nil {
 		c.respond(req, tx, 481, "Call/Transaction Does Not Exist")
 		return
 	}
-	tx.Respond(c.offerAnswer(call, req))
+	res := c.offerAnswer(call, req)
+	if c.cfg.AnswerUpdate != nil {
+		res = c.cfg.AnswerUpdate(req, res)
+	}
+	tx.Respond(res)
 }
 
 func (c *Core) onBye(req *sip.Request, tx sip.ServerTransaction) {
 	c.mu.Lock()
 	call := c.callByID(req)
 	if call != nil {
-		logRequest(call.s, sip.BYE, protected(tx))
+		logInDialog(call, req, protected(tx))
+		call.s.byeURI = req.Recipient.String()
 	}
 	c.mu.Unlock()
 	if call == nil {
@@ -652,13 +695,28 @@ func (c *Core) onAck(req *sip.Request, tx sip.ServerTransaction) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if call := c.callByID(req); call != nil {
-		logRequest(call.s, sip.ACK, tx == nil || protected(tx))
+		logInDialog(call, req, tx == nil || protected(tx))
 		if c.ignored < c.cfg.IgnoreACKs {
 			c.ignored++
 			return
 		}
+		if h := req.CSeq(); h != nil && call.reACKs[h.SeqNo] != nil {
+			close(call.reACKs[h.SeqNo])
+			delete(call.reACKs, h.SeqNo)
+			return
+		}
 		call.ackOnce.Do(func() { close(call.gotACK) })
 	}
+}
+
+// Strayed are the requests in calls that did not have the call's route set.
+func (c *Core) Strayed(number string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.byNumber(number); s != nil {
+		return slices.Clone(s.strayed)
+	}
+	return nil
 }
 
 // IgnoredACKs is how many ACKs from the UE the core took as lost
@@ -671,7 +729,7 @@ func (c *Core) IgnoredACKs() int {
 
 // resendOK resends our 200 to the UE's INVITE until its ACK comes, and
 // ends the call with a BYE if none does (RFC 3261 13.3.1.4).
-func (c *Core) resendOK(call *simCall, tx sip.ServerTransaction, res *sip.Response) {
+func (c *Core) resendOK(call *simCall, tx sip.ServerTransaction, res *sip.Response, gotACK <-chan struct{}) {
 	interval := sip.T1
 	resend := time.NewTimer(interval)
 	defer resend.Stop()
@@ -679,7 +737,7 @@ func (c *Core) resendOK(call *simCall, tx sip.ServerTransaction, res *sip.Respon
 	defer deadline.Stop()
 	for {
 		select {
-		case <-call.gotACK:
+		case <-gotACK:
 			return
 		case <-call.ended:
 			return
@@ -745,7 +803,8 @@ func (c *Core) callUE(number, from string, withSDP bool) error {
 	}
 	req := call.dlg.Request(sip.INVITE)
 	call.inviteSeq = call.dlg.LocalSeq
-	req.AppendHeader(sip.NewHeader("Record-Route", "<sip:"+netip.AddrPortFrom(c.cfg.PCSCF, c.cfg.PortS).String()+";lr>"))
+	call.route = "<sip:" + netip.AddrPortFrom(c.cfg.PCSCF, c.cfg.PortS).String() + ";lr>"
+	req.AppendHeader(sip.NewHeader("Record-Route", call.route))
 	req.AppendHeader(sip.NewHeader("Contact", c.contact(s)))
 	req.AppendHeader(sip.NewHeader("P-Asserted-Identity", "<tel:"+from+">"))
 	if c.cfg.Need100rel {
@@ -977,8 +1036,9 @@ func (c *Core) prackAndUpdate(call *simCall, rseq uint32, asked bool) {
 // Reoffer changes the UE's answered call by UPDATE or re-INVITE: direction
 // is what the other party offers, "sendonly" to hold it; with "ask" the
 // re-INVITE has no offer and the ACK answers the UE's, in the direction that
-// follows "ask", if any. It returns the UE's final response.
-func (c *Core) Reoffer(number string, method sip.RequestMethod, direction string) (*sip.Response, error) {
+// follows "ask", if any. extra are more headers; a Contact among them stands
+// for the other party having moved. It returns the UE's final response.
+func (c *Core) Reoffer(number string, method sip.RequestMethod, direction string, extra ...[2]string) (*sip.Response, error) {
 	call := c.currentCall(number)
 	if call == nil {
 		return nil, ErrNoCall
@@ -993,7 +1053,12 @@ func (c *Core) Reoffer(number string, method sip.RequestMethod, direction string
 	var seq uint32
 	res, err := c.inDialog(call, method, func(r *sip.Request) {
 		seq = r.CSeq().SeqNo
-		r.AppendHeader(sip.NewHeader("Contact", c.contact(call.s)))
+		for _, h := range extra {
+			r.AppendHeader(sip.NewHeader(h[0], h[1]))
+		}
+		if len(r.GetHeaders("Contact")) == 0 {
+			r.AppendHeader(sip.NewHeader("Contact", c.contact(call.s)))
+		}
 		if !ask {
 			c.offer(r, &offer)
 		}
@@ -1233,22 +1298,35 @@ func (c *Core) CallStates(number string) []string {
 	return out
 }
 
-// HangupFrom ends the call for number that involves from (caller or callee),
-// or ErrNoCall when none matches.
-func (c *Core) HangupFrom(number, from string) error {
+// callWith is number's call that involves from (caller or callee), or nil.
+func (c *Core) callWith(number, from string) *simCall {
 	c.mu.Lock()
-	var target *simCall
+	defer c.mu.Unlock()
 	if s := c.byNumber(number); s != nil {
 		want := strings.TrimPrefix(from, "+86")
 		for _, call := range s.calls {
 			if numberOf(call.dlg.LocalURI) == want || numberOf(call.dlg.RemoteURI) == want {
-				target = call
-				break
+				return call
 			}
 		}
 	}
-	c.mu.Unlock()
-	return c.hangupCall(target)
+	return nil
+}
+
+// HangupFrom ends the call for number that involves from (caller or callee),
+// or ErrNoCall when none matches.
+func (c *Core) HangupFrom(number, from string) error {
+	return c.hangupCall(c.callWith(number, from))
+}
+
+// Forget ends the same call without telling the UE, as if the BYE were lost.
+func (c *Core) Forget(number, from string) error {
+	call := c.callWith(number, from)
+	if call == nil {
+		return ErrNoCall
+	}
+	c.endCall(call)
+	return nil
 }
 
 // DTMF is the keys the number's UE has sent in calls.
@@ -1300,6 +1378,16 @@ func (c *Core) InviteURI(number string) string {
 	return ""
 }
 
+// ByeURI is the Request-URI of the last BYE from the number's UE.
+func (c *Core) ByeURI(number string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.byNumber(number); s != nil {
+		return s.byeURI
+	}
+	return ""
+}
+
 // RefreshSession sends a session refresh UPDATE in the number's call and
 // returns the UE's answer, nil if none came.
 func (c *Core) RefreshSession(number string) *sip.Response {
@@ -1327,6 +1415,17 @@ func (c *Core) UpdateContact(number string) string {
 	defer c.mu.Unlock()
 	if s := c.byNumber(number); s != nil {
 		return s.updContact
+	}
+	return ""
+}
+
+// UpdateRefresher is who the last UPDATE from the number's UE said refreshes
+// the session: "uac" is the UE itself, "uas" the network.
+func (c *Core) UpdateRefresher(number string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.byNumber(number); s != nil {
+		return s.updRefresher
 	}
 	return ""
 }

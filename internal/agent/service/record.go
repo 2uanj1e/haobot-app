@@ -159,6 +159,14 @@ func (s *Service) saveRecording(ctx context.Context, b *audioBridge) {
 	s.saveCallRecording(ctx, b.rec, b.recordID, b.byAI)
 }
 
+// saveOpenRecordings saves what there is of the calls the connection to the
+// module ends with. One on hold has no audio bridge that would do it.
+func (s *Service) saveOpenRecordings(ctx context.Context) {
+	for _, t := range s.calls.tracked {
+		go s.saveCallRecording(ctx, t.rec, t.info.RecordID, t.hadAI)
+	}
+}
+
 func (s *Service) saveCallRecording(ctx context.Context, rec *recorder, recordID int64, byAI bool) {
 	if rec == nil || recordID == 0 {
 		return

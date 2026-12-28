@@ -161,6 +161,17 @@ extension Array where Element == SystemCallCommand {
     /// The call the system is ringing, even before it is known which one it is.
     public var ringingID: UUID? { ringing?.id }
 
+    /// The same, if it may be this one: a push that could not be read may be any.
+    public func ringingID(cardID: String, recordID: Int) -> UUID? {
+        guard let ringing, ringing.key == nil || ringing.key == Key(card: cardID, record: recordID) else { return nil }
+        return ringing.id
+    }
+
+    /// The call that is dialing, or answered and not through yet.
+    public var connectingID: UUID? {
+        calls.first { !$0.connected && !$0.declined && (!$0.incoming || $0.answered) }?.id
+    }
+
     /// The call the system is ringing, once it is known which one it is.
     public var ringingCall: (cardID: String, recordID: Int)? {
         ringing?.key.map { ($0.card, $0.record) }
@@ -253,14 +264,14 @@ extension Array where Element == SystemCallCommand {
             // An answered incoming call moves from ringing to connecting.
             if let i = calls.firstIndex(where: { $0.incoming && $0.answered && !$0.declined && !$0.connected }) {
                 keep.insert(calls[i].id)
+            } else if let i = calls.firstIndex(where: { !$0.incoming && !$0.connected && !$0.held }) {
+                keep.insert(calls[i].id)
             } else if let i = calls.firstIndex(where: { $0.incoming && $0.declined }) {
                 // Declined on the lock screen, then answered in the app: start a fresh call.
                 calls.remove(at: i)
                 let call = previous?.card == card ? previous?.call : nil
                 let id = startCall(number: number, call: call, commands: &commands)
                 keep.insert(id)
-            } else if let i = calls.firstIndex(where: { !$0.incoming && !$0.connected && !$0.held }) {
-                keep.insert(calls[i].id)
             } else if let i = calls.firstIndex(where: { !$0.held && $0.connected && $0.key != held.map { Key(card: $0.cardID, record: $0.call.recordId) } }), held != nil {
                 // Takeover or switch in flight while another call is held.
                 keep.insert(calls[i].id)

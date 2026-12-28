@@ -2,13 +2,19 @@ import Foundation
 @testable import HandoffKit
 import Testing
 
-@Test func voicemailWindowStartsAtAnswerAndNeverReopens() {
-    let now = Date()
-    #expect(!VoicemailCheck.withinWindow(nil, now: now))
-    #expect(!VoicemailCheck.withinWindow(now.addingTimeInterval(1), now: now))
-    #expect(VoicemailCheck.withinWindow(now, now: now))
-    #expect(VoicemailCheck.withinWindow(now.addingTimeInterval(-19.9), now: now))
-    #expect(!VoicemailCheck.withinWindow(now.addingTimeInterval(-20), now: now))
+@Test func voicemailWindowStartsAtAnswerWhateverTheClocksSay() {
+    let now = Date(), instant = ContinuousClock.now
+    func left(_ age: Double) -> Duration? {
+        VoicemailCheck.deadline(answered: now.addingTimeInterval(-age), now: now, instant: instant).map { instant.duration(to: $0) }
+    }
+    #expect(VoicemailCheck.deadline(answered: nil, now: now) == nil)
+    #expect(left(0) == .seconds(20))
+    #expect(left(15) == .seconds(5))
+    #expect(left(20) == nil)
+    #expect(left(500) == nil)
+    // Answered in the future: this phone's clock is slow.
+    #expect(left(-0.25) == .seconds(20))
+    #expect(left(-3600) == .seconds(20))
 }
 
 @MainActor @Test func oneMailboxDecisionPerAnsweredCall() async throws {
@@ -24,7 +30,7 @@ import Testing
     ] {
         let monitor = QueueSuggestion()
         var decisions: [VoicemailIntent.Decision] = []
-        let check = VoicemailCheck(answered: Date.now.addingTimeInterval(-Double(age)),
+        let check = VoicemailCheck(deadline: .now + VoicemailCheck.window - .seconds(age),
                                    locale: Locale(identifier: "zh-CN")) { decisions.append($0) }
         let completion = AsyncStream.makeStream(of: Bool.self)
         monitor.start(generation: "test", voicemail: check, transcribe: { _, emit in
@@ -41,7 +47,7 @@ import Testing
 @MainActor @Test func discardedSpeechCannotRetryReplacementCall() async throws {
     let monitor = QueueSuggestion()
     var decisions: [VoicemailIntent.Decision] = []
-    let check = VoicemailCheck(answered: .now, locale: Locale(identifier: "zh-CN")) { decisions.append($0) }
+    let check = VoicemailCheck(deadline: .now + VoicemailCheck.window, locale: Locale(identifier: "zh-CN")) { decisions.append($0) }
     let started = AsyncStream.makeStream(of: Bool.self)
     let finished = AsyncStream.makeStream(of: Bool.self)
     monitor.start(generation: "old", voicemail: check, transcribe: { _, emit in

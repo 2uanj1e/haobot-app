@@ -22,6 +22,9 @@ nonisolated final class CallWalk: WalkCase {
         }
         if initialKey {
             app.launchEnvironment["HANDOFF_WALK_QUEUE_KEY"] = "1"
+        } else {
+            // A test that failed before it turned the greeting off again left it on.
+            app.launchArguments += ["-queueSuggestion.speakOnHuman", "NO"]
         }
         if voicemail {
             let raw = environment("WALK_AUDIO_MAILBOX") == "1"
@@ -490,13 +493,14 @@ nonisolated final class CallWalk: WalkCase {
         XCTAssertFalse(button("拨号键盘").isEnabled)
         try control("call-dtmf")
         try see(label("可能已接通人工客服"), "human detected", seconds: 14)
-        try see(label("这里是人工客服"), "the opening transcript")
+        try find(label("这里是人工客服"), "the opening transcript")
         try control("call-queue-silent")
-        try see(button("call.queue.replay"), "local audio replay")
+        try find(button("call.queue.replay"), "local audio replay")
         try shot("queue-" + variant)
-        try openRow(button("call.queue.replay"), "play opening")
+        try tap(button("call.queue.replay"), "play opening")
         try see(label("停止回听"), "start replay playback")
-        try openRow(button("接手"), "take over once the human answers")
+        try scrollCall(to: button("接手"), "take over once the human answers", up: false)
+        try tap(button("接手"), "take over once the human answers")
         try wait("Taking over must restore the keypad.") { button("拨号键盘").isEnabled }
         try control("call-connected")
         try openRow(button("挂断"), "end an answered redial")
@@ -535,13 +539,38 @@ nonisolated final class CallWalk: WalkCase {
         try openRow(row("排队提示"), "local queue settings")
         let toggle = app.switches["settings.localQueue"].firstMatch
         try see(toggle, "local suggestions switch")
-        let language = label("语音识别语言")
-        try see(language, "language picker")
+        let language = row("语音识别语言")
+        try find(language, "language picker")
         try shot("queue-settings-" + variant)
+        try reveal(toggle, "local suggestions switch", up: false)
         try tapSwitch(toggle, "本机识别排队提示")
         try wait("Disabling local suggestions hides language setup.") { !language.exists }
         try tapSwitch(toggle, "本机识别排队提示")
-        try see(language, "language picker after re-enabling")
+        try find(language, "language picker after re-enabling")
+    }
+
+    /// Waits for something that may be further down, as with the largest text.
+    private func find(_ e: XCUIElement, _ name: String) throws {
+        if !variant.hasSuffix("-large") {
+            try see(e, name)
+        } else if !button("call.more").exists {
+            try reveal(e, name)
+        } else {
+            try wait("Expected \(name) on the call page.") { e.exists }
+            try scrollCall(to: e, name, up: true)
+        }
+    }
+
+    /// With the largest text the controls take the lower half of the call page,
+    /// where an ordinary swipe would start.
+    private func scrollCall(to e: XCUIElement, _ name: String, up: Bool) throws {
+        for _ in 0..<8 {
+            if visible(e) { return }
+            let low = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.46))
+            let high = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2))
+            (up ? low : high).press(forDuration: 0.06, thenDragTo: up ? high : low, withVelocity: .slow, thenHoldForDuration: 0.12)
+        }
+        throw WalkIssue("Could not find \(name) while scrolling the call page.")
     }
 
     private func connectRedial(voicemail: Bool) throws {
@@ -589,7 +618,7 @@ nonisolated final class CallWalk: WalkCase {
         let toggle = app.switches["settings.queueGreeting"].firstMatch
         try reveal(toggle, "greeting preference")
         if (toggle.value as? String) != "1" { try tapSwitch(toggle, "接通后请客服稍等") }
-        try see(label("我是机主的电话助手"), "fixed greeting")
+        try find(label("我是机主的电话助手"), "fixed greeting")
         try reveal(label("不会代办业务"), "when the greeting is played")
         try shot("queue-greeting-settings-" + variant)
         try back()
@@ -602,15 +631,21 @@ nonisolated final class CallWalk: WalkCase {
         try modem("answer", card: modemName)
         try activeCall()
         try see(button("call.queue.firstKey"), "explicit offer for a single key")
-        try see(button("只等候"), "start without a first key")
+        if variant.hasSuffix("-large") {
+            XCTAssertTrue(button("只等候").exists) // further down, and the offer is short
+        } else {
+            try see(button("只等候"), "start without a first key")
+        }
         try shot("queue-initial-" + variant)
         try tap("call.queue.firstKey")
         try control("call-queue-initial")
-        try see(label("这里是人工客服"), "local handoff transcript", seconds: 14)
+        try see(label("可能已接通人工客服"), "human detected after the first key", seconds: 14)
+        try find(label("这里是人工客服"), "local handoff transcript")
         try control("call-queue-speaking")
         if !variant.hasSuffix("-large") { XCTAssertTrue(button("call.queue.replay").isHittable) }
         try shot("queue-greeting-" + variant)
-        try openRow(button("接手"), "interrupt greeting")
+        try scrollCall(to: button("接手"), "interrupt greeting", up: false)
+        try tap(button("接手"), "interrupt greeting")
         try wait("The keypad did not return after greeting.") { button("拨号键盘").isEnabled }
         try tap("挂断")
         try endsQuietly("after interrupting the greeting")

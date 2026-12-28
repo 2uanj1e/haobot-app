@@ -89,7 +89,7 @@ func (s *Service) redialGap(ctx context.Context, now time.Time) *CallInfo {
 		s.cancelGap()
 		return nil
 	}
-	if d := s.calls.pending; d != nil && (s.host != nil || now.Sub(p.call.StartedAt) >= 5*time.Second) {
+	if d := s.calls.pending; d != nil && (s.host != nil || now.Sub(p.call.StartedAt) >= legWait) {
 		s.calls.pending = nil
 		// A very fast 486 can beat our first poll. The IMS line knows that
 		// this attempt really was unanswered, so include it in the log.

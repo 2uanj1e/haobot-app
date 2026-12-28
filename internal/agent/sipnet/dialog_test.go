@@ -100,3 +100,14 @@ func TestReliableStart(t *testing.T) {
 		t.Fatal("the PRACK matches twice")
 	}
 }
+
+func TestSessionExpires(t *testing.T) {
+	for v, want := range map[string]int{"1800;refresher=UAC": 1800, " 90 ;refresher=uac": 90, "0;refresher=uac": 0, "-5;refresher=uac": 0,
+		"soon": 0, "10000000000;refresher=uac": 0} { // as a time.Duration, the last one is negative
+		res := sip.NewResponse(200, "OK")
+		res.AppendHeader(sip.NewHeader("Session-Expires", v))
+		if secs, refresher := SessionExpires(res); secs != want || (secs > 0) != (refresher == "uac") {
+			t.Errorf("%q: %d %q", v, secs, refresher)
+		}
+	}
+}

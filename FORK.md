@@ -136,18 +136,27 @@
 | `README.md` | 音质和音频统计加上带 EVS 的主机线路。 | 32 kHz 和编码标注 |
 | `scripts/dist.sh`、`.github/workflows/ci.yml`、`release.yml` | 装上 AMR 和 Opus 的库；macOS 的发布包把它们静态链接进去。 | 32 kHz 和编码标注 |
 | `internal/agent/media/sdp.go`、`stream.go` | `SDP.Hold` 生成保持/恢复 SDP；`Stream` 增加 `ReadFrame`、`Drain` 和 `SetMuted`（取消静音时重置 RTP marker）。 | 通话等待与保持 |
-| `internal/agent/ims/ua.go`、`call.go`、`calltrace.go` | 从单路 `call` 改为最多 2 路 `calls`（加 `holdMu` 保护保持/接听/挂断串行化）；新增 `Held`/`Waiting` 状态、出站 `re-INVITE` 保持/恢复、`AnswerCall`/`HoldCall`/`HangupCall`/`AudioFor`；第二通来电回 `180 Ringing`（带 `Alert-Info: <urn:alert:service:call-waiting>`），第三通回 `486`；活动通话结束时自动恢复本地保持的通话；追踪日志记录 `Alert-Info`。 | 通话等待与保持 |
+| `internal/agent/ims/ua.go`、`call.go`、`calltrace.go` | 从单路 `call` 改为最多 2 路 `calls`（保持、恢复和接第二路用 `serially` 排队，调用方不再等待时也走完）；新增 `Held`/`Waiting` 状态、出站 `re-INVITE` 保持/恢复、`AnswerCall`/`HoldCall`/`HangupCall`/`AudioFor`；第二通来电回 `180 Ringing`（带 `Alert-Info: <urn:alert:service:call-waiting>`），第三通回 `486`；活动通话结束时自动恢复本地保持的通话；追踪日志记录 `Alert-Info`。 | 通话等待与保持 |
 | `internal/agent/simims/call.go` | 跟踪每路通话的保持状态，新增 `SetHoldQoS`、`HangupIndex`、`HangupFrom`、`CallCount`、`CallHeld`、`CallStates`；`CallState` 优先返回活动通话。 | 通话等待与保持 |
 | `internal/agent/hostvoice/line.go`、`hostvoice_test.go` | 映射 `Held`/`Waiting` 状态并实现 `AnswerCall`/`HangupCall`/`HoldCall`/`OpenCallAudio`；`callAudio` 改用 `frameStream` 接口，关闭时仅退出桥接而不关闭底层 RTP 流。 | 通话等待与保持 |
-| `internal/agent/modem/call.go` | `EnableCallReports` 打开 `AT+CCWA=1`；新增多路控制 `AnswerCall`/`HangupCall`/`HoldCall`（`AT+CHLD`），保持单路 `Answer`/`Hangup` 不变。 | 通话等待与保持 |
+| `internal/agent/modem/call.go` | `EnableCallReports` 打开 `AT+CCWA=1`；新增多路控制 `AnswerCall`/`HangupCall`/`HoldCall`（`AT+CHLD`），切换只发一次 `AT+CHLD=2`，有来电等待时不发；保持单路 `Answer`/`Hangup` 不变。 | 通话等待与保持 |
 | `internal/agent/simmodem/control.go` | 主机线路允许最多 2 路并发通话；`POST /devices/{name}/hangup` 支持可选 `from` 参数按主叫挂断。 | 通话等待与保持 |
 | `internal/agent/service/host_voice.go`、`calls.go`、`record.go`、`dial_audio.go`、`call_control.go`、`call_media.go`、`screen.go`、`caller_id.go`、`voice_ready.go`、`assistant.go` | 支持多路通话跟踪、按代次绑定声音桥与录音、按通话调用 `CallHoldLine`；结束声音桥时先记录 `wasAudio` 再分离；允许同卡和跨卡等待/保持并处理 `+CCWA:` URC。 | 通话等待与保持 |
 | `cmd/haobot-agent/main.go`、`percard.go` | 不再把另一张卡正在通话视为本卡 `busy`，让第二张卡的来电正常响铃而不是立即交给 AI；`percard.go` 对 `s.busy` 加空值保护。 | 通话等待与保持 |
 | `internal/agent/web/api_calls.go`、`app_auth.go`、`api_app_test.go` | `POST /api/devices/{id}/call/answer` 支持可选 `hold` 字段；新增 `POST /api/devices/{id}/call/hold` 并加入手机白名单与测试。 | 通话等待与保持 |
-| `ui/src/lib/callAudio.ts`、`ui/src/components/CallCenter.tsx`、`internal/agent/web/dist/*` | 音频连接按 `deviceId` 与 `generation` 切换；通话栏增加保持/继续和已保持通话条（切换、挂断）；等待来电支持拒接、保持并接听、挂断并接听（支持跨卡）。 | 通话等待与保持 |
+| `ui/src/lib/callAudio.ts`、`ui/src/components/CallCenter.tsx`、`internal/agent/web/dist/*` | 音频连接按 `deviceId` 与 `generation` 切换；通话栏增加保持/继续和已保持通话条（切换、挂断）；等待来电支持拒接、保持并接听、挂断并接听（支持跨卡）；显示哪一通、声音跟哪一通由 `ui/src/lib/callFocus.ts` 判断。 | 通话等待与保持 |
+| `internal/agent/web/api_calls.go`、`ui/src/lib/api.ts` | 给网页的通话状态里，iPhone 正在控制的通话带 `onPhone`；手机收不到这个字段。 | 通话等待与保持 |
+| `ui/src/lib/callAudio.ts` | 记住这个页面接过、拨过、接手过的通话；刷新页面后身份和这些通话不变，复制出来的标签页不带走。 | 通话等待与保持 |
+| `internal/agent/service/calls.go`、`call_waiting.go`、`assistant.go` | AI 接听后 15 秒声音还打不开就放开通话，网页可以接过或挂断，并写进小结；AI 自己离开的通话不归任何手机，因保持离开的归要接第二路的那部；没人在听的通话在状态里带 `unowned`（只给网页）。 | 通话等待与保持 |
+| `internal/agent/ims/call.go` | 会话刷新按应答里的间隔和刷新方安排，被拒时到期前再试；`491` 后重试的 `re-INVITE` 按当时状态重写 SDP。 | 通话等待与保持 |
+| `ui/src/lib/hooks.ts` | 状态请求还没回来时，新事件不取消它，等它回来再补查一次（`ui/src/lib/refreshStatus.ts`）。 | 通话等待与保持 |
 | `handoff-ios/HandoffKit/Sources/HandoffKit/SystemCalls.swift`、`CallCenter.swift` | 支持最多 2 路通话与 `HeldCall`/`WaitingCall`、`.setHeld` 指令、跨卡和同卡保持/切换/拒接/挂断并接听/自动恢复。 | 通话等待与保持 |
 | `handoff-ios/Handoff/Calling/VoiceEngine.swift`、`CallKitBridge.swift`、`AppModel.swift`、`InCallView.swift`、`CallBanner.swift` | 开启 `maximumCallGroups = 2` 与 `supportsHolding = true`，支持 `CXSetHeldCallAction` 与多路交易辅助方法；切换通话时保持系统音频会话；增加保持按钮、已保持栏和等待来电卡片/横幅。 | 通话等待与保持 |
 | `handoff-ios/HandoffKit/Tests/HandoffKitTests/SystemCallsTests.swift`、`CallCenterTests.swift` | 更新 `pushWhileBusy`，新增同卡/跨卡通话等待、保持并接听、挂断并接听、拒接、切换、远端挂断自动恢复和单路保持/恢复测试。 | 通话等待与保持 |
+| `cmd/haobot-agent/main.go`、`internal/agent/assistant/realtime.go` | 接上排队识别，实时接口的连接供它复用。 | 外呼重拨和排队 |
+| `internal/agent/service/calls.go`、`record.go`、`service.go` | 通话快照加 `redial`、`queue`；按通话开关排队识别和回铃音；模组断开时把还没结束的通话都记完。 | 外呼重拨和排队 |
+| `internal/agent/web/api_calls.go` | 登记自动重拨、排队和回听的接口。 | 外呼重拨和排队 |
+| `ui/src/components/CallCenter.tsx`、`Layout.tsx`、`ui/src/lib/api.ts`、`callAudio.ts`、`prefs.tsx`、`ringtone.ts`、`ui/src/pages/Calls.tsx` | 重拨进度、「AI 帮我等」、接手提醒和回听。 | 外呼重拨和排队 |
 
 合并上游时，在 `handoff` 分支运行 `git fetch upstream && git merge upstream/main`。预计上表所列的接缝文件会发生冲突。
 
@@ -193,7 +202,8 @@
 - 手机分段读取短信和通话的接口及测试在 `internal/agent/web/app_copy.go`、`internal/agent/web/app_copy_test.go`。
 - 文件证书的变更检查、热加载和握手测试在 `internal/agent/web/certreload.go`、`internal/agent/web/certreload_test.go`。
 - 可信代理配置和请求来源地址解析在 `internal/agent/web/clientip.go`，测试在 `internal/agent/web/clientip_test.go`。
-- 通话等待与保持新增 `internal/agent/media/hold_test.go`、`internal/agent/ims/hold_test.go`、`internal/agent/ims/mime.go`（从 3GPP TS 24.615 的 `multipart/mixed` 来电等待正文中提取 `application/sdp`）、`internal/agent/service/call_waiting.go` 和 `internal/agent/web/api_hold_test.go`（端到端测试加入 `internal/agent/hostvoice/e2e_test.go`）。
+- 通话等待与保持新增 `internal/agent/media/hold_test.go`、`internal/agent/ims/hold_test.go`、`internal/agent/ims/mime.go`（从 3GPP TS 24.615 的 `multipart/mixed` 来电等待正文中提取 `application/sdp`）、`internal/agent/service/call_waiting.go` 和 `internal/agent/web/api_hold_test.go`（端到端测试加入 `internal/agent/hostvoice/e2e_test.go`）。保持期间的对话规则（路由集、重发 ACK、491、超时补 BYE）测试在 `internal/agent/ims/hold_dialog_test.go`，模组的多路指令在 `internal/agent/modem/call_test.go`，AI 代接和保持交错的情况在 `internal/agent/service/call_waiting_test.go`，网页选哪一通的测试在 `ui/test/call-focus.test.mjs`。
+- 外呼重拨和排队：自动重拨在 `internal/agent/service/redial.go`，排队状态、按键和回听在 `internal/agent/service/queue.go`、`queue_audio.go`，回铃音在 `ringback.go`，请客服稍等的录音是 `please_wait.s16le`；话术判断和断句在 `internal/agent/assistant/queue_prompt.go`、`queue_turns.go`，云端识别在 `queue.go`，短文本复核在 `queue_review.go`；测试在同目录的 `_test.go` 和 `internal/agent/service/outbound_test.go`、`internal/agent/web/outbound_test.go`。网页在 `ui/src/components/QueueHandoff.tsx`、`ui/src/lib/outbound.ts`、`queueReplay.ts`。App 的端侧提示在 `handoff-ios/HandoffKit/Sources/HandoffKit/QueueIntent.swift`、`QueueCues.swift`、`QueueSuggestion.swift` 和 `handoff-ios/Handoff/Calling/QueueSpeech.swift`。
 
 ## 第三方依赖
 

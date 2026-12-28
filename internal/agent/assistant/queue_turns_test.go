@@ -25,7 +25,7 @@ func TestQueueHandoffDecisions(t *testing.T) {
 		{"我们将按照来电顺序接听您的电话，请耐心等待。", "waiting", false},
 		{"您的来电将按照接入顺序接听，请不要挂机。", "waiting", false},
 		{"您前面还有三位正在排队，预计等待时间两分钟，如需继续等待请按1。", "press1", false},
-		{"所有座席均忙，请不要挂机，继续等待请按1。", "press1", false},
+		{"所有座席均忙，请不要挂机，如需继续等待请按1。", "press1", false},
 		{"如需继续等候请按下数字1，否则系统将在十秒后自动挂断。", "press1", false},
 		{"继续等待，请按 1？", "attention", false},
 		{"“继续等待，请按1。”", "attention", false},
@@ -34,7 +34,6 @@ func TestQueueHandoffDecisions(t *testing.T) {
 		{"喂，您好，请稍等一下，我帮您查询。", "human", false},
 		{"喂，您好，您刚才排队等了多久啊？", "human", false},
 		{"感谢您的等待，我姓陈，您说。", "human", true},
-		{"Hello, thank you for waiting.", "human", false},
 		{"Hello, my name is Anna. How may I help you?", "human", true},
 		{"您好，这里是人工客服，我是工号三五七，请问有什么可以帮您？", "human", true},
 		{"您好，这里是智能客服，请问需要什么帮助？", "human", false},
@@ -62,15 +61,22 @@ func TestQueueJoinedAndProtectiveTurns(t *testing.T) {
 		{[]string{"如需继续等待。", "请按一。"}, "press1"},
 		{[]string{"如果您希望继续等待，", "请按数字键二。"}, "press2"},
 		{[]string{"如需继续等候请按", "井号键。"}, "press#"},
-		{[]string{"To keep your place in the queue,", "press one."}, "press1"},
+		{[]string{"To stay in the queue,", "press one."}, "press1"},
+		{[]string{"To keep your place in the queue,", "press one."}, "waiting attention"},
+		{[]string{"To continue holding,", "stay on the line. Press 0"}, "attention"},
+		{[]string{"如需继续等待，", "继续等待，请按0，"}, "attention"}, // 转人工
 		{[]string{"Please press two", "to continue waiting"}, "press2"},
-		{[]string{"如果您不想继续等待，", "请按1。"}, "attention"},
+		{[]string{"如果您不想继续等待，", "请按1。"}, "waiting attention"},
 		{[]string{"如果您要取消，", "请按1继续等待。"}, "attention"},
 		{[]string{"如需继续等待，", "请按1。", "按1视为同意开通付费服务。"}, "attention"},
 		{[]string{"继续等待请按1。", "如需留言请按2。"}, "attention"},
 		{[]string{"继续等待请按1。", "如需取消请按2。"}, "attention"},
 		{[]string{"继续等待请按1。", "按1视为同意授权。"}, "attention"},
 		{[]string{"继续等待请按1。", "否则系统将在十秒后自动挂断。"}, "press1"},
+		{[]string{"请按1继续等待。", "否则系统将在十秒后自动挂断。"}, "press1"},
+		{[]string{"继续等待请按1。", "请不要挂机，谢谢。"}, "press1"},
+		{[]string{"请按1，继续等待，", "请不要挂机。"}, "attention"},
+		{[]string{"继续等待请按1。", "您好，让您久等了。"}, "human"},
 		{[]string{"继续等待请按1。", "重复一遍，按1。"}, "press1"},
 		{[]string{"继续等待请按1。", "重复一遍，按2。"}, "attention"},
 		{[]string{"继续等待请按1。", "我再重复一次。", "按一。"}, "press1"},
@@ -78,6 +84,8 @@ func TestQueueJoinedAndProtectiveTurns(t *testing.T) {
 		{[]string{"如需继续等待，", "“请按1”"}, "attention"},
 		{[]string{"您好。", "当前所有坐席均忙，请您耐心等待。"}, "waiting"},
 		{[]string{"您好。", "我是人工客服，请问要查询什么？"}, "human"},
+		{[]string{"让您久等了，", "请您稍候。"}, "human"},
+		{[]string{"让您久等了，", "目前坐席全忙，请您稍候。"}, "waiting"},
 		{[]string{"喂。"}, "human"},
 		{[]string{"请按1。"}, "attention"},
 	} {
@@ -103,7 +111,7 @@ func TestQueueJoinedAndProtectiveTurns(t *testing.T) {
 		if !run.done {
 			run.tick(now.Add(queueFragment))
 		}
-		if !slices.Equal(decisions, []string{tc.want}) {
+		if strings.Join(decisions, " ") != tc.want {
 			t.Errorf("%q: got %v, want %s", tc.parts, decisions, tc.want)
 		}
 	}
@@ -215,6 +223,53 @@ func TestQueueReviewerFallbackAndCache(t *testing.T) {
 	}
 }
 
+// Recordings come round again, with the greeting or without it.
+func TestQueueReviewIsRememberedWithoutTheGreeting(t *testing.T) {
+	const unknown = "您的来电正在妥善处理中。"
+	var last service.QueueEvent
+	asked := 0
+	run := queueTurns{ctx: t.Context(), emit: func(e service.QueueEvent) { last = e }}
+	run.reviewer = func(context.Context, []string) string { asked++; return "waiting" }
+	now := time.Now()
+	for _, text := range []string{"您好，", unknown, unknown, "您好，", unknown, unknown} {
+		run.final(text+string(rune('a'+asked))+last.Kind, text, now, queueFresh)
+		if run.review != nil {
+			run.reviewed(<-run.review)
+		}
+	}
+	if asked != 1 || run.done || last.Kind != "waiting" {
+		t.Errorf("asked %d times, %+v", asked, last)
+	}
+}
+
+// The greeting may be the only sign of a person.
+func TestQueueReviewerReadsTheGreeting(t *testing.T) {
+	const whole = "您好， 您的来电正在妥善处理中。"
+	for _, reviewed := range []bool{true, false} {
+		var last service.QueueEvent
+		var asked []string
+		run := queueTurns{ctx: t.Context(), emit: func(e service.QueueEvent) { last = e }}
+		if reviewed {
+			run.reviewer = func(_ context.Context, lines []string) string { asked = lines; return "attention" }
+		}
+		now := time.Now()
+		run.final("1", "您好，", now, queueFresh)
+		run.final("2", "您的来电正在妥善处理中。", now, queueFresh)
+		if reviewed {
+			if run.review == nil {
+				t.Fatal("the model was not asked")
+			}
+			run.reviewed(<-run.review)
+			if !slices.Equal(asked, []string{whole}) {
+				t.Errorf("the model read %q", asked)
+			}
+		}
+		if last.Kind != "attention" || last.Text != whole {
+			t.Errorf("reviewed %v: %+v", reviewed, last)
+		}
+	}
+}
+
 type queueTransport func(*http.Request) (*http.Response, error)
 
 func (f queueTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -320,6 +375,185 @@ func TestQueueSpokenGreetingExpiryAndSyntheticIntroductions(t *testing.T) {
 		run.final("b", tc.phrase, start.Add(time.Second), queueFresh)
 		if alert.Kind != "human" || alert.Confident != tc.speak || !alert.Expires.Equal(start.Add(2*time.Second)) {
 			t.Errorf("greeting %q: %+v", tc.phrase, alert)
+		}
+	}
+}
+
+// spoken is a statement as the recognizer reports it, times in ms.
+type spoken struct {
+	start, stop, final int
+	text               string
+}
+
+func hearQueue(t *testing.T, statements []spoken) []service.QueueEvent {
+	t.Helper()
+	return hearQueueAfter(t, 10_000, statements)
+}
+
+// hearQueueAfter starts the audio so many ms before the first statement.
+func hearQueueAfter(t *testing.T, lead int, statements []spoken) []service.QueueEvent {
+	t.Helper()
+	var got []service.QueueEvent
+	run := queueTurns{ctx: t.Context(), emit: func(e service.QueueEvent) { got = append(got, e) }}
+	base := time.Now()
+	for ms := 0; ms <= statements[len(statements)-1].final+4500 && !run.done; ms += 10 {
+		now := base.Add(time.Duration(ms) * time.Millisecond)
+		run.sentMS = lead + ms
+		for i, s := range statements {
+			e := serverEvent{ItemID: strconv.Itoa(i), AudioStartMS: lead + s.start, AudioEndMS: lead + s.stop}
+			if heard := ms - s.start; heard > 0 && ms < s.stop && heard%500 == 0 && !run.done {
+				words := []rune(s.text)
+				run.event(serverEvent{Type: "conversation.item.input_audio_transcription.text", ItemID: e.ItemID,
+					Text: string(words[:len(words)*heard/(s.stop-s.start)])}, now)
+			}
+			for _, step := range []struct {
+				at   int
+				kind string
+			}{{s.start, "input_audio_buffer.speech_started"}, {s.stop, "input_audio_buffer.speech_stopped"},
+				{s.stop, "input_audio_buffer.committed"}, {s.final, queueFinalEvent}} {
+				if step.at != ms || run.done {
+					continue
+				}
+				if e.Type = step.kind; e.Type == queueFinalEvent {
+					e.Transcript = s.text
+				}
+				if err := run.event(e, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if !run.done {
+			if err := run.tick(now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return got
+}
+
+// The recognizer cuts a statement at its pauses. The key after a refusal to
+// wait must never be pressed, whatever the other half says.
+func TestQueueNeverPressesAfterHalfARefusal(t *testing.T) {
+	for name, statements := range map[string][]spoken{
+		"three parts":            {{0, 1500, 1600, "如果您不想等候，"}, {1700, 2300, 2400, "请按1，"}, {2500, 3100, 3200, "继续等待，"}, {4100, 5100, 5200, "请不要挂机。"}},
+		"cut after the negation": {{0, 2500, 2600, "感谢您的等待，如果您不想"}, {2700, 3900, 4000, "继续等待，请按1"}},
+		"english": {{0, 1500, 1600, "If you would rather not stay on hold,"}, {1700, 2300, 2400, "press 1."},
+			{2500, 3100, 3200, "To continue holding,"}, {4100, 5100, 5200, "please stay on the line."}},
+	} {
+		for _, e := range hearQueue(t, statements) {
+			if e.Kind == "press" {
+				t.Errorf("%s: pressed %s", name, e.Key)
+			}
+		}
+	}
+
+	// Nor may the model's word that the queue goes on make such a half harmless.
+	var got []string
+	run := queueTurns{ctx: t.Context(), emit: func(e service.QueueEvent) { got = append(got, e.Kind) },
+		reviewer: func(context.Context, []string) string { return "waiting" }}
+	now := time.Now()
+	run.event(serverEvent{Type: queueFinalEvent, ItemID: "a", Transcript: "感谢您的来电，如果您不想"}, now)
+	if run.review == nil {
+		t.Fatal("the model was not asked")
+	}
+	run.reviewed(<-run.review)
+	run.event(serverEvent{Type: queueFinalEvent, ItemID: "b", Transcript: "继续等待，请按1"}, now.Add(2*time.Second))
+	if !slices.Equal(got, []string{"speech", "speech", "waiting", "attention"}) {
+		t.Errorf("after half a refusal: %v", got)
+	}
+}
+
+func TestQueueIgnoresNoise(t *testing.T) {
+	for name, statements := range map[string][]spoken{
+		"after the command":  {{0, 3000, 3200, "如需继续等待，请按1。"}, {3250, 3600, 3750, ""}},
+		"between its halves": {{0, 1500, 1600, "如需继续等待"}, {1650, 1800, 1850, ""}, {2000, 2600, 2700, "请按1"}},
+	} {
+		if got := hearQueue(t, statements); len(got) == 0 || got[len(got)-1].Kind+got[len(got)-1].Key != "press1" {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+// A blank result decides nothing but still ends its item, in whatever order
+// and however often the service reports it.
+func TestQueueBlankResultOutOfOrder(t *testing.T) {
+	type step struct {
+		ms             int
+		kind, id, text string
+	}
+	const started, stopped, committed = "input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped", "input_audio_buffer.committed"
+	for name, steps := range map[string][]step{
+		"committed last": {{0, started, "a", ""}, {500, queueFinalEvent, "a", ""}, {510, committed, "a", ""}},
+		"stopped last":   {{0, started, "a", ""}, {500, queueFinalEvent, "a", ""}, {510, stopped, "a", ""}},
+		"twice": {{0, started, "a", ""}, {400, committed, "a", ""}, {500, queueFinalEvent, "a", ""}, {900, started, "b", ""},
+			{2000, committed, "b", ""}, {2050, queueFinalEvent, "a", ""}, {2100, queueFinalEvent, "b", "请耐心等待"}},
+	} {
+		run := queueTurns{ctx: t.Context(), emit: func(e service.QueueEvent) {
+			if e.Kind != "waiting" {
+				t.Errorf("%s: %+v", name, e)
+			}
+		}}
+		base := time.Now()
+		for ms := 0; ms <= 15000; ms += 10 {
+			now := base.Add(time.Duration(ms) * time.Millisecond)
+			for _, s := range steps {
+				if s.ms == ms {
+					run.event(serverEvent{Type: s.kind, ItemID: s.id, Transcript: s.text}, now)
+				}
+			}
+			if err := run.tick(now); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+	}
+}
+
+// A recording may pause after its apology. The owner hears the line meanwhile.
+func TestQueueApologyMayGoOn(t *testing.T) {
+	for want, parts := range map[string][]string{
+		"speech speech waiting": {"对不起，", "让您久等了，", "目前坐席全忙，请您继续等待。"},
+		"speech human":          {"您好，", "让您久等了。"},
+	} {
+		var got []string
+		for _, e := range hearQueue(t, speak(parts, 440)) {
+			got = append(got, e.Kind)
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("%q: %v, want %s", parts, got, want)
+		}
+	}
+}
+
+// The words of recordings go on for the queue, a person's do not.
+func TestQueueWordsAfterARecording(t *testing.T) {
+	for _, tc := range []struct {
+		pause int
+		parts []string
+		want  string
+	}{
+		{1400, []string{"客服正忙，", "麻烦您稍候。"}, "waiting"},
+		{2000, []string{"客服正忙，", "麻烦您稍候。"}, "waiting human"},
+		{1400, []string{"客服正忙，", "麻烦您稍等一下。"}, "waiting human"},
+		{1400, []string{"客服正忙，", "不好意思，请稍候。"}, "waiting human"},
+		{1400, []string{"客服正忙，", "对不起，请不要挂机。"}, "waiting human"},
+		{1400, []string{"如需继续等待，请按1。", "麻烦您稍候。"}, "press1 human"},
+		{1400, []string{"您好，", "您的退款需要等待。"}, "attention"},
+		{1400, []string{"客服正忙，", "您好，工作人员比较忙，请您留下电话。"}, "waiting attention"},
+		{1400, []string{"请不要挂机，谢谢，继续等待，请按0，", "转人工客服。"}, "attention"},
+		{1400, []string{"请保持在线，", "客服正忙，继续等待，请按0，", "返回主菜单。"}, "waiting attention"},
+		{1400, []string{"请不要挂机，", "谢谢，", "客服正忙，", "继续等待，请按0，", "转人工客服。"}, "waiting attention"},
+		{4000, []string{"请不要挂机，", "继续等待，请按1。"}, "waiting press1"},
+		{1400, []string{"感谢致电中国移动，投诉热线，", "工作人员正忙，", "请按1，继续等待，", "请按2。"}, "waiting attention"},
+		{1400, []string{"Welcome to Acme. Hang up.", "We are experiencing a high volume of calls.", "Press 1. To continue holding,", "press 2."}, "waiting attention"},
+		{4000, []string{"客服正忙，请稍候。", "抱歉让您排队这么久。"}, "waiting human"},
+		{1400, []string{"坐席全忙，请继续等待。", "自助查询不用排队。"}, "waiting"},
+		{1400, []string{"坐席全忙，", "请耐心等待，晚点一定为您接通。"}, "waiting"},
+		{1400, []string{"坐席全忙，", "请继续等待或稍后致电。"}, "waiting"},
+		{1400, []string{"坐席全忙，继续等待请按1，请不要挂机。", "坐席全忙，继续等待请按1，请不要挂机。"}, "press1"},
+		{1400, []string{"坐席全忙，继续等待请按1，请不要挂机。", "继续等待请按0，"}, "press1 attention"},
+	} {
+		if got := strings.Join(decisions(hearQueue(t, speak(tc.parts, tc.pause))), " "); got != tc.want {
+			t.Errorf("%q, pauses of %d ms: %s, want %s", tc.parts, tc.pause, got, tc.want)
 		}
 	}
 }

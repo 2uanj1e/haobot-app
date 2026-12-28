@@ -147,6 +147,15 @@ func hostChosen(context.Context, string, transport.Config) (VoiceChoice, error) 
 // factory when line is nil.
 func hostService(t *testing.T, line *fakeLine) (*Service, *healthModem, context.CancelFunc, chan error) {
 	t.Helper()
+	var opts Options
+	if line != nil {
+		opts.HostVoice, opts.VoiceChoice = func(context.Context, HostVoiceEnv) (HostVoice, error) { return line, nil }, hostChosen
+	}
+	return hostServiceWith(t, opts)
+}
+
+func hostServiceWith(t *testing.T, opts Options) (*Service, *healthModem, context.CancelFunc, chan error) {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "h.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -155,10 +164,7 @@ func hostService(t *testing.T, line *fakeLine) (*Service, *healthModem, context.
 	fake := newHealthModem(t)
 	host, device := net.Pipe()
 	go fake.serve(device)
-	opts := Options{Storage: "ME", ScanStorages: []string{"ME"}, DeleteAfterSave: true, PollInterval: time.Hour}
-	if line != nil {
-		opts.HostVoice, opts.VoiceChoice = func(context.Context, HostVoiceEnv) (HostVoice, error) { return line, nil }, hostChosen
-	}
+	opts.Storage, opts.ScanStorages, opts.DeleteAfterSave, opts.PollInterval = "ME", []string{"ME"}, true, time.Hour
 	svc := New(opts, st, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

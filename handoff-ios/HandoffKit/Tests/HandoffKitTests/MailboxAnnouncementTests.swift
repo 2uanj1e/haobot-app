@@ -25,7 +25,7 @@ import Testing
 
 @MainActor @Test func unavailableSpeechKeepsOnlyTheShortLocalCheck() async throws {
     let hints = QueueSuggestion()
-    let check = VoicemailCheck(answered: Date.now.addingTimeInterval(-19.3), locale: Locale(identifier: "zh-CN")) { _ in
+    let check = VoicemailCheck(deadline: .now + .milliseconds(700), locale: Locale(identifier: "zh-CN")) { _ in
         Issue.record("Silence must never trigger a redial")
     }
     hints.start(generation: "a", voicemail: check, transcribe: { _, _ in throw CancellationError() },
@@ -40,7 +40,7 @@ import Testing
 @MainActor @Test func protectedMailboxCannotBeRearmedByALateStatus() async throws {
     let hints = QueueSuggestion()
     var decisions = [VoicemailIntent.Decision]()
-    let check = VoicemailCheck(answered: .now, locale: Locale(identifier: "zh-CN")) { decisions.append($0) }
+    let check = VoicemailCheck(deadline: .now + VoicemailCheck.window, locale: Locale(identifier: "zh-CN")) { decisions.append($0) }
     hints.start(generation: "a", voicemail: check, transcribe: { _, emit in
         await emit("请问您找谁？")
         await emit("通话移转至语音留言。")

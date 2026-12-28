@@ -269,17 +269,41 @@ func (s *Service) runQueue(q *queueSession, rate int) {
 		if q.ctx.Err() != nil {
 			return
 		}
+		if event.Kind == "waiting" || event.Kind == "speech" {
+			// Neither changes the call. The session may be busy for seconds,
+			// while the sound to listen to piles up behind this callback.
+			s.audioMu.Lock()
+			q.early = event.Kind == "speech" && event.Early
+			s.audioMu.Unlock()
+			return
+		}
+		if event.Kind == "human" || event.Kind == "attention" {
+			s.unmuteQueue(q)
+		}
 		s.queueEvent(q, event)
 	})
 	if q.ctx.Err() == nil {
+		s.unmuteQueue(q)
 		s.queueEvent(q, QueueEvent{Kind: "error"})
 	}
+}
+
+// The owner is needed now. A busy session may take the event only seconds
+// later, while the other party already speaks and nobody listens to the feed.
+func (s *Service) unmuteQueue(q *queueSession) {
+	s.audioMu.Lock()
+	q.over = true
+	s.audioMu.Unlock()
 }
 
 func (s *Service) queueEvent(q *queueSession, event QueueEvent) {
 	kind, key := event.Kind, event.Key
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(q.ctx, 5*time.Second)
+	limit := 5 * time.Second
+	if kind == "human" || kind == "attention" {
+		limit = time.Minute // giving up would lose the replay
+	}
+	ctx, cancel := context.WithTimeout(q.ctx, limit)
 	defer cancel()
 	err := s.Do(ctx, func(ctx context.Context, m *modem.Modem) error {
 		t := s.mediaTarget()
@@ -300,14 +324,12 @@ func (s *Service) queueEvent(q *queueSession, event QueueEvent) {
 		}
 		info := *t.info.Queue
 		switch kind {
-		case "ready", "waiting", "speech":
+		case "ready":
 			s.audioMu.Lock()
-			if kind == "ready" {
-				q.activate(time.Now())
-			}
-			q.early = kind == "speech" && event.Early
+			q.activate(time.Now())
+			q.early = false
 			s.audioMu.Unlock()
-			if kind == "speech" || info.State == "waiting" {
+			if info.State == "waiting" {
 				return nil
 			}
 			info.State = "waiting"

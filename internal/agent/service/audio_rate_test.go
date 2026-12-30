@@ -352,9 +352,11 @@ func TestCallSound(t *testing.T) {
 	is := func(s *Service, codec string, rate int) {
 		t.Helper()
 		waitFor(t, fmt.Sprintf("%s at %d", codec, rate), func() bool { c := last(s); return c.Codec == codec && c.Rate == rate })
-		if c := s.Snapshot().Calls; len(c) == 1 && (c[0].Codec != codec || c[0].Rate != rate) {
-			t.Errorf("the call shows %s at %d, want %s at %d", c[0].Codec, c[0].Rate, codec, rate)
-		}
+		// The call shows it a moment after its record has it.
+		waitFor(t, fmt.Sprintf("the call to show %s at %d", codec, rate), func() bool {
+			c := s.Snapshot().Calls
+			return len(c) != 1 || c[0].Codec == codec && c[0].Rate == rate
+		})
 	}
 	b, line, _ := newRateBench(t, pcm.Full, Options{})
 	sounds := func(state modem.CallState, codec string, rate int) {
@@ -373,7 +375,8 @@ func TestCallSound(t *testing.T) {
 	sounds(modem.CallActive, "EVS", 32000)
 	is(b.svc, "EVS", 32000)
 	line.set(func(f *fakeLine) { f.calls = nil })
-	waitFor(t, "end", func() bool { return last(b.svc).Status == store.CallCompleted })
+	// Or the call still shown would pass for the next one.
+	waitFor(t, "end", func() bool { return last(b.svc).Status == store.CallCompleted && len(b.svc.Snapshot().Calls) == 0 })
 	is(b.svc, "EVS", 32000)
 
 	line.set(func(f *fakeLine) {

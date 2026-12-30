@@ -224,7 +224,7 @@ func TestStuckModemIsNotThePhone(t *testing.T) {
 		rate: pcm.Narrow, frame: audioFrame, port: newPacedPort(stuckPort{}, audioFrame),
 		done: make(chan struct{}), up: make(chan []byte, 10), phone: quality.Meter{Limits: quality.AMR},
 	}
-	s := &Service{audio: b}
+	s := &Service{audio: b, hub: NewHub()}
 	a := &AudioStream{svc: s}
 	s.speaker = a
 	defer b.port.Close()

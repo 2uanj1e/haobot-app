@@ -60,10 +60,17 @@ func TestHostCallWaitingAndHoldAPI(t *testing.T) {
 	ctl := simmodem.ControlHandler(simmodem.Default)
 	invite := func(from string) {
 		t.Helper()
-		req := httptest.NewRequest("POST", "/devices/sim0/call", bytes.NewBufferString(`{"from":"`+from+`"}`))
-		req.Host = "127.0.0.1:9082"
-		w := httptest.NewRecorder()
-		ctl.ServeHTTP(w, req)
+		var w *httptest.ResponseRecorder
+		// The network lets go of a call that was declined a moment after we do.
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			req := httptest.NewRequest("POST", "/devices/sim0/call", bytes.NewBufferString(`{"from":"`+from+`"}`))
+			req.Host = "127.0.0.1:9082"
+			w = httptest.NewRecorder()
+			ctl.ServeHTTP(w, req)
+			if w.Code != 409 || time.Now().After(deadline) {
+				break
+			}
+		}
 		if w.Code != 200 {
 			t.Fatalf("invite %s: %d %s", from, w.Code, w.Body)
 		}

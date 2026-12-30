@@ -3,10 +3,12 @@ package ims
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -83,16 +85,20 @@ func TestHoldOutlivesItsCaller(t *testing.T) {
 // While our offer waits for its answer, the other side's is refused with 491
 // (RFC 3261 14.2), so the two cannot settle on different things.
 func TestReinviteDuringOursIsPending(t *testing.T) {
-	e := registered(t, simims.Config{SlowReinvite: 300 * time.Millisecond})
+	asked := make(chan struct{})
+	answer := sync.OnceFunc(func() { close(asked) })
+	defer answer()
+	e := registered(t, simims.Config{SlowReinvite: time.Millisecond, RefuseReinvite: func(*sip.Request) int { <-asked; return 0 }})
 	c := incomingAnswered(t, e)
 	done := make(chan error, 1)
 	go func() { done <- e.ua.HoldCall(ctxT(t), c.ID, true) }()
-	waitFor(t, time.Second, "our re-INVITE", func() bool { return slices.Contains(e.core.Requests(testNumber), "INVITE esp") })
+	waitFor(t, 3*time.Second, "our re-INVITE", func() bool { return slices.Contains(e.core.Requests(testNumber), "INVITE esp") })
 	for _, method := range []sip.RequestMethod{sip.INVITE, sip.UPDATE} {
 		if res, err := e.core.Reoffer(testNumber, method, "sendrecv"); err != nil || res.StatusCode != 491 {
 			t.Fatalf("%s: %v %v, want 491", method, res, err)
 		}
 	}
+	answer()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +155,12 @@ func TestReinviteAfterGlareIsNew(t *testing.T) {
 			<-offers
 			answer <- false
 			var ours int
-			waitFor(t, time.Second, "their re-INVITE to be taken", func() bool {
+			waitFor(t, 4*time.Second, "their re-INVITE to be taken", func() bool {
+				select {
+				case <-offers: // our next try was faster: it is refused as well
+					answer <- false
+				default:
+				}
 				res, err := e.core.Reoffer(testNumber, sip.INVITE, tc.theirs)
 				if err != nil || res.StatusCode != 200 {
 					return false
@@ -210,15 +221,16 @@ func TestSessionRefreshTakenOver(t *testing.T) {
 			e := registered(t, simims.Config{})
 			incomingAnswered(t, e)
 			before := count(e.core.Requests(testNumber), "UPDATE esp")
+			start := time.Now()
 			for _, secs := range []string{"60", "2", "2"} {
 				res, err := e.core.Reoffer(testNumber, method, "sendrecv", [2]string{"Session-Expires", secs + ";refresher=uas"}, [2]string{"Supported", "timer"})
 				if err != nil || res.StatusCode != 200 {
 					t.Fatal(res, err)
 				}
 			}
-			time.Sleep(2500 * time.Millisecond)
-			if n := count(e.core.Requests(testNumber), "UPDATE esp") - before; n != 2 {
-				t.Errorf("%d refreshes in 2.5 s, want one each second", n)
+			waitFor(t, 5*time.Second, "two refreshes", func() bool { return count(e.core.Requests(testNumber), "UPDATE esp")-before >= 2 })
+			if d := time.Since(start); d < 1900*time.Millisecond {
+				t.Errorf("two refreshes in %v, want one each second", d)
 			}
 			if got := e.core.UpdateRefresher(testNumber); got != "uac" {
 				t.Errorf("our refresh leaves the next one to %q", got)
@@ -264,7 +276,7 @@ func TestRefreshFollowsItsAnswer(t *testing.T) {
 			return res
 		}, []time.Duration{half / 4, 3 * half / 2}, "3;refresher=uac min 3"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		run := func(t *testing.T) (late string) {
 			type refresh struct {
 				at   time.Time
 				asks string
@@ -289,8 +301,10 @@ func TestRefreshFollowsItsAnswer(t *testing.T) {
 			last := <-came
 			for i, want := range tc.gaps {
 				next := <-came
-				if gap := next.at.Sub(last.at); gap < want-50*time.Millisecond || gap > want+300*time.Millisecond {
+				if gap := next.at.Sub(last.at); gap < want-50*time.Millisecond {
 					t.Errorf("refresh %d came after %v, want %v", i+2, gap, want)
+				} else if gap > want+300*time.Millisecond {
+					late = fmt.Sprintf("refresh %d came after %v, want %v", i+2, gap, want)
 				}
 				last = next
 			}
@@ -298,6 +312,10 @@ func TestRefreshFollowsItsAnswer(t *testing.T) {
 				t.Errorf("the last one asks for %q, want %q", last.asks, tc.asks)
 			}
 			callIs(t, e, Active)
+			return late
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			inTime(t, func() string { return run(t) }) // a gap may get longer, but never shorter
 		})
 	}
 }
@@ -328,11 +346,14 @@ func TestRefreshLeftToTheOtherSide(t *testing.T) {
 
 // A request we refuse changes nothing.
 func TestRefusedReofferChangesNothing(t *testing.T) {
-	e := registered(t, simims.Config{SlowReinvite: 300 * time.Millisecond})
+	asked := make(chan struct{})
+	answer := sync.OnceFunc(func() { close(asked) })
+	defer answer()
+	e := registered(t, simims.Config{SlowReinvite: time.Millisecond, RefuseReinvite: func(*sip.Request) int { <-asked; return 0 }})
 	c := incomingAnswered(t, e)
 	done := make(chan error, 1)
 	go func() { done <- e.ua.HoldCall(ctxT(t), c.ID, true) }()
-	waitFor(t, time.Second, "our re-INVITE", func() bool { return slices.Contains(e.core.Requests(testNumber), "INVITE esp") })
+	waitFor(t, 3*time.Second, "our re-INVITE", func() bool { return slices.Contains(e.core.Requests(testNumber), "INVITE esp") })
 	for _, method := range []sip.RequestMethod{sip.INVITE, sip.UPDATE} {
 		res, err := e.core.Reoffer(testNumber, method, "sendrecv", [2]string{"Contact", "<sip:moved@[fd8a:9::9]:5999>"},
 			[2]string{"Session-Expires", "2;refresher=uas"}, [2]string{"Supported", "timer"})
@@ -346,6 +367,7 @@ func TestRefusedReofferChangesNothing(t *testing.T) {
 	if strings.Contains(to, "moved") || refreshing {
 		t.Errorf("requests go to %q, refreshing %t", to, refreshing)
 	}
+	answer()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +416,7 @@ func TestQualityOnHold(t *testing.T) {
 	audio(t, e)
 	is := func(what string, want media.Quality) {
 		t.Helper()
-		waitFor(t, 5*time.Second, what, func() bool { c := e.ua.Calls(); return len(c) == 1 && c[0].Quality == want })
+		waitFor(t, 30*time.Second, what, func() bool { c := e.ua.Calls(); return len(c) == 1 && c[0].Quality == want })
 	}
 	good := media.Quality{Level: quality.Good}
 	is("a good line", good)

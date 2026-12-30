@@ -187,7 +187,7 @@ func TestEVSRateFromTheAnswer(t *testing.T) {
 		return rate() == 32000
 	})
 	back.Close()
-	time.Sleep(300 * time.Millisecond) // the last of it is played
+	time.Sleep(time.Second) // the last of it is played
 	u.activate(c)
 	if r := rate(); r != 0 || c.State != Active {
 		t.Fatalf("answered at %d Hz, %v", r, c.State)

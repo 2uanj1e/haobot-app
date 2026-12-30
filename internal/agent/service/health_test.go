@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/warthog618/sms"
@@ -267,43 +268,47 @@ func healthService(t *testing.T, opts Options) (*Service, *store.Store, *healthM
 }
 
 func TestHungModemIsDetected(t *testing.T) {
-	svc, _, fake, done := healthService(t, Options{Heartbeat: 30 * time.Millisecond, PingTimeout: 50 * time.Millisecond})
-	if h := svc.Snapshot().Health; h.LastPing.IsZero() || h.PingFailures != 0 {
-		t.Fatalf("health before hang = %+v", h)
-	}
-	fake.set(func(f *healthModem) { f.hung = true })
-	select {
-	case err := <-done:
-		if !errors.Is(err, errHung) {
-			t.Fatalf("serve returned %v, want errHung", err)
+	synctest.Test(t, func(t *testing.T) {
+		svc, _, fake, done := healthService(t, Options{Heartbeat: 30 * time.Millisecond, PingTimeout: 50 * time.Millisecond})
+		if h := svc.Snapshot().Health; h.LastPing.IsZero() || h.PingFailures != 0 {
+			t.Fatalf("health before hang = %+v", h)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("hung modem not detected")
-	}
+		fake.set(func(f *healthModem) { f.hung = true })
+		select {
+		case err := <-done:
+			if !errors.Is(err, errHung) {
+				t.Fatalf("serve returned %v, want errHung", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("hung modem not detected")
+		}
+	})
 }
 
 func TestNetworkWatchdogResearchesThenReboots(t *testing.T) {
-	svc, _, fake, done := healthService(t, Options{PollInterval: 20 * time.Millisecond, NetworkGrace: 150 * time.Millisecond})
-	fake.set(func(f *healthModem) { f.registered = false })
-	waitFor(t, "radio toggled", func() bool { return fake.saw("AT+CFUN=4") })
-	select {
-	case err := <-done:
-		if !errors.Is(err, errRestarting) {
-			t.Fatalf("serve returned %v, want errRestarting", err)
+	synctest.Test(t, func(t *testing.T) {
+		svc, _, fake, done := healthService(t, Options{PollInterval: 20 * time.Millisecond, NetworkGrace: 150 * time.Millisecond})
+		fake.set(func(f *healthModem) { f.registered = false })
+		waitFor(t, "radio toggled", func() bool { return fake.saw("AT+CFUN=4") })
+		select {
+		case err := <-done:
+			if !errors.Is(err, errRestarting) {
+				t.Fatalf("serve returned %v, want errRestarting", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no reboot after the network stayed down")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no reboot after the network stayed down")
-	}
-	if !fake.saw("AT+CFUN=1,1") {
-		t.Fatal("module was not rebooted")
-	}
-	actions := []string{}
-	for _, r := range svc.Snapshot().Health.Recoveries {
-		actions = append(actions, r.Action)
-	}
-	if strings.Join(actions, ",") != "软重启,重新搜网" {
-		t.Fatalf("recoveries = %v", actions)
-	}
+		if !fake.saw("AT+CFUN=1,1") {
+			t.Fatal("module was not rebooted")
+		}
+		actions := []string{}
+		for _, r := range svc.Snapshot().Health.Recoveries {
+			actions = append(actions, r.Action)
+		}
+		if strings.Join(actions, ",") != "软重启,重新搜网" {
+			t.Fatalf("recoveries = %v", actions)
+		}
+	})
 }
 
 func TestRecoveryBudgetSuspends(t *testing.T) {

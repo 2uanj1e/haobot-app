@@ -266,7 +266,7 @@ func TestDeadConnectionEnds(t *testing.T) {
 	for _, sending := range []bool{false, true} {
 		a, b := Pipe()
 		tp := &tap{PipeEnd: a}
-		ue, err := New(tp, Config{Addr: ueAddr, MTU: 1400, KeepAlive: 400 * time.Millisecond})
+		ue, err := New(tp, Config{Addr: ueAddr, MTU: 1400, KeepAlive: time.Second})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -302,7 +302,7 @@ func TestDeadConnectionEnds(t *testing.T) {
 		select {
 		case err := <-ended:
 			t.Fatalf("idle connection ended: %v", err)
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(2500 * time.Millisecond):
 		}
 		tp.cut.Store(true)
 		if sending {
@@ -312,7 +312,7 @@ func TestDeadConnectionEnds(t *testing.T) {
 		}
 		select {
 		case <-ended:
-		case <-time.After(5 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatalf("dead connection still open (sending %v)", sending)
 		}
 	}

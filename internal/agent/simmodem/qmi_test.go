@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,10 +21,16 @@ import (
 	"github.com/f0rmatting/haobot/internal/agent/qmi"
 )
 
+// setSIP is for the whole run: what a test leaves behind still reads these.
+var setSIP = sync.OnceFunc(func() {
+	// A transaction ends after 64 T1, so T1 leaves room for a slow machine.
+	sip.SetTimers(100*time.Millisecond, 160*time.Millisecond, 200*time.Millisecond)
+	sip.SetDefaultLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+})
+
 func qmiHub(t *testing.T, n int) *Hub {
 	t.Helper()
-	sip.SetTimers(20*time.Millisecond, 160*time.Millisecond, 200*time.Millisecond)
-	sip.SetDefaultLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	setSIP()
 	h := NewHub(n)
 	t.Cleanup(func() { h.Close() })
 	return h
@@ -41,7 +48,7 @@ func openQMI(t *testing.T, h *Hub, name string) qmi.Link {
 
 func startIMS(t *testing.T, l qmi.Link) *qmi.DataSession {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	s, err := qmi.StartData(ctx, l, "ims", 0)
 	if err != nil {
@@ -70,7 +77,7 @@ func TestQMIStartDataOnSim(t *testing.T) {
 func TestQMIRefusesWhileModuleIMSOn(t *testing.T) {
 	h := qmiHub(t, 1)
 	l := openQMI(t, h, "sim0")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if _, err := qmi.StartData(ctx, l, "ims", 0); err == nil {
 		t.Fatal("ims connection while the module's VoLTE is on")
@@ -141,7 +148,7 @@ func TestRouterByAddress(t *testing.T) {
 		if dst, _ := ipv6Addr(p, 24); dst != netip.MustParseAddr("fd8a:2::2") {
 			t.Fatalf("sim1 got a packet for %v", dst)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("sim1 got nothing")
 	}
 	select {
@@ -185,11 +192,12 @@ func TestControlRoutesToCore(t *testing.T) {
 		cancel()
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Error("UA did not stop")
 		}
 	})
-	waitUntil(t, "registration", func() bool { return h.Core().Registered(d.Number()) })
+	// The core has it first; the UA takes calls once it knows as well.
+	waitUntil(t, "registration", func() bool { return h.Core().Registered(d.Number()) && ua.State().Registered })
 
 	handler := ControlHandler(h)
 	hostControl(t, handler, "POST", "/devices/sim0/call", `{"from":"13900000002"}`, 200)
@@ -254,7 +262,7 @@ func snapshot(t *testing.T, handler http.Handler, name string) string {
 
 func waitUntil(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for !ok() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)

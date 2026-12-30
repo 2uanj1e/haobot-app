@@ -245,6 +245,7 @@ func TestReadISIMTriesAgain(t *testing.T) {
 		t.Fatalf("%+v, %v", id, err)
 	}
 	port.SetCard(qmitest.Card{})
+	isimPause = 3 * time.Second
 	start := time.Now()
 	if _, err := ReadISIM(ctxT(t), port); !errors.Is(err, qmi.ErrNoISIM) || time.Since(start) > isimPause {
 		t.Fatalf("no ISIM after %v: %v", time.Since(start), err)

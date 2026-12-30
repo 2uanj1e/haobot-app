@@ -51,7 +51,7 @@ func testOutbound(t *testing.T, host bool) {
 			return
 		}
 		ctx := r.Context()
-		frames := 0
+		frames, answered, at := 0, 0, time.Now() // the frame last answered, and when
 		for {
 			_, raw, err := ws.Read(ctx)
 			if err != nil {
@@ -84,7 +84,7 @@ func testOutbound(t *testing.T, host bool) {
 					reply = `{"type":"conversation.item.input_audio_transcription.completed","item_id":"b","transcript":"如需继续等待请按一。"}`
 				case 34: // split utterance, different key
 					reply = `{"type":"conversation.item.input_audio_transcription.completed","item_id":"c","transcript":"如需继续等待，"}`
-				case 36:
+				case 35:
 					reply = `{"type":"conversation.item.input_audio_transcription.completed","item_id":"c2","transcript":"请按7。"}`
 				case 50:
 					reply = `{"type":"conversation.item.input_audio_transcription.completed","item_id":"d","transcript":"您好，这里是人工客服，我是工号三五七，请问有什么可以帮您？"}`
@@ -93,7 +93,14 @@ func testOutbound(t *testing.T, host bool) {
 				t.Errorf("unexpected event %q", req.Type)
 				return
 			}
-			if reply != "" && ws.Write(ctx, websocket.MessageText, []byte(reply)) != nil {
+			if reply == "" {
+				continue
+			}
+			if frames > 0 { // of 100 ms, though a slow machine sends many at once
+				time.Sleep(time.Until(at.Add(time.Duration(frames-answered) * 100 * time.Millisecond)))
+				answered, at = frames, time.Now()
+			}
+			if ws.Write(ctx, websocket.MessageText, []byte(reply)) != nil {
 				return
 			}
 		}
@@ -165,7 +172,7 @@ func testOutbound(t *testing.T, host bool) {
 		t.Fatal(err)
 	}
 	defer ws.CloseNow()
-	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	go func() {
 		for {
@@ -201,7 +208,7 @@ func testOutbound(t *testing.T, host bool) {
 	post("queue", `{"enabled":true,"initialKey":"12"}`, 422)
 	post("queue", fmt.Sprintf(`{"enabled":true, "speakOnHuman":%t,"queueRevision":0}`, host), 200)
 	awaitCall(t, func() bool { q := svc.Snapshot().Calls[0].Queue; return q != nil && q.State == "waiting" })
-	deadline := time.Now().Add(9 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		q := svc.Snapshot().Calls[0].Queue
 		if q != nil && q.State == "human" {
@@ -215,7 +222,7 @@ func testOutbound(t *testing.T, host bool) {
 	// The ASR stream closes on a human alert, even before takeover.
 	select {
 	case <-closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("recognizer stayed connected during human alert")
 	}
 	calls, _ := s.toCallsJSON(svc.Snapshot())

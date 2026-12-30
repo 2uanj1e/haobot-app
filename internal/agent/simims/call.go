@@ -389,8 +389,10 @@ func (c *Core) logResponse(s *subscriber, res *sip.Response, reliable bool) {
 	c.mu.Unlock()
 }
 
+// timeout is how long a transaction may last, with some more for tests that
+// have T1 short and the machine slow.
 func timeout() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), 64*sip.T1)
+	return context.WithTimeout(context.Background(), max(64*sip.T1, 5*time.Second))
 }
 
 // inDialog sends a request in call's dialog to the UE.

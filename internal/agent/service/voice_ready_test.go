@@ -278,33 +278,35 @@ func TestDialWaitsForVoiceRecovery(t *testing.T) {
 }
 
 func TestDialWaitCanBeCanceled(t *testing.T) {
-	svc, fake := voiceReadyService(t, Options{VoiceRecovery: time.Minute})
-	dialWithAudio(t, svc, "10086")
-	hangupAndWait(t, svc)
+	synctest.Test(t, func(t *testing.T) {
+		svc, fake := voiceReadyService(t, Options{VoiceRecovery: time.Minute})
+		dialWithAudio(t, svc, "10086")
+		hangupAndWait(t, svc)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	timer := time.AfterFunc(100*time.Millisecond, cancel)
-	defer timer.Stop()
-	start := time.Now()
-	err := svc.Dial(ctx, "10010")
-	if elapsed := time.Since(start); elapsed >= time.Second {
-		t.Errorf("canceled dial returned after %s, want less than one second", elapsed)
-	}
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("second dial returned %v, want context.Canceled", err)
-	}
-	if fake.saw("ATD10010;") {
-		t.Error("canceled dial reached the modem")
-	}
-	const note = "模组的通话声音还没准备好，约 60 秒后自动拨出"
-	_, count, err := svc.store.ListEvents(t.Context(), store.EventFilter{Query: note}, 1, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
-		t.Errorf("found %d events containing %q, want 1", count, note)
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		timer := time.AfterFunc(100*time.Millisecond, cancel)
+		defer timer.Stop()
+		start := time.Now()
+		err := svc.Dial(ctx, "10010")
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Errorf("canceled dial returned after %s, want less than one second", elapsed)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("second dial returned %v, want context.Canceled", err)
+		}
+		if fake.saw("ATD10010;") {
+			t.Error("canceled dial reached the modem")
+		}
+		const note = "模组的通话声音还没准备好，约 60 秒后自动拨出"
+		_, count, err := svc.store.ListEvents(t.Context(), store.EventFilter{Query: note}, 1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Errorf("found %d events containing %q, want 1", count, note)
+		}
+	})
 }
 
 func TestDialAfterCallWithoutAudio(t *testing.T) {

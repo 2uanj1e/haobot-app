@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
@@ -144,52 +146,56 @@ func speak(p []byte, frame int, write func([]byte)) {
 	}
 }
 
-// speakOn repeats p until stop, for a test that a busy machine may hold up.
+// speakOn repeats p until stop.
 func speakOn(stop <-chan struct{}, p []byte, frame int, write func([]byte)) {
-	for {
+	tick := time.NewTicker(frameTime)
+	defer tick.Stop()
+	for i := 0; ; i = (i + frame) % len(p) {
 		select {
 		case <-stop:
 			return
-		default:
-			speak(p, frame, write)
+		case <-tick.C:
+			write(p[i : i+frame])
 		}
 	}
 }
 
 func TestListenersGetARateTheyKnow(t *testing.T) {
 	for _, rate := range callRates {
-		b := answered(t, rate)
-		type heard struct {
-			name  string
-			rate  int
-			voice []byte
-		}
-		done := make(chan heard, len(callRates))
-		for _, best := range callRates {
-			s := b.attach(best)
-			name, rate := fmt.Sprintf("%d Hz call, one that knows %d", b.rate, best), min(b.rate, best)
-			go func() {
-				var got []byte
-				for range 45 {
-					select {
-					case f := <-s.Frames():
-						if len(f) != pcm.FrameBytes(rate) {
-							t.Errorf("%s: a frame of %d bytes", name, len(f))
+		synctest.Test(t, func(t *testing.T) {
+			b := answered(t, rate)
+			type heard struct {
+				name  string
+				rate  int
+				voice []byte
+			}
+			done := make(chan heard, len(callRates))
+			for _, best := range callRates {
+				s := b.attach(best)
+				name, rate := fmt.Sprintf("%d Hz call, one that knows %d", b.rate, best), min(b.rate, best)
+				go func() {
+					var got []byte
+					for range 45 {
+						select {
+						case f := <-s.Frames():
+							if len(f) != pcm.FrameBytes(rate) {
+								t.Errorf("%s: a frame of %d bytes", name, len(f))
+							}
+							got = append(got, f...)
+						case <-time.After(2 * time.Second):
+							t.Errorf("%s: no more sound", name)
 						}
-						got = append(got, f...)
-					case <-time.After(2 * time.Second):
-						t.Errorf("%s: no more sound", name)
 					}
-				}
-				done <- heard{name, rate, got}
-			}()
-		}
-		speak(tones(rate), pcm.FrameBytes(rate), func(f []byte) { b.far.Write(f) })
-		for range callRates {
-			h := <-done
-			// Without the filter's start.
-			checkTones(t, h.name, h.voice[len(h.voice)/9:], h.rate, h.rate)
-		}
+					done <- heard{name, rate, got}
+				}()
+			}
+			speak(tones(rate), pcm.FrameBytes(rate), func(f []byte) { b.far.Write(f) })
+			for range callRates {
+				h := <-done
+				// Without the filter's start.
+				checkTones(t, h.name, h.voice[len(h.voice)/9:], h.rate, h.rate)
+			}
+		})
 	}
 }
 
@@ -201,30 +207,36 @@ func TestSpeakersAreConverted(t *testing.T) {
 					continue
 				}
 				name := fmt.Sprintf("%d Hz call, one that knows %d and speaks %d", rate, best, speaks)
-				b := answered(t, rate)
-				stop := make(chan struct{})
-				go speakOn(stop, make([]byte, 2*rate), pcm.FrameBytes(rate), func(f []byte) { b.far.Write(f) }) // the uplink follows it
-				s := b.attach(best)
-				go speakOn(stop, tones(speaks), pcm.FrameBytes(speaks), func(f []byte) { s.Write(f) })
-				var got []byte
-				for silent := 0; len(got) < 30*pcm.FrameBytes(rate); {
-					select {
-					case f := <-b.said:
-						if bytes.Equal(f, make([]byte, len(f))) {
-							if silent++; silent > 60 {
-								t.Fatalf("%s: nothing but silence", name)
+				synctest.Test(t, func(t *testing.T) {
+					b := answered(t, rate)
+					stop := make(chan struct{})
+					var speakers sync.WaitGroup
+					speakers.Go(func() { // the uplink follows it
+						speakOn(stop, make([]byte, 2*rate), pcm.FrameBytes(rate), func(f []byte) { b.far.Write(f) })
+					})
+					s := b.attach(best)
+					speakers.Go(func() { speakOn(stop, tones(speaks), pcm.FrameBytes(speaks), func(f []byte) { s.Write(f) }) })
+					var got []byte
+					for silent := 0; len(got) < 30*pcm.FrameBytes(rate); {
+						select {
+						case f := <-b.said:
+							if bytes.Equal(f, make([]byte, len(f))) {
+								if silent++; silent > 60 {
+									t.Fatalf("%s: nothing but silence", name)
+								}
+								got = nil // a gap: the tone starts over
+								continue
 							}
-							got = nil // a gap: the tone starts over
-							continue
+							got = append(got, f...)
+						case <-time.After(2 * time.Second):
+							t.Fatalf("%s: no sound", name)
 						}
-						got = append(got, f...)
-					case <-time.After(2 * time.Second):
-						t.Fatalf("%s: no sound", name)
 					}
-				}
-				close(stop)
-				checkTones(t, name, got[2*pcm.FrameBytes(rate):], rate, min(rate, speaks))
-				s.Close()
+					close(stop)
+					speakers.Wait()
+					checkTones(t, name, got[2*pcm.FrameBytes(rate):], rate, min(rate, speaks))
+					s.Close()
+				})
 			}
 		}
 	}
@@ -446,95 +458,99 @@ func TestAssistantTimesByRate(t *testing.T) {
 }
 
 func TestRecorder(t *testing.T) {
-	read := func(r *recorder) (rate int, x []int16) {
-		t.Helper()
-		var b bytes.Buffer
-		if err := r.writeWAV(&b); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		read := func(r *recorder) (rate int, x []int16) {
+			t.Helper()
+			var b bytes.Buffer
+			if err := r.writeWAV(&b); err != nil {
+				t.Fatal(err)
+			}
+			p := b.Bytes()
+			if n := int(binary.LittleEndian.Uint32(p[40:])); n != len(p)-44 || int(binary.LittleEndian.Uint32(p[4:])) != len(p)-8 {
+				t.Fatalf("the header says %d bytes, there are %d", n, len(p)-44)
+			}
+			if br := binary.LittleEndian.Uint32(p[28:]); br != 2*binary.LittleEndian.Uint32(p[24:]) {
+				t.Fatalf("%d bytes a second", br)
+			}
+			return int(binary.LittleEndian.Uint32(p[24:])), pcm.Decode(p[44:])
 		}
-		p := b.Bytes()
-		if n := int(binary.LittleEndian.Uint32(p[40:])); n != len(p)-44 || int(binary.LittleEndian.Uint32(p[4:])) != len(p)-8 {
-			t.Fatalf("the header says %d bytes, there are %d", n, len(p)-44)
-		}
-		if br := binary.LittleEndian.Uint32(p[28:]); br != 2*binary.LittleEndian.Uint32(p[24:]) {
-			t.Fatalf("%d bytes a second", br)
-		}
-		return int(binary.LittleEndian.Uint32(p[24:])), pcm.Decode(p[44:])
-	}
-	frame := func(rate int, v int16) []byte { return pcm.Encode(slices.Repeat([]int16{v}, rate/50)) }
-	for _, rate := range []int{pcm.Narrow, pcm.Wide} {
-		// The two sides add up, and stop at the loudest there is.
-		r := newRecorder(rate)
-		r.add(trackDown, frame(rate, 1000))
-		r.add(trackDown, frame(rate, 30000))
-		r.add(trackUp, frame(rate, -300))
-		r.add(trackUp, frame(rate, 30000))
-		got, x := read(r)
-		n := rate / 50
-		if want := append(slices.Repeat([]int16{700}, n), slices.Repeat([]int16{math.MaxInt16}, n)...); got != rate || !slices.Equal(x, want) {
-			t.Fatalf("%d Hz, %d samples: %d, %d", got, len(x), x[0], x[len(x)-1])
-		}
-		if r.length() != 40*time.Millisecond {
-			t.Fatalf("lasts %v", r.length())
-		}
+		frame := func(rate int, v int16) []byte { return pcm.Encode(slices.Repeat([]int16{v}, rate/50)) }
+		for _, rate := range []int{pcm.Narrow, pcm.Wide} {
+			// The two sides add up, and stop at the loudest there is.
+			r := newRecorder(rate)
+			r.add(trackDown, frame(rate, 1000))
+			r.add(trackDown, frame(rate, 30000))
+			r.add(trackUp, frame(rate, -300))
+			r.add(trackUp, frame(rate, 30000))
+			got, x := read(r)
+			n := rate / 50
+			if want := append(slices.Repeat([]int16{700}, n), slices.Repeat([]int16{math.MaxInt16}, n)...); got != rate || !slices.Equal(x, want) {
+				t.Fatalf("%d Hz, %d samples: %d, %d", got, len(x), x[0], x[len(x)-1])
+			}
+			if r.length() != 40*time.Millisecond {
+				t.Fatalf("lasts %v", r.length())
+			}
 
-		// One side was gone for 25 s: silence, over more than one chunk.
-		r = newRecorder(rate)
-		r.add(trackDown, frame(rate, 1000))
-		r.start = r.start.Add(-25 * time.Second)
-		r.add(trackDown, frame(rate, 2000))
-		if d := r.length(); d < 25*time.Second || d > 25*time.Second+200*time.Millisecond {
-			t.Fatalf("lasts %v", d)
-		}
-		_, x = read(r)
-		if x[0] != 1000 || x[len(x)-1] != 2000 || slices.ContainsFunc(x[n:len(x)-n], func(v int16) bool { return v != 0 }) {
-			t.Fatal("the gap is not silence")
-		}
-		// Half a sample from a client is nothing, not a place in the file.
-		was := r.length()
-		r.start = r.start.Add(-25 * time.Second)
-		r.add(trackUp, []byte{1})
-		if _, x = read(r); r.length() != was || len(x) != r.samples(was) {
-			t.Fatalf("lasts %v, was %v", r.length(), was)
-		}
+			// One side was gone for 25 s: silence, over more than one chunk.
+			r = newRecorder(rate)
+			r.add(trackDown, frame(rate, 1000))
+			r.start = r.start.Add(-25 * time.Second)
+			r.add(trackDown, frame(rate, 2000))
+			if d := r.length(); d < 25*time.Second || d > 25*time.Second+200*time.Millisecond {
+				t.Fatalf("lasts %v", d)
+			}
+			_, x = read(r)
+			if x[0] != 1000 || x[len(x)-1] != 2000 || slices.ContainsFunc(x[n:len(x)-n], func(v int16) bool { return v != 0 }) {
+				t.Fatal("the gap is not silence")
+			}
+			// Half a sample from a client is nothing, not a place in the file.
+			was := r.length()
+			r.start = r.start.Add(-25 * time.Second)
+			r.add(trackUp, []byte{1})
+			if _, x = read(r); r.length() != was || len(x) != r.samples(was) {
+				t.Fatalf("lasts %v, was %v", r.length(), was)
+			}
 
-		// After an hour it stops, however long the call goes on.
-		r = newRecorder(rate)
-		r.start = r.start.Add(-maxRecording + 5*time.Second)
-		r.add(trackUp, frame(rate, 3000))
-		kept := r.length()
-		r.start = r.start.Add(-time.Hour)
-		for range 3 {
-			r.add(trackUp, frame(rate, 4000))
-			r.add(trackDown, frame(rate, 4000))
+			// After an hour it stops, however long the call goes on.
+			r = newRecorder(rate)
+			r.start = r.start.Add(-maxRecording + 5*time.Second)
+			r.add(trackUp, frame(rate, 3000))
+			kept := r.length()
+			r.start = r.start.Add(-time.Hour)
+			for range 3 {
+				r.add(trackUp, frame(rate, 4000))
+				r.add(trackDown, frame(rate, 4000))
+			}
+			if _, x = read(r); r.length() != kept || kept > maxRecording || len(x) == 0 || x[len(x)-1] != 3000 {
+				t.Fatalf("lasts %v after %v, %d samples", r.length(), kept, len(x))
+			}
 		}
-		if _, x = read(r); r.length() != kept || kept > maxRecording || len(x) == 0 || x[len(x)-1] != 3000 {
-			t.Fatalf("lasts %v after %v, %d samples", r.length(), kept, len(x))
-		}
-	}
+	})
 }
 
 // A call at 48 kHz is recorded at 16, each side through a filter of its own.
 func TestRecorderOfAFullRateCall(t *testing.T) {
-	r := newRecorder(pcm.Full)
-	down, up := tones(pcm.Full), sound(pcm.Full, 50, 1500, -20)
-	n := pcm.FrameBytes(pcm.Full)
-	for i := 0; i < len(down); i += n {
-		r.add(trackDown, down[i:i+n])
-		r.add(trackUp, up[i:i+n])
-	}
-	if r.rate != pcm.Wide || r.length() != time.Second {
-		t.Fatalf("%v at %d Hz", r.length(), r.rate)
-	}
-	var b bytes.Buffer
-	if err := r.writeWAV(&b); err != nil {
-		t.Fatal(err)
-	}
-	p := b.Bytes()[44:]
-	checkTones(t, "recording", p[len(p)/10:], pcm.Wide, pcm.Wide)
-	if l := level(p[len(p)/10:], 1500, pcm.Wide); l < 4400 || l > 4900 {
-		t.Errorf("our side at %.0f", l)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRecorder(pcm.Full)
+		down, up := tones(pcm.Full), sound(pcm.Full, 50, 1500, -20)
+		n := pcm.FrameBytes(pcm.Full)
+		for i := 0; i < len(down); i += n {
+			r.add(trackDown, down[i:i+n])
+			r.add(trackUp, up[i:i+n])
+		}
+		if r.rate != pcm.Wide || r.length() != time.Second {
+			t.Fatalf("%v at %d Hz", r.length(), r.rate)
+		}
+		var b bytes.Buffer
+		if err := r.writeWAV(&b); err != nil {
+			t.Fatal(err)
+		}
+		p := b.Bytes()[44:]
+		checkTones(t, "recording", p[len(p)/10:], pcm.Wide, pcm.Wide)
+		if l := level(p[len(p)/10:], 1500, pcm.Wide); l < 4400 || l > 4900 {
+			t.Errorf("our side at %.0f", l)
+		}
+	})
 }
 
 func TestRecorderLeavesNoHalfFile(t *testing.T) {

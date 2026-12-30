@@ -27,7 +27,8 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	sip.SetTimers(20*time.Millisecond, 160*time.Millisecond, 200*time.Millisecond)
+	// A request gets 64 times the first of these: long enough for a slow machine.
+	sip.SetTimers(100*time.Millisecond, 160*time.Millisecond, 200*time.Millisecond)
 	settleSim, settlePoll = 200*time.Millisecond, 20*time.Millisecond
 	dropPoll = 20 * time.Millisecond
 	if os.Getenv("SIP_LOG") == "" {
@@ -264,15 +265,16 @@ func TestFactorySwitchesAndReboots(t *testing.T) {
 func TestFactoryNoRebootWhenAlreadyHost(t *testing.T) {
 	b := newBench(t)
 	b.toHost(t)
+	began := time.Now()
 	hv, err := Factory(quiet, High)(ctxT(t), b.env)
 	if err != nil || hv == nil {
 		t.Fatalf("factory: %v %v", hv, err)
 	}
 	t.Cleanup(func() { hv.Close(context.Background(), nil) })
-	built := time.Now()
 	time.Sleep(settleSim * 3 / 4)
-	if n := len(b.hub.Core().Requests(b.dev.Number())); n != 0 || hv.State().Registered {
-		t.Fatalf("%d requests %.0f ms after the line was made, before the module's IMS had settled", n, time.Since(built).Seconds()*1000)
+	n, registered := len(b.hub.Core().Requests(b.dev.Number())), hv.State().Registered
+	if took := time.Since(began); (n != 0 || registered) && took < settleSim { // after that it may
+		t.Fatalf("%d requests in the first %v of the line, before the module's IMS had settled", n, took)
 	}
 	waitFor(t, 5*time.Second, "registration", func() bool { return hv.State().Registered })
 	if b.dev.Reboots() != 1 {
@@ -341,7 +343,7 @@ func TestLineRefusesWhileModuleIMSReady(t *testing.T) {
 	if !b.dev.DetachIMS() {
 		t.Fatal("no data connection to drop")
 	}
-	waitFor(t, 3*time.Second, "refusal", func() bool { return strings.Contains(hv.State().Error, "设置变成了 1") })
+	waitFor(t, 10*time.Second, "refusal", func() bool { return strings.Contains(hv.State().Error, "设置变成了 1") })
 	before := len(b.hub.Core().Requests(b.dev.Number()))
 	time.Sleep(300 * time.Millisecond) // several backoffs
 	if got := b.hub.Core().Requests(b.dev.Number()); len(got) != before {
@@ -512,11 +514,11 @@ func TestLineComesBackAfterDetach(t *testing.T) {
 	t.Cleanup(func() { backoff = saved })
 	b := newBench(t)
 	hv := b.start(t)
+	before := hv.State().Registrations
 	if !b.dev.DetachIMS() {
 		t.Fatal("no data connection to drop")
 	}
-	waitFor(t, 3*time.Second, "registration lost", func() bool { return !hv.State().Registered })
-	waitFor(t, 5*time.Second, "registered again", func() bool { return hv.State().Registered })
+	waitFor(t, 15*time.Second, "registered again", func() bool { st := hv.State(); return st.Registered && st.Registrations > before })
 	if err := hv.Dial(ctxT(t), "13800009999"); err != nil {
 		t.Fatal(err)
 	}

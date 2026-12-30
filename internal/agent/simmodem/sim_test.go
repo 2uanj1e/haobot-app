@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
@@ -27,7 +28,7 @@ func TestATDialogue(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		timer := time.AfterFunc(5*time.Second, func() { port.Close() })
+		timer := time.AfterFunc(20*time.Second, func() { port.Close() })
 		t.Cleanup(func() { timer.Stop(); port.Close() })
 		return port, bufio.NewReader(port)
 	}
@@ -115,63 +116,66 @@ func TestATDialogue(t *testing.T) {
 // A module whose own VoLTE is off takes the message and then answers nothing,
 // on a port opened afresh neither, as a real one did.
 func TestSendHangsWithoutIMS(t *testing.T) {
-	hub := simmodem.NewHub(1)
-	dev := hub.Device("sim0")
-	var port io.ReadWriteCloser
-	var got chan string
-	open := func() {
-		t.Helper()
-		p, err := hub.Open("sim0")
+	// In a bubble 300 ms without an answer pass only when nobody is at one.
+	synctest.Test(t, func(t *testing.T) {
+		hub := simmodem.NewHub(1)
+		dev := hub.Device("sim0")
+		var port io.ReadWriteCloser
+		var got chan string
+		open := func() {
+			t.Helper()
+			p, err := hub.Open("sim0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			port, got = p, make(chan string, 64)
+			go func(got chan<- string) {
+				for r := bufio.NewReader(p); ; {
+					s, err := r.ReadString('\n')
+					if err != nil {
+						close(got)
+						return
+					}
+					got <- strings.TrimSpace(s)
+				}
+			}(got)
+		}
+		answers := func(cmd string) bool {
+			t.Helper()
+			if _, err := io.WriteString(port, cmd); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				select {
+				case s := <-got:
+					if s == "OK" {
+						return true
+					}
+				case <-time.After(300 * time.Millisecond):
+					return false
+				}
+			}
+		}
+		open()
+		pdus, err := modem.EncodeSubmit("13900000002", "你好")
 		if err != nil {
 			t.Fatal(err)
 		}
-		port, got = p, make(chan string, 64)
-		go func(got chan<- string) {
-			for r := bufio.NewReader(p); ; {
-				s, err := r.ReadString('\n')
-				if err != nil {
-					close(got)
-					return
-				}
-				got <- strings.TrimSpace(s)
-			}
-		}(got)
-	}
-	answers := func(cmd string) bool {
-		t.Helper()
-		if _, err := io.WriteString(port, cmd); err != nil {
-			t.Fatal(err)
+		send := fmt.Sprintf("AT+CMGS=%d\r%s\x1a", pdus[0].Length, pdus[0].Hex)
+		if !answers(send) || !answers(`AT+QCFG="ims",2`+"\r") || dev.Hung() {
+			t.Fatal("no answer before the hang")
 		}
-		for {
-			select {
-			case s := <-got:
-				if s == "OK" {
-					return true
-				}
-			case <-time.After(300 * time.Millisecond):
-				return false
-			}
+		if answers(send) || !dev.Hung() || answers("AT\r") {
+			t.Error("it still answers")
 		}
-	}
-	open()
-	pdus, err := modem.EncodeSubmit("13900000002", "你好")
-	if err != nil {
-		t.Fatal(err)
-	}
-	send := fmt.Sprintf("AT+CMGS=%d\r%s\x1a", pdus[0].Length, pdus[0].Hex)
-	if !answers(send) || !answers(`AT+QCFG="ims",2`+"\r") || dev.Hung() {
-		t.Fatal("no answer before the hang")
-	}
-	if answers(send) || !dev.Hung() || answers("AT\r") {
-		t.Error("it still answers")
-	}
-	port.Close()
-	open()
-	defer port.Close()
-	if answers("AT\r") {
-		t.Error("it answers again")
-	}
-	if n := len(dev.Sent()); n != 1 {
-		t.Errorf("%d messages sent, want the first", n)
-	}
+		port.Close()
+		open()
+		defer port.Close()
+		if answers("AT\r") {
+			t.Error("it answers again")
+		}
+		if n := len(dev.Sent()); n != 1 {
+			t.Errorf("%d messages sent, want the first", n)
+		}
+	})
 }

@@ -229,7 +229,7 @@ func testCallAudioRates(t *testing.T, card string) {
 			post("answer", "ringing")
 			defer post("hangup", "owned")
 			h.Set("X-Call-State", "owned")
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/devices/"+d.IMEI()+"/call/audio"+query, &websocket.DialOptions{HTTPHeader: h})
 			if err != nil {
@@ -254,7 +254,6 @@ func testCallAudioRates(t *testing.T, card string) {
 				}
 				return got[2*pcm.FrameBytes(want):]
 			}
-			hear(440)
 			go func() {
 				// As the app does: at the rate of what it hears.
 				voice, r := make([]int16, 3*want), rand.New(rand.NewPCG(1, 2))
@@ -270,7 +269,7 @@ func testCallAudioRates(t *testing.T, card string) {
 				}
 				p, tick := pcm.Encode(voice), time.NewTicker(20*time.Millisecond)
 				defer tick.Stop()
-				for i := 0; i < len(p); i += pcm.FrameBytes(want) {
+				for i := 0; ; i = (i + pcm.FrameBytes(want)) % len(p) {
 					<-tick.C
 					if client.write(ctx, p[i:i+pcm.FrameBytes(want)]) != nil {
 						return

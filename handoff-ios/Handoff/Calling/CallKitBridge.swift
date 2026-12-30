@@ -66,6 +66,9 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
     private var expiry: Task<Void, Never>?
     private var expiryDate: Date?
     private var background = UIBackgroundTaskIdentifier.invalid
+    /// Calls whose name on the system's screen carries a text, with the name
+    /// alone: the text is for the ringing screen, the call goes on without it.
+    private var texted: [UUID: CXCallUpdate] = [:]
     /// The ringtone a push asked for, while its call is being reported.
     private var pushedSound: String?
     /// Focus or a block list kept the system from ringing the last call: the app doesn't ring it either.
@@ -127,7 +130,10 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
 
     /// The pairing changed: nothing it showed on the system can go on.
     func detach() {
-        for id in ringing { provider.reportCall(with: id, endedAt: Date(), reason: .failed) }
+        for id in ringing {
+            dropText(id)
+            provider.reportCall(with: id, endedAt: Date(), reason: .failed)
+        }
         ringing.removeAll()
         for id in Array(calls.keys) { end(id, reason: .failed) }
         dropPending()
@@ -179,10 +185,10 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         apply(commands)
     }
 
-    private func update(number: String, name: String) -> CXCallUpdate {
+    private func update(number: String, name: String, text: String? = nil) -> CXCallUpdate {
         let update = CXCallUpdate()
         if !number.isEmpty { update.remoteHandle = CXHandle(type: .phoneNumber, value: number) }
-        update.localizedCallerName = number.isEmpty ? name : names.name(number, server: name)
+        update.localizedCallerName = systemCallerName(number.isEmpty ? name : names.name(number, server: name), text: text)
         update.hasVideo = false
         update.supportsDTMF = true
         update.supportsHolding = true
@@ -191,16 +197,21 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         return update
     }
 
+    private func dropText(_ id: UUID) {
+        if let plain = texted.removeValue(forKey: id) { provider.reportCall(with: id, updated: plain) }
+    }
+
     private func observerSummary() -> String {
         let obs = controller.callObserver.calls
         let items = obs.map { "o:\($0.isOutgoing ? 1 : 0)/c:\($0.hasConnected ? 1 : 0)/h:\($0.isOnHold ? 1 : 0)/e:\($0.hasEnded ? 1 : 0)" }
         return "count=\(obs.count)[\(items.joined(separator: ","))]"
     }
 
-    private func report(_ id: UUID, number: String, name: String, again: Bool = false) {
+    private func report(_ id: UUID, number: String, name: String, text: String? = nil, again: Bool = false) {
         if !again {
             useRingtone(pushedSound)
             ringing.insert(id)
+            if text != nil { texted[id] = update(number: number, name: name) }
             refusedQuietly = false
         }
         trace("report incoming id=\(shortID(id)) again=\(again) calls=\(calls.count) ringing=\(ringing.count) observer=\(observerSummary())")
@@ -212,7 +223,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
                               code: CXErrorCodeIncomingCallError.Code.unknown.rawValue)
         Task { @MainActor [weak self] in self?.reported(id, failure: failure, again: again) }
         #else
-        provider.reportNewIncomingCall(with: id, update: update(number: number, name: name)) { [weak self] error in
+        provider.reportNewIncomingCall(with: id, update: update(number: number, name: name, text: text)) { [weak self] error in
             let failure = error as NSError?
             Task { @MainActor in self?.reported(id, failure: failure, again: again) }
         }
@@ -229,6 +240,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         guard !again, code != .callUUIDAlreadyExists else { return }
         trace("incoming refused id=\(shortID(id)) domain=\(failure.domain) code=\(failure.code)", error: true)
         guard ringing.remove(id) != nil else { return }
+        texted[id] = nil
         refusedQuietly = code == .filteredByDoNotDisturb || code == .filteredByBlockList
         dropPending(id)
         center?.systemCalls.reportFailed(id)
@@ -365,6 +377,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
 
     private func answerRefused(_ id: UUID) {
         guard ringing.remove(id) != nil else { return }
+        dropText(id)
         provider.reportCall(with: id, endedAt: Date(), reason: .failed)
         center?.systemCalls.reportFailed(id)
         settle()
@@ -385,6 +398,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
             return
         }
         ringing.remove(id)
+        dropText(id)
         let microphone = host?.microphoneAllowed == true
         do {
             guard microphone else { throw APIError.rejected("没有麦克风权限") }
@@ -583,10 +597,13 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         }
         for command in rest {
             switch command {
-            case let .incoming(id, number, name):
-                report(id, number: number, name: name)
-            case let .update(id, number, name):
-                provider.reportCall(with: id, updated: update(number: number, name: name))
+            case let .incoming(id, number, name, text):
+                report(id, number: number, name: name, text: text)
+            case let .update(id, number, name, text):
+                // Some versions of iOS leave a ringing call's name as it was first
+                // reported. The app's own page shows the text all the same.
+                texted[id] = text == nil ? nil : update(number: number, name: name)
+                provider.reportCall(with: id, updated: update(number: number, name: name, text: text))
             case let .answer(id):
                 requestAnswer(id)
             case let .start(id, number, name, _):
@@ -628,6 +645,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
                 }
                 dropPending(id)
                 if ringing.remove(id) != nil {
+                    dropText(id)
                     provider.reportCall(with: id, endedAt: Date(), reason: ended)
                 } else {
                     end(id, reason: ended)
@@ -694,6 +712,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         trace("providerDidReset calls=\(calls.count) ringing=\(ringing.count) pending=\(pending.count)")
         let lost = ringing
         ringing.removeAll()
+        texted.removeAll()
         for id in lost { center?.systemCalls.reportFailed(id) }
         for (id, action) in pending where action == .answer { center?.systemCalls.reportFailed(id) }
         dropPending()
@@ -760,6 +779,7 @@ final class CallKitBridge: NSObject, @preconcurrency CXProviderDelegate {
         trace("perform end id=\(shortID(id)) calls=\(calls.count) ringing=\(ringing.count) isRinging=\(ringing.contains(id)) observer=\(observerSummary())")
         if ringing.remove(id) != nil {
             // Declined on the system's screen. Home hands it to the AI or hangs up.
+            dropText(id)
             action.fulfill()
             if center?.systemCalls.systemDeclined(id) == true { wait(id, .decline) } else { settle() }
             return

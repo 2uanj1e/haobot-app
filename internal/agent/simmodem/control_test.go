@@ -103,6 +103,11 @@ func TestControlAPI(t *testing.T) {
 	if got := hub.Device("sim1").Stored(); got != 1 {
 		t.Fatalf("sim1 stored = %d, want 1", got)
 	}
+	post("sim1/flash", `{"from":"10690000","text":"快递到楼下了"}`, 200)
+	if got := hub.Device("sim1").Stored(); got != 2 {
+		t.Fatalf("sim1 stored = %d, want 2", got)
+	}
+	post("sim0/flash", `{"from":"10690000"}`, 400)
 	post("sim0/call", `{"from":"13900000002"}`, 200)
 	post("sim0/call", `{"from":"13900000002"}`, 409)
 	post("sim0/answer", "", 409)
@@ -118,7 +123,7 @@ func TestControlAPI(t *testing.T) {
 	requireOK(t, json.Unmarshal(controlRequest(t, handler, "GET", "/devices", "", 200), &got))
 	requireOK(t, json.Unmarshal([]byte(`[
 		{"name":"sim0","imei":"866000000001001","number":"13800001001","call":"ringing","stored":0,"sent":[]},
-		{"name":"sim1","imei":"866000000001002","number":"13800001002","call":"","stored":1,"sent":[]}
+		{"name":"sim1","imei":"866000000001002","number":"13800001002","call":"","stored":2,"sent":[]}
 	]`), &want))
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("devices = %+v, want %+v", got, want)

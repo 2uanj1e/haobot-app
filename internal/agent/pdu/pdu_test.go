@@ -109,3 +109,27 @@ func TestDecodeBrokenUCS2(t *testing.T) {
 		t.Fatalf("Decode = %q, %v", seg.Text, err)
 	}
 }
+
+// TestDecodeFlash: only a readable class 0 text is one, in any of the codings
+// that carry a class (3GPP TS 23.038 4).
+func TestDecodeFlash(t *testing.T) {
+	const head, scts = "00040B911346610089F600", "62012190030023"
+	for _, tc := range []struct {
+		dcs   string
+		flash bool
+	}{
+		{"00", false}, {"08", false}, {"10", true}, {"18", true}, {"F0", true},
+		{"11", false}, {"12", false}, {"19", false}, {"F1", false}, {"14", false}, {"F4", false},
+	} {
+		body := "0231D9" // two octets or characters, whichever it is
+		if tc.dcs == "18" || tc.dcs == "19" || tc.dcs == "08" {
+			body = "026D4B"
+		}
+		seg, err := Decode(head + tc.dcs + scts + body)
+		if err != nil {
+			t.Errorf("DCS %s: %v", tc.dcs, err)
+		} else if seg.Flash != tc.flash {
+			t.Errorf("DCS %s: flash %v, want %v", tc.dcs, seg.Flash, tc.flash)
+		}
+	}
+}

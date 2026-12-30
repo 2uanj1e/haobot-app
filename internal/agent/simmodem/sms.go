@@ -53,12 +53,19 @@ func (d *Device) Sent() []SentSMS {
 func (d *Device) ReceiveSMS(from, text string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.receiveLocked(from, text)
+	return d.receiveLocked(from, text, false)
+}
+
+// ReceiveFlash is ReceiveSMS for a class 0 SMS (闪信).
+func (d *Device) ReceiveFlash(from, text string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.receiveLocked(from, text, true)
 }
 
 // segments encodes a message to the device as SMS-DELIVER TPDUs, one per
-// part; d.mu is held.
-func (d *Device) segments(from, text string) ([][]byte, error) {
+// part, of class 0 when flash is set; d.mu is held.
+func (d *Device) segments(from, text string, flash bool) ([][]byte, error) {
 	if text == "" {
 		return nil, errors.New("短信内容不能为空")
 	}
@@ -70,6 +77,11 @@ func (d *Device) segments(from, text string) ([][]byte, error) {
 	now := time.Now().In(smsZone)
 	for _, part := range parts {
 		part.SCTS.Time = now
+		if flash {
+			if part.DCS, err = part.DCS.WithClass(tpdu.MClass0); err != nil {
+				return nil, err
+			}
+		}
 		if !strings.HasPrefix(from, "+") {
 			part.OA.SetTypeOfNumber(tpdu.TonUnknown)
 		}
@@ -87,9 +99,9 @@ var smsCentre = []byte{0x91, 0x68, 0x31, 0x08, 0x00, 0x00, 0x00, 0xf0}
 
 // receiveByIMS has the core send a message to the host, as an operator does
 // once the host has registered: the module sees nothing of it.
-func (d *Device) receiveByIMS(core *simims.Core, from, text string) error {
+func (d *Device) receiveByIMS(core *simims.Core, from, text string, flash bool) error {
 	d.mu.Lock()
-	parts, err := d.segments(from, text)
+	parts, err := d.segments(from, text, flash)
 	d.mu.Unlock()
 	if err != nil {
 		return err
@@ -106,9 +118,9 @@ func (d *Device) receiveByIMS(core *simims.Core, from, text string) error {
 	return nil
 }
 
-func (d *Device) receiveLocked(from, text string) error {
+func (d *Device) receiveLocked(from, text string, flash bool) error {
 	// Prepare all PDUs before publishing any part of the message.
-	parts, err := d.segments(from, text)
+	parts, err := d.segments(from, text, flash)
 	if err != nil {
 		return err
 	}
@@ -194,7 +206,7 @@ func (d *Device) submit(raw []byte, toSelf func(from, text string) error) (byte,
 // submitByIMS takes a message the host sent through the core.
 func (d *Device) submitByIMS(core *simims.Core, raw []byte) error {
 	_, err := d.submit(raw, func(from, text string) error {
-		go d.receiveByIMS(core, from, text)
+		go d.receiveByIMS(core, from, text, false)
 		return nil
 	})
 	return err

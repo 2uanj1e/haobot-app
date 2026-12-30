@@ -215,6 +215,8 @@ export interface LiveCall extends Named, CallSound {
   silent: boolean;
   onPhone?: boolean; // an iPhone has this call, so the page only shows it
   unowned?: boolean; // its caller hears nobody: the assistant lost it
+  // Class 0 SMS (闪信) that came with the call; from is set when somebody else sent it.
+  flash?: { text: string; from?: string; name?: string }[];
   id: number;
   incoming: boolean;
   state: "active" | "held" | "dialing" | "alerting" | "incoming" | "waiting" | "answering";

@@ -1,5 +1,5 @@
 import Foundation
-import HandoffKit
+@testable import HandoffKit
 import Testing
 
 @MainActor private final class SilentAudio: CallAudio {
@@ -136,10 +136,11 @@ import Testing
     private static let start = Date(timeIntervalSince1970: 1_797_732_000)
 
     private func live(record: Int = 42, state: String = "incoming", name: String = "张师傅",
-                      startedAt: Date = start) throws -> LiveCall {
+                      startedAt: Date = start, texts: [String] = []) throws -> LiveCall {
         let card: Card = try API.decode(Data("""
         {"id":"c1","calls":[{"id":1,"recordId":\(record),"state":"\(state)","incoming":true,"name":"\(name)",
-         "number":"13800001001","startedAt":"\(startedAt.formatted(.iso8601))"}]}
+         "number":"13800001001","startedAt":"\(startedAt.formatted(.iso8601))",
+         "flash":[\(texts.map { "{\"text\":\"\($0)\"}" }.joined(separator: ","))]}]}
         """.utf8))
         return card.calls[0]
     }
@@ -149,10 +150,12 @@ import Testing
         .ringing(cardID: "c1", call: try live(record: record, name: name), aiAt: aiAt, silent: silent)
     }
 
-    private func push(record: Int = 42, name: String = "张师傅", until: Date = start.addingTimeInterval(20)) throws -> PushedCall {
+    private func push(record: Int = 42, name: String = "张师傅", until: Date = start.addingTimeInterval(20),
+                      text: String? = nil) throws -> PushedCall {
+        let extra = try text.map { ",\"text\":" + String(decoding: try JSONEncoder().encode($0), as: UTF8.self) } ?? ""
         let json = """
         {"v":1,"t":"ring","card":"c1","cardName":"主号","record":\(record),"number":"13800001001","name":"\(name)",
-         "startedAt":"\(Self.start.formatted(.iso8601))","until":"\(until.formatted(.iso8601))","sound":""}
+         "startedAt":"\(Self.start.formatted(.iso8601))","until":"\(until.formatted(.iso8601))","sound":""\(extra)}
         """
         return .call(try JSONDecoder().decode(IncomingPush.self, from: Data(json.utf8)))
     }
@@ -161,7 +164,7 @@ import Testing
     private var reported: [SystemCallCommand] { [.incoming(id, number: "13800001001", name: "张师傅")] }
 
     private func incomingID(_ commands: [SystemCallCommand]) throws -> UUID {
-        guard case let .incoming(id, _, _) = commands.first else { throw Missing() }
+        guard case let .incoming(id, _, _, _) = commands.first else { throw Missing() }
         return id
     }
     private struct Missing: Error {}
@@ -186,6 +189,70 @@ import Testing
         let other = SystemCalls()
         let commands = other.update(try ringing(name: "  "))
         #expect(commands == [.incoming(id, number: "13800001001", name: phoneText("13800001001"))])
+    }
+
+    /// The text that came with a call goes to the system with it, and again only when it changed.
+    @Test func textWithCall() throws {
+        let long = String(repeating: "快递 ", count: 100)
+        func incoming(_ text: String?) -> [SystemCallCommand] { [.incoming(id, number: "13800001001", name: "张师傅", text: text)] }
+        func update(_ text: String?) -> [SystemCallCommand] { [.update(id, number: "13800001001", name: "张师傅", text: text)] }
+        func ringing(_ texts: String...) throws -> CallCenter.Phase {
+            .ringing(cardID: "c1", call: try live(texts: texts), aiAt: nil, silent: false)
+        }
+
+        let pushed = SystemCalls()
+        #expect(pushed.pushed(try push(text: "到楼下了"), now: Self.start) == incoming("到楼下了"))
+        #expect(pushed.update(try ringing("到楼下了")).isEmpty)
+        #expect(pushed.update(try ringing()).isEmpty)
+        #expect(pushed.update(try ringing("到楼下了", "请接一下")) == update("到楼下了 请接一下"))
+        #expect(pushed.systemAnswered(id))
+        #expect(pushed.update(.active(cardID: "c1", call: try live(state: "active", texts: ["到楼下了", "请接一下", "第三条"]))).isEmpty)
+
+        // The push has less of a long one than the status.
+        let cut = SystemCalls()
+        guard case let .incoming(_, _, _, text) = cut.pushed(try push(text: String(long.prefix(200)) + "…"), now: Self.start).first else {
+            throw Missing()
+        }
+        #expect(text?.count == 81)
+        #expect(cut.update(try ringing(long)).isEmpty)
+
+        let late = SystemCalls()
+        #expect(late.update(try self.ringing()) == reported)
+        #expect(late.pushed(try push(text: "\n "), now: Self.start).isEmpty)
+        #expect(late.update(try ringing("请接一下")) == update("请接一下"))
+        #expect(late.systemDeclined(id))
+        #expect(late.update(try ringing("请接一下", "再打来")).isEmpty)
+    }
+
+    /// The system's screen shows on a locked phone: never with a code.
+    @Test func codeHiddenOnCallScreen() throws {
+        let card: Card = try API.decode(Data("""
+        {"id":"c1","calls":[{"id":1,"recordId":42,"state":"incoming","incoming":true,"number":"13800001001","name":"张师傅",
+         "flash":[{"text":"验证码 384921，稍后来电","code":"384921","from":"10690000"}]}]}
+        """.utf8))
+        let system = SystemCalls()
+        _ = system.pushed(try push(text: "验证码 ••••••，稍后来电"), now: Self.start)
+        #expect(system.update(.ringing(cardID: "c1", call: card.calls[0], aiAt: nil, silent: false)).isEmpty)
+        #expect(SystemCalls().update(.ringing(cardID: "c1", call: card.calls[0], aiAt: nil, silent: false)) ==
+                [.incoming(id, number: "13800001001", name: "张师傅", text: "验证码 ••••••，稍后来电")])
+    }
+
+    @Test func callerNameWithText() {
+        #expect(systemCallerName("张师傅", text: nil) == "张师傅")
+        #expect(systemCallerName("张师傅", text: "到楼下了") == "张师傅 · 短信：到楼下了")
+        #expect(callScreenText(" 一\n\n二  三 ") == "一 二 三")
+        #expect(callScreenText(" \n") == nil)
+        #expect(callScreenText(nil) == nil)
+        #expect(callScreenText(String(repeating: "字", count: 80))?.count == 80)
+    }
+
+    @Test func noticeAlreadyOnCallPage() throws {
+        let call = try live(texts: ["快递到楼下了"])
+        #expect(call.shows("快递到楼下了"))
+        #expect(call.shows("快递到楼下了\n（短信不完整，部分分段没有收到）"))
+        #expect(!call.shows("快递到楼下了，请下来取"))
+        #expect(!call.shows("别的短信"))
+        #expect(!(try live()).shows("快递到楼下了"))
     }
 
     @Test func silentNotReported() throws {

@@ -47,6 +47,8 @@ type CallEvent struct {
 	// AnswerAt is when the assistant picks up a ringing call; zero when it
 	// will not. Set on ringing events only.
 	AnswerAt time.Time
+	// Flash is the class 0 SMS that came just before a ringing call.
+	Flash []FlashText
 }
 
 // callEvent passes the current record of a call to Options.OnCall.
@@ -55,10 +57,10 @@ func (s *Service) callEvent(ctx context.Context, kind string, id int64) {
 	if kind == CallEventRinging {
 		answerAt = s.Snapshot().Assistant.AnswerAt
 	}
-	s.callEventAt(ctx, kind, id, answerAt)
+	s.callEventAt(ctx, kind, id, answerAt, nil)
 }
 
-func (s *Service) callEventAt(ctx context.Context, kind string, id int64, answerAt time.Time) {
+func (s *Service) callEventAt(ctx context.Context, kind string, id int64, answerAt time.Time, flash []FlashText) {
 	if s.opts.OnCall == nil || id == 0 {
 		return
 	}
@@ -69,7 +71,7 @@ func (s *Service) callEventAt(ctx context.Context, kind string, id int64, answer
 	snap := s.Snapshot()
 	e := CallEvent{Kind: kind, Record: rec, DeviceName: snap.Device.Name}
 	if kind == CallEventRinging {
-		e.AnswerAt = answerAt
+		e.AnswerAt, e.Flash = answerAt, flash
 	}
 	s.opts.OnCall(e)
 }
@@ -95,6 +97,7 @@ type CallInfo struct {
 	RecordID              int64
 	Codec                 string // handoff: see keepSound
 	Rate                  int
+	Flash                 []FlashText // handoff: class 0 SMS that came with it, see flash.go
 }
 
 // AudioState tells the UI whether call audio reaches the browser.
@@ -186,6 +189,10 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		}
 		s.store.EndCall(ctx, t.info.RecordID, status, now)
 		s.stopQueue(t)
+		if !t.identified { // handoff: over before its number came; its SMS go with it, see flash.go
+			t.identified = true
+			s.matchFlashes(now)
+		}
 		delete(cs.tracked, id)
 		s.audioMu.Lock()
 		onThisCall := s.audio != nil && s.audio.generation == t.info.Generation
@@ -215,6 +222,9 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 	}
 	if hadCall && len(cs.tracked) == 0 {
 		s.stopAudio(ctx, m)
+		if s.host == nil {
+			s.moduleCallsEnded(now) // handoff: see flash.go
+		}
 	}
 	for _, c := range calls {
 		t := cs.tracked[c.ID]
@@ -262,6 +272,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 
 	gap := s.redialGap(ctx, now)
 	s.dropPending(now)
+	s.matchFlashes(now) // handoff: see flash.go
 	active := false
 	var forAI *trackedCall
 	infos := make([]CallInfo, 0, len(cs.tracked))
@@ -271,6 +282,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		}
 		s.checkQueue(t)
 		s.checkAssistant(ctx, t)
+		t.info.Flash = s.flashesOf(t.info.Generation)
 		t.info.PickingUp = t.pickup && t.info.AnsweredAt.IsZero()
 		t.info.Unowned = !t.byAI && !t.info.AnsweredAt.IsZero() && t.info.Owner.Phone == 0 && t.info.Owner.Stream == ""
 		infos = append(infos, t.info)

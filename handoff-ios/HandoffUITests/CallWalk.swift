@@ -664,6 +664,33 @@ nonisolated final class CallWalk: WalkCase {
         try musicOffer(live: true)
     }
 
+    // A class 0 SMS (闪信) says what a call is about: before it, or while it rings.
+    func test20TextWithCall() throws {
+        // The module's SMS are read a little later, and not during a call.
+        try XCTSkipUnless(environment("HOST_VOICE") == "1", "Requires HOST_VOICE=1")
+        try prepare()
+        try modem("flash", card: modemName, ["from": "10690000", "text": "快递员在楼下，请接一下电话"])
+        try incoming()
+        let texts = app.descendants(matching: .any).matching(identifier: "call.text")
+        try see(texts.firstMatch, "the text from before the call")
+        XCTAssertTrue(texts.firstMatch.label.contains("快递员在楼下，请接一下电话"))
+        XCTAssertTrue(texts.firstMatch.label.contains("短信来自"))
+        try modem("flash", card: modemName, ["from": "+8613900000003", "text": "我是张师傅，东西有点大，麻烦开一下单元门"])
+        try wait("The text sent while ringing did not appear.") { texts.count == 2 }
+        XCTAssertTrue(texts.element(boundBy: 1).label.contains("对方发来的短信"))
+        // Neither covers the buttons nor pops up over the page.
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertTrue(visible(button("接听")))
+        try shot("text-ringing-" + variant)
+        try tap("接听")
+        try activeCall()
+        XCTAssertEqual(texts.count, 2)
+        try shot("text-active-" + variant)
+        try tap("拨号键盘")
+        try wait("The texts stayed beside the keypad.") { texts.count == 0 }
+        try modem("hangup", card: modemName)
+    }
+
     private func musicOffer(live: Bool) throws {
         try prepareCall(suggest: false, music: true)
         try tab("通话")

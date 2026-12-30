@@ -27,6 +27,7 @@ struct IncomingCallView: View {
                             .font(.subheadline)
                     }
                     CallIdentity(cardID: cardID, number: call.number, call: call, incoming: true)
+                    CallTexts(call: call)
                     if let aiAt { assistantControls(aiAt).disabled(actionsDisabled) }
                     // The system's own ringtone is silenced with the side button.
                     if !silent && !model.systemRinging {

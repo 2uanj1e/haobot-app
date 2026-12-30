@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/apns"
+	"github.com/f0rmatting/haobot/internal/agent/classify"
 	"github.com/f0rmatting/haobot/internal/agent/service"
 )
 
@@ -43,6 +44,8 @@ const (
 	// ringTries bounds the attempts at one incoming-call push.
 	ringTries = 4
 	alertLife = 24 * time.Hour
+	// ringTextLen is how many characters of SMS a ringing call carries.
+	ringTextLen = 200
 	// maxAlertPayload is Apple's limit for a notification.
 	maxAlertPayload = 4096
 	// What Apple and the lock screen show when the phone cannot open a note.
@@ -81,6 +84,7 @@ type Ring struct {
 	RecordID         int64
 	Number, Name     string
 	StartedAt, Until time.Time
+	Text             string // class 0 SMS that came just before the call, or ""
 }
 
 // AppleResult is what became of a push to one phone.
@@ -110,7 +114,26 @@ func ringFor(e service.CallEvent, name string) Ring {
 		until = r.StartedAt.Add(ringLimit)
 	}
 	return Ring{CardID: r.DeviceID, CardName: e.DeviceName, RecordID: r.ID, Number: r.Number, Name: name,
-		StartedAt: r.StartedAt, Until: until}
+		StartedAt: r.StartedAt, Until: until, Text: ringText(e.Flash)}
+}
+
+// ringText is what the call screen says of the class 0 SMS that came with a
+// call. It shows on a locked phone, so never with a code in it. It is kept
+// short: the push may hold 5 KB, and a call must not fail to ring over its text.
+func ringText(flash []service.FlashText) string {
+	var texts []string
+	for _, f := range flash {
+		text := f.Text
+		if code := classify.MessageCode(text, ""); code != "" {
+			text = strings.ReplaceAll(text, code, strings.Repeat("•", len([]rune(code))))
+		}
+		texts = append(texts, text)
+	}
+	text := []rune(strings.Join(texts, "\n"))
+	if len(text) > ringTextLen {
+		return string(text[:ringTextLen]) + "…"
+	}
+	return string(text)
 }
 
 // ring sends a ringing call to the phones' call screen at once, outside the
@@ -141,11 +164,15 @@ func (a *Apple) Ring(ctx context.Context, r Ring) error {
 		return err
 	}
 	call, _ := a.sounds(ctx)
-	plain, err := marshal(map[string]any{
+	fields := map[string]any{
 		"v": 1, "t": "ring", "card": r.CardID, "cardName": r.CardName, "record": r.RecordID,
 		"number": r.Number, "name": r.Name, "sound": cmp.Or(call, DefaultBarkCallSound),
 		"startedAt": r.StartedAt.Format(time.RFC3339), "until": r.Until.Format(time.RFC3339),
-	})
+	}
+	if r.Text != "" {
+		fields["text"] = r.Text
+	}
+	plain, err := marshal(fields)
 	if err != nil {
 		return err
 	}

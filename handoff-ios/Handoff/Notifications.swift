@@ -63,7 +63,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         let note = NoteInfo(notification.request.content.userInfo)
-        return model.presentation(for: note)
+        return model.presentation(for: note, body: notification.request.content.body)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {

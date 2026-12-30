@@ -44,6 +44,19 @@ private let ringJSON = """
     // 10:00 at +08:00 is 02:00 UTC.
     #expect(call.startedAt == Date(timeIntervalSince1970: 1_797_732_000))
     #expect(call.until.timeIntervalSince(call.startedAt) == 20)
+    #expect(call.text == nil)
+}
+
+/// The text that came with a call is extra: the call rings whatever is there.
+@Test func ringText() throws {
+    for (value, want) in [(#""快递到楼下了""#, "快递到楼下了"), ("null", nil), ("42", nil)] as [(String, String?)] {
+        let json = ringJSON.replacingOccurrences(of: #""v":1"#, with: #""v":1,"text":\#(value)"#)
+        guard case .call(let call) = pushedCall(from: ["h": try seal(json)], key: pushKey) else {
+            Issue.record("not a call with text \(value)")
+            continue
+        }
+        #expect(call.text == want)
+    }
 }
 
 @Test func unreadable() throws {

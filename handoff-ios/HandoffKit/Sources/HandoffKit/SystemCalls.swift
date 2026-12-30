@@ -76,10 +76,10 @@ public func systemCallID(cardID: String, recordID: Int) -> UUID {
 }
 
 public enum SystemCallCommand: Equatable, Sendable {
-    /// Report a ringing call to the system, which rings it.
-    case incoming(UUID, number: String, name: String)
-    /// The caller of a call reported before its push could be read.
-    case update(UUID, number: String, name: String)
+    /// Report a ringing call to the system, which rings it, with the text that came with it.
+    case incoming(UUID, number: String, name: String, text: String? = nil)
+    /// The caller of a call reported before its push could be read, or a text that came since.
+    case update(UUID, number: String, name: String, text: String? = nil)
     /// Ask the system to answer: the answer then comes back as a system action.
     case answer(UUID)
     case start(UUID, number: String, name: String, outgoing: Bool)
@@ -119,6 +119,8 @@ extension Array where Element == SystemCallCommand {
         var key: Key?
         /// When an unanswered incoming call stops ringing.
         var until: Date?
+        /// What the system was told came with it.
+        var text: String?
         var answered = false
         /// Declined on the system's screen: it is already gone there.
         var declined = false
@@ -126,11 +128,12 @@ extension Array where Element == SystemCallCommand {
         var held = false
         var localHangup = false
 
-        init(id: UUID = UUID(), incoming: Bool = false, key: Key? = nil, until: Date? = nil) {
+        init(id: UUID = UUID(), incoming: Bool = false, key: Key? = nil, until: Date? = nil, text: String? = nil) {
             self.id = id
             self.incoming = incoming
             self.key = key
             self.until = until
+            self.text = text
         }
     }
 
@@ -412,13 +415,17 @@ extension Array where Element == SystemCallCommand {
         key.record == 0 ? UUID() : systemCallID(cardID: key.card, recordID: key.record)
     }
 
-    /// Matches a call to one already reported, naming it if its push was unreadable.
-    private func adopt(_ key: Key, number: String, name: String, until: Date?) -> (UUID, [SystemCallCommand])? {
+    /// Matches a call to one already reported, naming it if its push was
+    /// unreadable and passing on a text that came since.
+    private func adopt(_ key: Key, number: String, name: String, until: Date?, text: String?) -> (UUID, [SystemCallCommand])? {
         guard let i = calls.firstIndex(where: { $0.incoming && ($0.key == key || $0.key == nil) }) else { return nil }
         var commands: [SystemCallCommand] = []
-        if calls[i].key == nil {
-            calls[i].key = key
-            if !calls[i].declined { commands = [.update(calls[i].id, number: number, name: name)] }
+        let unnamed = calls[i].key == nil, ringing = !calls[i].answered && !calls[i].declined
+        if unnamed { calls[i].key = key }
+        let news = ringing && text != nil && text != calls[i].text
+        if news { calls[i].text = text }
+        if unnamed && !calls[i].declined || news {
+            commands = [.update(calls[i].id, number: number, name: name, text: ringing ? calls[i].text : nil)]
         }
         if !calls[i].answered, let until { calls[i].until = until }
         return (calls[i].id, commands)
@@ -429,7 +436,8 @@ extension Array where Element == SystemCallCommand {
         let key = Key(card: card, record: live.recordId)
         let name = Self.name(live.name, number: live.number)
         let until = aiAt ?? live.startedAt?.addingTimeInterval(Self.ringLimit)
-        if let (id, cmds) = adopt(key, number: live.number, name: name, until: until) {
+        let text = callScreenText(live.flash.map(\.masked).joined(separator: "\n"))
+        if let (id, cmds) = adopt(key, number: live.number, name: name, until: until, text: text) {
             return (id, cmds)
         }
         guard !silent, refused != key, !finished.contains(key),
@@ -437,9 +445,9 @@ extension Array where Element == SystemCallCommand {
               !calls.contains(where: { keep.contains($0.id) && $0.incoming && !$0.answered && !$0.declined }) else {
             return (nil, [])
         }
-        let call = Call(id: Self.id(key), incoming: true, key: key, until: until)
+        let call = Call(id: Self.id(key), incoming: true, key: key, until: until, text: text)
         calls.append(call)
-        return (call.id, [.incoming(call.id, number: live.number, name: name)])
+        return (call.id, [.incoming(call.id, number: live.number, name: name, text: text)])
     }
 
     /// A push must always reach the system. A second incoming call rings
@@ -455,16 +463,16 @@ extension Array where Element == SystemCallCommand {
             return commands + [.incoming(call.id, number: "", name: Self.unreadableName)]
         case let .call(push):
             let key = Key(card: push.cardID, record: push.recordID)
-            let name = Self.name(push.name, number: push.number)
-            if let (_, cmds) = adopt(key, number: push.number, name: name, until: push.until) { return cmds }
+            let name = Self.name(push.name, number: push.number), text = callScreenText(push.text)
+            if let (_, cmds) = adopt(key, number: push.number, name: name, until: push.until, text: text) { return cmds }
             let commands = releaseStale(now)
             guard calls.count < 2, ringing == nil, refused != key, !finished.contains(key) else {
                 let extra = UUID()
                 return commands + [.incoming(extra, number: push.number, name: name), .end(extra, reason: .unanswered)]
             }
-            let call = Call(id: Self.id(key), incoming: true, key: key, until: push.until)
+            let call = Call(id: Self.id(key), incoming: true, key: key, until: push.until, text: text)
             calls.append(call)
-            return commands + [.incoming(call.id, number: push.number, name: name)]
+            return commands + [.incoming(call.id, number: push.number, name: name, text: text)]
         }
     }
 

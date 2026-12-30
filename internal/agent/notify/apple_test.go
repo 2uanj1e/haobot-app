@@ -728,3 +728,38 @@ func TestAppleChannel(t *testing.T) {
 		t.Fatal("retrying with Apple not wired up")
 	}
 }
+
+// The call screen gets the class 0 SMS that came with a call, but never so
+// much of it that Apple refuses the push.
+func TestRingText(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeAPNs{}
+		a, _ := newApple(f, testPhone(1))
+		cfg := Config{Rules: DefaultRules(), Apple: AppleConfig{Configured: true}}
+		n := appleNotifier(a, &cfg)
+		e := ringEvent(time.Now(), time.Time{})
+		for i, tc := range []struct {
+			flash []service.FlashText
+			want  any
+		}{
+			{nil, nil},
+			{[]service.FlashText{{Text: "快递到楼下了"}, {Text: "请接一下"}}, "快递到楼下了\n请接一下"},
+			{[]service.FlashText{{Text: "【某银行】验证码 384921，稍后来电核实"}}, "【某银行】验证码 ••••••，稍后来电核实"},
+			{[]service.FlashText{{Text: strings.Repeat("\x01", 300)}, {Text: "看不到"}}, strings.Repeat("\x01", ringTextLen) + "…"},
+		} {
+			e.Flash = tc.flash
+			n.Call(e)
+			synctest.Wait()
+			pushes := f.sent()
+			if len(pushes) != i+1 {
+				t.Fatalf("%d pushes, want %d", len(pushes), i+1)
+			}
+			if _, plain := outside(t, pushes[i], testPhone(1).Key); plain["text"] != tc.want {
+				t.Errorf("text %q, want %q", plain["text"], tc.want)
+			}
+			if size := len(pushes[i].Payload); size > 5120 {
+				t.Errorf("payload of %d bytes", size)
+			}
+		}
+	})
+}

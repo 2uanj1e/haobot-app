@@ -723,9 +723,14 @@ struct MessageRoute: Hashable {
     }
 
     /// A notification while the app is open. The conversation on screen doesn't pop up.
-    func presentation(for note: NoteInfo) -> UNNotificationPresentationOptions {
+    func presentation(for note: NoteInfo, body: String) -> UNNotificationPresentationOptions {
         if let id = note.conversation, !inBackground, tab == .messages, messagesPath.last?.conversation == id {
             return []
+        }
+        // The incoming call's page in front already shows this one.
+        if !inBackground, callPage != nil, case let .ringing(card, call, _, _) = callCenter?.phase,
+           note.conversation?.cardID == card, call.shows(body) {
+            return [.list]
         }
         return [.banner, .sound, .list]
     }
@@ -742,20 +747,21 @@ struct MessageRoute: Hashable {
     #if DEBUG
     /// Seals an incoming-call push on the phone itself and handles it exactly
     /// like one from PushKit, to try the system's call screen without a server push:
-    /// `phonehandoff://debug/ring?card=…&record=…[&number=…&name=…&wait=秒&sound=…&after=秒&key=wrong]`.
+    /// `phonehandoff://debug/ring?card=…&record=…[&number=…&name=…&text=…&wait=秒&sound=…&after=秒&key=wrong]`.
     /// `after` delays it so the app can go to the background first.
     private func debugRing(_ url: URL) {
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         func value(_ name: String) -> String? { query.first { $0.name == name }?.value }
         guard let card = value("card"), let record = value("record").flatMap(Int.init) else { return }
         let now = Date()
-        let plain: [String: Any] = [
+        var plain: [String: Any] = [
             "v": 1, "t": "ring", "card": card, "cardName": value("cardName") ?? "", "record": record,
             "number": value("number") ?? "", "name": value("name") ?? "",
             "startedAt": now.formatted(.iso8601),
             "until": now.addingTimeInterval(value("wait").flatMap(Double.init) ?? 90).formatted(.iso8601),
             "sound": value("sound") ?? ""
         ]
+        plain["text"] = value("text")
         let key = value("key") == "wrong" ? SymmetricKey(size: .bits256) : try? PushKeyStore.app.loadOrCreate()
         guard let key, let json = try? JSONSerialization.data(withJSONObject: plain),
               let sealed = try? AES.GCM.seal(json, using: key).combined?.base64EncodedString() else { return }

@@ -142,6 +142,11 @@ type Service struct {
 	mmsBusy    atomic.Bool   // an MMS download is running
 	hostSend   chan struct{} // handoff: holds one while a message goes through the host, see send.go
 
+	flashMu   sync.Mutex // handoff: class 0 SMS, see flash.go
+	flashes   []*flash
+	flashFrom time.Time     // those sent before this are about no call to come
+	flashed   chan struct{} // one came
+
 	noteMu   sync.Mutex
 	lastNote string // suppresses repeating the same event
 
@@ -188,6 +193,7 @@ func New(opts Options, st *store.Store, log *slog.Logger) *Service {
 		hub:      hub,
 		ops:      make(chan op),
 		hostSend: make(chan struct{}, 1),
+		flashed:  make(chan struct{}, 1),
 		snapshot: Snapshot{Endpoint: opts.Transport.Describe()},
 	}
 }
@@ -475,6 +481,13 @@ func (s *Service) serve(ctx context.Context, port io.ReadWriteCloser) error {
 				return err
 			}
 			s.refreshHostState()
+		case <-s.flashed: // handoff: see flash.go
+			runStep = false
+			if len(s.calls.tracked) > 0 {
+				if err := s.updateCalls(ctx, m); err != nil && fatal(err) {
+					return err
+				}
+			}
 		case o := <-s.ops:
 			err := o.fn(o.ctx, m)
 			o.done <- err
@@ -724,7 +737,7 @@ func (s *Service) keepPDU(ctx context.Context, raw, what string, now time.Time) 
 	// SIMs as byte-identical PDUs.
 	sum := sha256.Sum256([]byte(s.DeviceID() + "|" + upper))
 	legacy := sha256.Sum256([]byte(upper))
-	_, err = s.store.SaveSegment(ctx, store.Segment{
+	added, err := s.store.SaveSegment(ctx, store.Segment{
 		PDUHash:    hex.EncodeToString(sum[:]),
 		LegacyHash: hex.EncodeToString(legacy[:]),
 		DeviceID:   s.DeviceID(),
@@ -739,6 +752,9 @@ func (s *Service) keepPDU(ctx context.Context, raw, what string, now time.Time) 
 		Binary:     seg.Binary,
 		Port:       seg.Port,
 	})
+	if added {
+		s.keepFlash(seg, now) // handoff: see flash.go
+	}
 	return true, err
 }
 

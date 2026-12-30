@@ -23,6 +23,7 @@ func (s *Service) identifyCaller(ctx context.Context, m *modem.Modem, t *tracked
 		}
 	}
 	t.identified = true
+	s.matchFlashes(now) // handoff: see flash.go; a rejected call takes its own along
 	if c.State != modem.CallIncoming && c.State != modem.CallWaiting {
 		return false
 	}
@@ -31,7 +32,7 @@ func (s *Service) identifyCaller(ctx context.Context, m *modem.Modem, t *tracked
 	}
 	s.note(ctx, "info", "来电："+displayNumber(t.info.Number))
 	s.scheduleAssistant(ctx, t)
-	s.callEventAt(ctx, CallEventRinging, t.info.RecordID, t.aiAt)
+	s.callEventAt(ctx, CallEventRinging, t.info.RecordID, t.aiAt, s.flashesOf(t.info.Generation))
 	s.hub.Publish(TopicCalls)
 	return false
 }

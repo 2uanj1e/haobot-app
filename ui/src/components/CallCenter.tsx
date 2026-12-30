@@ -171,6 +171,17 @@ export function CallCenter({ liveUpdates }: { liveUpdates: boolean }) {
   );
 }
 
+// CallTexts shows the class 0 SMS that came with a call. Anyone can send one,
+// so it says who did.
+function CallTexts({ c, className }: { c: LiveCall; className?: string }) {
+  return c.flash?.map((f, i) => (
+    <div key={i} className={clsx("min-w-0 text-sm", className)}>
+      <p className="line-clamp-4 whitespace-pre-line break-words" title={f.text}>{f.text}</p>
+      <p className="truncate text-[11px] text-subtle">{f.from ? `短信来自 ${f.name || f.from}` : "对方发来的短信"}</p>
+    </div>
+  ));
+}
+
 function IncomingCall({ d, c, current, act }: CallLeg & { current?: CallLeg; act: Act }) {
   const toast = useToast();
   const [busy, setBusy] = useState<string | null>(null);
@@ -220,7 +231,7 @@ function IncomingCall({ d, c, current, act }: CallLeg & { current?: CallLeg; act
   const crossCardAI = !!current && !sameCard && withAI(current);
   return (
     <div className="fixed inset-x-0 top-4 z-[65] flex justify-center px-4" role="alertdialog" aria-label="来电">
-      <div className="animate-in w-full max-w-sm rounded-3xl bg-panel-solid p-5 shadow-2xl ring-1 ring-ok/40">
+      <div className="animate-in max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto rounded-3xl bg-panel-solid p-5 shadow-2xl ring-1 ring-ok/40">
         <div className="flex items-center gap-4">
           <div className="relative flex size-14 shrink-0 items-center justify-center rounded-2xl bg-ok/15 text-ok">
             <span className="absolute inset-0 animate-ping rounded-2xl bg-ok/20" />
@@ -234,6 +245,7 @@ function IncomingCall({ d, c, current, act }: CallLeg & { current?: CallLeg; act
             {blocked && <p className="mt-0.5 text-[11px] text-subtle">iPhone 正在用这张卡通话，要接听请在 iPhone 上操作</p>}
           </div>
         </div>
+        <CallTexts c={c} className="mt-3" />
         {blocked ? (
           <Button variant="hangup" size="lg" className="mt-5 w-full" icon={PhoneOff} loading={busy === "hangup"} onClick={() => send("hangup")}>
             拒接
@@ -516,6 +528,7 @@ function CallBar({ d, c, held, takeable, allowReplay, act }: CallLeg & { held: C
             </Button>
           </div>
         )}
+        <CallTexts c={c} className="w-full" />
         {progress && (
           <p className="flex w-full items-center gap-2 text-xs font-medium text-accent tabular-nums">
             <Repeat2 className="size-4" />{progress}

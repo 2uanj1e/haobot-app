@@ -41,6 +41,9 @@ type Segment struct {
 	Sender string
 	SentAt time.Time
 	PID    byte // TP-PID: PIDSilent, PIDSIMData or, almost always, 0
+	// Flash is set for a class 0 text, which a phone shows at once (3GPP TS
+	// 23.038 4). Not stored: it needs no new Version.
+	Flash bool
 	// Text is the message text, or the user data as upper-case hex when
 	// Binary is set.
 	Text   string
@@ -106,6 +109,8 @@ func Decode(hexPDU string) (Segment, error) {
 	} else if !utf8.Valid(text) {
 		seg.Text = strings.ToValidUTF8(seg.Text, "�")
 	}
+	class, err := t.DCS.Class()
+	seg.Flash = err == nil && class == tpdu.MClass0 && !seg.Binary && seg.Port == 0
 	// A part numbered outside its message would count towards completing
 	// it; such a header is ignored and the part kept as a message of its own.
 	if total, seq, ref, ok := t.ConcatInfo(); ok && total > 1 && seq >= 1 && seq <= total {

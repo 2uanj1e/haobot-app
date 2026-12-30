@@ -40,9 +40,11 @@ public struct IncomingPush: Decodable, Equatable, Sendable {
     public let startedAt: Date, until: Date
     /// The owner's ringtone: "system" follows the iPhone, "" is the default.
     public let sound: String
+    /// The class 0 SMS that came just before the call.
+    public let text: String?
 
     private enum CodingKeys: String, CodingKey {
-        case v, t, card, cardName, record, number, name, startedAt, until, sound
+        case v, t, card, cardName, record, number, name, startedAt, until, sound, text
     }
 
     public init(from decoder: any Decoder) throws {
@@ -57,6 +59,8 @@ public struct IncomingPush: Decodable, Equatable, Sendable {
         startedAt = try c.time(.startedAt)
         until = try c.time(.until)
         sound = try c.decode(String.self, forKey: .sound)
+        // A call rings whatever its text is.
+        text = try? c.decodeIfPresent(String.self, forKey: .text)
     }
 }
 

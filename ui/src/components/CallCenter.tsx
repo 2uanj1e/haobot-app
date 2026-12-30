@@ -11,11 +11,13 @@ import { useLasting } from "../lib/useLasting";
 import { startRingtone, stopRingtone } from "../lib/ringtone";
 import { knownDevices } from "../lib/devices";
 import { soundLabel } from "../lib/format";
+import { reception } from "../lib/callQuality";
 import { greetingStatus, queueAlert, queueProgress, queueRequest, redialProgress } from "../lib/outbound";
 import { Button, IconButton, PeerAvatar, useToast } from "./ui";
 import { usePrefs } from "../lib/prefs";
 import { QueueGreeting, QueueOpening } from "./QueueHandoff";
 import { Popover } from "./Popover";
+import { SignalBars } from "./Visuals";
 
 const stateLabel: Record<LiveCall["state"], string> = {
   dialing: "正在呼叫…",
@@ -166,7 +168,7 @@ export function CallCenter({ liveUpdates }: { liveUpdates: boolean }) {
   return (
     <>
       {ringing && <IncomingCall d={ringing.d} c={ringing.c} current={rival} act={act} />}
-      {current && <CallBar key={current.c.generation} d={current.d} c={current.c} allowReplay={!statusUnavailable && live.length === 1} held={heldLegs(live, current)} takeable={takeableLegs(live, current)} act={act} />}
+      {current && <CallBar key={current.c.generation} d={current.d} c={current.c} allowReplay={!statusUnavailable && live.length === 1} fresh={liveUpdates && !statusUnavailable} held={heldLegs(live, current)} takeable={takeableLegs(live, current)} act={act} />}
     </>
   );
 }
@@ -304,7 +306,7 @@ const assistantGiveUpMs = 20_000;
 
 const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
 
-function CallBar({ d, c, held, takeable, allowReplay, act }: CallLeg & { held: CallLeg[]; takeable: CallLeg[]; allowReplay: boolean; act: Act }) {
+function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { held: CallLeg[]; takeable: CallLeg[]; allowReplay: boolean; fresh: boolean; act: Act }) {
   const toast = useToast();
   const qc = useQueryClient();
   const audio = useCallAudio();
@@ -420,6 +422,12 @@ function CallBar({ d, c, held, takeable, allowReplay, act }: CallLeg & { held: C
 
   // handoff: the owner's voice is not reaching the call; a microphone takes a moment to open
   const unheard = useLasting(mine && !ai && (audio.phase === "error" || (!queued && audio.phase === "live" && !audio.micOk)), 2000);
+  // Nothing is said of the way while its sound is cut off, nor from an old status.
+  const signal =
+    c.state === "active" && !swapping && (!mine || audio.phase === "live")
+      ? reception(fresh ? c.quality : undefined, mine ? callAudio.arrival() : undefined, mine ? "你这边" : c.onPhone ? "手机" : "接听的一方")
+      : null;
+  const signalTone = signal?.bars === 4 ? "ok" : signal?.bars === 2 ? "warn" : "bad";
 
   return (
     <div className="fixed inset-x-0 bottom-20 z-[60] flex max-h-[calc(100dvh-6rem)] flex-col items-center gap-2 overflow-y-auto px-4 py-1 lg:bottom-6">
@@ -461,9 +469,12 @@ function CallBar({ d, c, held, takeable, allowReplay, act }: CallLeg & { held: C
           {ai ? <Bot className="size-5" /> : c.state === "active" ? <Volume2 className="size-5" /> : <Loader2 className="size-5 animate-spin" />}
         </div>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold tabular-nums">
-            {c.name || c.number || "未知号码"} <span className="font-normal text-muted">· {d.name}</span>
-          </p>
+          <div className="flex items-center gap-2">
+            <p className="min-w-0 truncate text-sm font-semibold tabular-nums">
+              {c.name || c.number || "未知号码"} <span className="font-normal text-muted">· {d.name}</span>
+            </p>
+            {signal && <SignalBars bars={signal.bars} tone={signalTone} label={signal.label} className="h-3 shrink-0" />}
+          </div>
           <p className="truncate text-xs text-muted">
             {ai && <span className="font-medium text-accent">{assistantPhase[ai.phase] || "AI 接听中"} · </span>}
             <span className={clsx("font-medium tabular-nums", c.state === "active" && !swapping ? "text-ok" : "text-fg")}>{swapping ? "切换中…" : c.state === "active" ? duration(c.answeredAt) : stateLabel[c.state]}</span>
@@ -481,6 +492,11 @@ function CallBar({ d, c, held, takeable, allowReplay, act }: CallLeg & { held: C
               {audio.phase === "error"
                 ? "通话声音没接上，请点「接入声音」重连"
                 : "网页没接上麦克风，请在浏览器地址栏旁允许麦克风，或在“电话”页换一个麦克风"}
+            </p>
+          )}
+          {signal?.note && (
+            <p role={signal.gone ? "alert" : "status"} className={clsx("text-xs font-medium", signalTone === "warn" ? "text-warn" : "text-bad")}>
+              {signal.note}
             </p>
           )}
           {mine && audio.micSilent && !queued && (

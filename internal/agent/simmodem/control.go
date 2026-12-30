@@ -55,7 +55,9 @@ func (h *Hub) controlSnapshot(d *Device) controlDevice {
 }
 
 // ControlHandler lists the hub's devices and accepts simulated SMS and call events.
-func ControlHandler(h *Hub, audio ...func(string, bool)) http.Handler {
+// audio does "cut-audio", "choke-audio" or "restore-audio" for the way from the
+// gateway to the phones and pages on a device's call.
+func ControlHandler(h *Hub, audio ...func(imei, action string)) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /devices", func(w http.ResponseWriter, r *http.Request) {
 		if !emptyControlBody(r) {
@@ -71,22 +73,36 @@ func ControlHandler(h *Hub, audio ...func(string, bool)) http.Handler {
 		json.NewEncoder(w).Encode(devices)
 	})
 	if len(audio) > 0 && audio[0] != nil {
-		for _, action := range []string{"cut-audio", "restore-audio"} {
+		for _, action := range []string{"cut-audio", "choke-audio", "restore-audio"} {
 			mux.HandleFunc("POST /devices/{name}/"+action, func(w http.ResponseWriter, r *http.Request) {
 				d := h.Device(r.PathValue("name"))
 				if d == nil || !emptyControlBody(r) {
 					http.Error(w, "无效请求", 400)
 					return
 				}
-				audio[0](d.IMEI(), action == "cut-audio")
+				audio[0](d.IMEI(), action)
 				w.Header().Set("Content-Type", "application/json")
 				io.WriteString(w, `{"ok":true}`)
 			})
 		}
 	}
+	// The module receives its cell badly, or well again.
+	for _, action := range []string{"signal-weak", "signal-good"} {
+		mux.HandleFunc("POST /devices/{name}/"+action, func(w http.ResponseWriter, r *http.Request) {
+			d := h.Device(r.PathValue("name"))
+			if d == nil || !emptyControlBody(r) {
+				http.Error(w, "无效请求", http.StatusBadRequest)
+				return
+			}
+			d.SetWeakSignal(action == "signal-weak")
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"ok":true}`)
+		})
+	}
 	// The network takes no registration of the host any more, or does again; the
-	// phones its calls are with have EVS from now on.
-	for _, action := range []string{"ims-down", "ims-up", "ims-evs"} {
+	// phones its calls are with have EVS from now on; what the host hears of
+	// them has gaps, stops, or is whole again.
+	for _, action := range []string{"ims-down", "ims-up", "ims-evs", "line-lossy", "line-dead", "line-good"} {
 		mux.HandleFunc("POST /devices/{name}/"+action, func(w http.ResponseWriter, r *http.Request) {
 			d := h.Device(r.PathValue("name"))
 			if d == nil || !emptyControlBody(r) || h.Core() == nil {
@@ -101,6 +117,12 @@ func ControlHandler(h *Hub, audio ...func(string, bool)) http.Handler {
 				h.Core().RejectRegister(0)
 			case "ims-evs":
 				h.Core().SetEVS(simims.EVSByPhone)
+			case "line-lossy":
+				h.Core().SetLine(simims.LineLossy)
+			case "line-dead":
+				h.Core().SetLine(simims.LineDead)
+			case "line-good":
+				h.Core().SetLine(simims.LineGood)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"ok":true}`)

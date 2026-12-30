@@ -34,6 +34,8 @@ struct CallBanner: View {
                 case let .active(_, call):
                     if call.state == "held" {
                         reopen { Text("已保持") }
+                    } else if call.quality?.gone == true, model.freshStatus, !model.isOffline {
+                        reopen { Text("听不到对方了，电话可能已断") }
                     } else if let queue = call.queue {
                         reopen { Text(queue.title) }
                     } else {

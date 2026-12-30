@@ -114,6 +114,12 @@ type ServingCell struct {
 	Raw    string
 }
 
+// ReadCell reads how the module receives its cell at present. It is not Valid
+// without an answer.
+func (m *Modem) ReadCell(ctx context.Context) ServingCell {
+	return parseServingCell(query(ctx, m, `AT+QENG="servingcell"`))
+}
+
 func parseServingCell(lines []string) ServingCell {
 	var cell ServingCell
 	for _, line := range lines {
@@ -127,10 +133,14 @@ func parseServingCell(lines []string) ServingCell {
 		}
 		cell.Raw += value
 		parts := splitFields(value)
-		if len(parts) < 3 || parts[0] != "servingcell" {
+		if len(parts) < 2 || parts[0] != "servingcell" {
 			continue
 		}
-		cell.State, cell.RAT = parts[1], parts[2]
+		cell.State = parts[1] // which is all there is while it searches
+		if len(parts) < 3 {
+			continue
+		}
+		cell.RAT = parts[2]
 		if cell.RAT != "LTE" || len(parts) < 17 {
 			continue
 		}

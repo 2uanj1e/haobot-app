@@ -129,6 +129,7 @@ type op struct {
 
 type Service struct {
 	simAudioPaused bool // audioMu, simulated control port only
+	simAudioChoked bool // likewise
 	opts           Options
 	store          *store.Store
 	log            *slog.Logger

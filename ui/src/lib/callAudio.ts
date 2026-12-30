@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { LiveCall } from "./api";
+import { ArrivalMeter, type Level } from "./callQuality.ts";
 
 // CallAudio connects the browser's speaker and microphone to a device's call
 // audio over a WebSocket. One instance for the whole app: only one call can
@@ -64,6 +65,11 @@ const mutes = new Map<string, { muted: boolean; queueBlocked: boolean }>();
 const openMic = { muted: false, queueBlocked: false };
 let state: AudioSnapshot = { phase: "idle", deviceId: "", generation: "", operation: "", ...openMic, micOk: false, error: "", level: 0, rx: 0, micSilent: false, micInfo: "", had: page.had };
 let rx = 0;
+// Before the answer and between two attempts of a redial there are gaps which
+// are nobody's fault, so only the sound of a call that is up counts.
+let arrivals = new ArrivalMeter();
+let up: string[] = []; // the calls that are, by generation
+const inCall = () => up.includes(state.generation);
 const listeners = new Set<() => void>();
 const set = (patch: Partial<AudioSnapshot>) => {
   state = { ...state, ...patch };
@@ -258,9 +264,13 @@ export const callAudio = {
     for (const id of mutes.keys()) {
       if (!calls.some((c) => c.generation === id)) mutes.delete(id);
     }
-    if (!state.operation || state.generation || state.phase === "idle") return;
-    const call = calls.find((c) => !c.incoming && c.operation === state.operation);
-    if (call) set({ generation: call.generation, had: withHad(call.generation) });
+    if (state.operation && !state.generation && state.phase !== "idle") {
+      const call = calls.find((c) => !c.incoming && c.operation === state.operation);
+      if (call) set({ generation: call.generation, had: withHad(call.generation) });
+    }
+    const before = inCall();
+    up = calls.filter((c) => c.state === "active").map((c) => c.generation);
+    if (!before) arrivals = new ArrivalMeter();
   },
 
   // keep marks calls as this page's before their sound starts, in case the
@@ -306,6 +316,7 @@ export const callAudio = {
       ws = socket;
       socket.binaryType = "arraybuffer";
       rx = 0;
+      arrivals = new ArrivalMeter();
       rate = 8000;
       opus = false;
       spoken = 0;
@@ -324,6 +335,7 @@ export const callAudio = {
           setRate(e.data.byteLength === 640 ? 16000 : 8000); // a frame is 20 ms
           player?.port.postMessage(e.data, [e.data]);
         }
+        if (inCall()) arrivals.frame(performance.now());
         // Publishing every frame would re-render 50 times a second.
         if (++rx === 1 || rx % 25 === 0) set({ rx });
       };
@@ -381,6 +393,11 @@ export const callAudio = {
     player = null;
     recorder = null;
     if (state.phase !== "idle") set({ phase: "idle", generation: "", operation: "", level: 0, error: "" });
+  },
+
+  // How the call's voice gets to this page; undefined until that is known.
+  arrival(): Level | undefined {
+    return state.phase === "live" && inCall() ? arrivals.level(performance.now()) : undefined;
   },
 
   setMuted(muted: boolean) {

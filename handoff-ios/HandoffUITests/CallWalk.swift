@@ -129,7 +129,8 @@ nonisolated final class CallWalk: WalkCase {
     // before the status changes, which must not flash an audio problem.
     private func endsQuietly(_ what: String) throws {
         let ended = app.staticTexts["通话结束"].firstMatch
-        let problems = ["网络不好，正在重连声音…", "通话已变化，请确认当前通话", "声音断了，电话还没挂"]
+        let problems = ["手机到家里的网络不好，正在重连声音…", "通话已变化，请确认当前通话", "声音断了，电话还没挂",
+                        "听不到对方了，对方可能已断线", "听不到对方了，电话可能已断"]
         let problem = app.staticTexts.matching(NSPredicate(format: "label IN %@", problems)).firstMatch
         let deadline = Date.now.addingTimeInterval(10)
         while !ended.exists {
@@ -312,7 +313,7 @@ nonisolated final class CallWalk: WalkCase {
         try activeCall()
         try control("call-audio-before")
         defer { try? modem("restore-audio", card: modemName) }
-        let retry = app.staticTexts["网络不好，正在重连声音…"].firstMatch
+        let retry = app.staticTexts["手机到家里的网络不好，正在重连声音…"].firstMatch
         for manual in [false, true] {
             try modem("cut-audio", card: modemName)
             try control("call-audio-cut")
@@ -689,6 +690,56 @@ nonisolated final class CallWalk: WalkCase {
         try tap("拨号键盘")
         try wait("The texts stayed beside the keypad.") { texts.count == 0 }
         try modem("hangup", card: modemName)
+    }
+
+    // The call page says how the voice gets through and whose signal is bad.
+    func test21WhoseSignal() throws {
+        try XCTSkipUnless(environment("HOST_VOICE") == "1", "Requires HOST_VOICE=1")
+        try prepare()
+        try incoming()
+        try tap("接听")
+        try activeCall()
+        let bars = app.images["call.quality"].firstMatch
+        let note = app.staticTexts["call.quality.note"].firstMatch
+        func says(_ text: String?, _ bar: String, seconds: TimeInterval = 20) throws {
+            try wait("The call page did not say 「\(text ?? bar)」.", seconds: seconds) {
+                bars.current?.label == bar && (text == nil ? !note.exists : note.current?.label == text)
+            }
+            // The timer stays what it is, and the controls in reach.
+            XCTAssertTrue(app.staticTexts["call.duration"].firstMatch.exists)
+            XCTAssertTrue(visible(button("挂断")))
+        }
+        try says(nil, "通话信号良好")
+        try shot("signal-good-" + variant)
+        defer { for action in ["line-good", "signal-good", "restore-audio"] { try? modem(action, card: modemName) } }
+
+        try modem("line-lossy", card: modemName)
+        try says("对方信号很差", "通话信号很差")
+        try shot("signal-peer-" + variant)
+        try modem("choke-audio", card: modemName)
+        try says("你这边和对方信号都不好", "通话信号很差")
+        try shot("signal-both-" + variant)
+        try modem("line-good", card: modemName)
+        try says("你这边信号很差", "通话信号很差", seconds: 40)
+        try shot("signal-phone-" + variant)
+        try modem("restore-audio", card: modemName)
+        try says(nil, "通话信号良好", seconds: 40)
+
+        try modem("signal-weak", card: modemName)
+        try modem("line-lossy", card: modemName)
+        try says("家里网关信号很差", "通话信号很差")
+        try shot("signal-home-" + variant)
+        try modem("signal-good", card: modemName)
+        try modem("line-good", card: modemName)
+        try says(nil, "通话信号良好", seconds: 40)
+
+        try modem("line-dead", card: modemName)
+        try says("听不到对方了，对方可能已断线", "没有通话信号", seconds: 25)
+        try shot("signal-gone-" + variant)
+        try modem("line-good", card: modemName)
+        try wait("The page still says that the far end is gone.") { !note.exists }
+        try tap("挂断")
+        try endsQuietly("after the far end came back")
     }
 
     private func musicOffer(live: Bool) throws {

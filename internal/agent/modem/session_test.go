@@ -121,6 +121,9 @@ func TestParseServingCellLTE(t *testing.T) {
 	if !cell.Valid || cell.RAT != "LTE" || cell.Band != 3 || cell.RSRP != -95 || cell.RSRQ != -10 || cell.SINR != 12 || cell.PCI != 12 {
 		t.Fatalf("cell = %+v", cell)
 	}
+	if c := parseServingCell([]string{`+QENG: "servingcell","SEARCH"`}); c.Valid || c.State != "SEARCH" {
+		t.Fatalf("searching: %+v", c)
+	}
 	gsm := parseServingCell([]string{`+QENG: "servingcell","NOCONN","GSM",460,00,5A6B,1234,30,87,900,-70`})
 	if gsm.Valid || gsm.RAT != "GSM" || gsm.Raw == "" {
 		t.Fatalf("gsm cell = %+v", gsm)

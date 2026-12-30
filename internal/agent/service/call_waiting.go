@@ -12,6 +12,7 @@ import (
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
 	"github.com/f0rmatting/haobot/internal/agent/pcm"
+	"github.com/f0rmatting/haobot/internal/agent/quality"
 	"github.com/f0rmatting/haobot/internal/agent/transport"
 )
 
@@ -296,6 +297,7 @@ func (s *Service) startAudioFor(ctx context.Context, m *modem.Modem, t *trackedC
 		done: make(chan struct{}), up: make(chan []byte, uplinkQueue), monitor: make(chan []byte, uplinkQueue),
 	}
 	nb.stats.Started = time.Now()
+	nb.phone.Limits = quality.AMR // handoff: see call_quality.go
 	if t != nil {
 		nb.generation = t.info.Generation
 	}

@@ -7,6 +7,7 @@ require (
 	github.com/damonto/wwan-go v0.1.0
 	github.com/emiago/sipgo v1.7.5
 	github.com/icholy/digest v1.2.0
+	github.com/pion/rtcp v1.2.21
 	github.com/pion/rtp v1.10.6
 	github.com/pion/sdp/v3 v3.0.20
 	github.com/warthog618/sms v0.3.0

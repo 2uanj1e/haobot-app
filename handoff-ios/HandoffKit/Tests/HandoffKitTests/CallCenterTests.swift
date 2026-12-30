@@ -22,7 +22,8 @@ import Testing
 
 private func card(_ state: String, id: String = "sim", record: Int = 31, incoming: Bool = true,
                   ai: Bool = false, delay: Int? = nil, operation: String? = nil, silent: Bool? = nil,
-                  attempt: Int? = nil, retrying: Bool = false, queue: String? = nil, features: Bool = false) throws -> Card {
+                  attempt: Int? = nil, retrying: Bool = false, queue: String? = nil, features: Bool = false,
+                  quality: [String: Any]? = nil) throws -> Card {
     let start = "2026-12-13T12:00:00Z"
     var call: [String: Any] = ["id": 1, "state": state, "recordId": record, "startedAt": start,
                                "incoming": incoming, "name": "张师傅", "number": "13900000002"]
@@ -40,6 +41,7 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         if let queue { call["queue"] = ["state": queue, "presses": 1, "lastKey": "7", "canReplay":true, "greeting":"playing"] }
     }
     call["operation"] = operation
+    call["quality"] = quality
     call["silent"] = silent
     if state == "active" { call["answeredAt"] = "2026-12-13T12:00:05Z" }
     var assistant: [String: Any] = ["active": ai, "recordId": ai ? record : 0,
@@ -103,6 +105,28 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         center.update([])
         #expect(center.phase == .ended("通话结束"))
         try await waitUntil { center.phase == .idle }
+    }
+
+    // What the status says of the signal changes all the time; the call does not.
+    @Test func signalDoesNotTouchTheCall() async throws {
+        defer { server.close() }
+        let center = center, system = SystemCalls()
+        center.update([try card("incoming")])
+        let reply = server.exchange()
+        let answer = try #require(center.beginAnswer())
+        finishReply(reply, "{}")
+        await answer.value
+        center.update([try card("active", quality: ["line": "good"])])
+        #expect(!system.update(center.phase).isEmpty)
+        let events = audio.events
+        for quality in [["line": "poor", "side": "peer"], ["line": "good", "gone": true], ["line": "good"], nil] as [[String: Any]?] {
+            let next = try card("active", quality: quality)
+            center.update([next])
+            #expect(center.phase == .active(cardID: "sim", call: next.calls[0]))
+            #expect(system.update(center.phase).isEmpty)
+        }
+        #expect(audio.events == events)
+        #expect(server.requests.count == 1)
     }
 
     @Test func answerLosesToAI() async throws {

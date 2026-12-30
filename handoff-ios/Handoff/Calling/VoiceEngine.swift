@@ -365,6 +365,7 @@ private nonisolated final class Capture: Sendable {
     }
 
     private func startEngine(processing: Bool) throws {
+        defer { link?.heldUp() }
         audioWatchdog?.cancel()
         audioWatchdog = nil
         let audio = try callEngine()

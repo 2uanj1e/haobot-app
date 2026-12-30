@@ -4,9 +4,9 @@ import type { Tone } from "../lib/format";
 const barTone: Record<Tone, string> = { ok: "bg-ok", warn: "bg-warn", bad: "bg-bad", info: "bg-info", muted: "bg-subtle" };
 
 // SignalBars draws 4 bars, `bars` of them lit.
-export function SignalBars({ bars, tone, className }: { bars: number; tone: Tone; className?: string }) {
+export function SignalBars({ bars, tone, className, label }: { bars: number; tone: Tone; className?: string; label?: string }) {
   return (
-    <div className={clsx("flex items-end gap-[3px]", className)} aria-label={`信号 ${bars}/4 格`}>
+    <div className={clsx("flex items-end gap-[3px]", className)} role="img" aria-label={label ?? `信号 ${bars}/4 格`} title={label}>
       {[1, 2, 3, 4].map((i) => (
         <span key={i} className={clsx("w-[5px] rounded-sm transition-all", i <= bars ? barTone[tone] : "bg-line-strong")} style={{ height: `${i * 25}%` }} />
       ))}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/f0rmatting/haobot/internal/agent/media"
 	"github.com/f0rmatting/haobot/internal/agent/pcm"
+	"github.com/f0rmatting/haobot/internal/agent/quality"
 	"github.com/f0rmatting/haobot/internal/agent/simims"
 	"github.com/f0rmatting/haobot/internal/agent/sipnet"
 )
@@ -382,4 +383,45 @@ func TestCallsWorkAfterRegisteringAgain(t *testing.T) {
 	if _, _, live := e.ua.ProgressFor(c.ID); !live {
 		t.Error("no early audio any more")
 	}
+}
+
+// Nothing is said about the voice of a call on hold, whoever put it there, and
+// after it the judgement begins anew.
+func TestQualityOnHold(t *testing.T) {
+	e := setup(t, options{})
+	waitFor(t, 3*time.Second, "registration", func() bool { return e.ua.State().Registered })
+	incomingAnswered(t, e)
+	audio(t, e)
+	is := func(what string, want media.Quality) {
+		t.Helper()
+		waitFor(t, 5*time.Second, what, func() bool { c := e.ua.Calls(); return len(c) == 1 && c[0].Quality == want })
+	}
+	good := media.Quality{Level: quality.Good}
+	is("a good line", good)
+	id := e.ua.Calls()[0].ID
+	if err := e.ua.HoldCall(ctxT(t), id, true); err != nil {
+		t.Fatal(err)
+	}
+	if q := e.ua.Calls()[0].Quality; q != (media.Quality{}) {
+		t.Fatalf("on hold: %+v", q)
+	}
+	if err := e.ua.HoldCall(ctxT(t), id, false); err != nil {
+		t.Fatal(err)
+	}
+	if q := e.ua.Calls()[0].Quality; q != (media.Quality{}) {
+		t.Fatalf("just back: %+v", q)
+	}
+	is("good again", good)
+	for _, held := range []string{"sendonly", "inactive"} {
+		if res, err := e.core.Reoffer(testNumber, sip.INVITE, held); err != nil || res.StatusCode != 200 {
+			t.Fatal(res, err)
+		}
+		if q := e.ua.Calls()[0].Quality; q != (media.Quality{}) {
+			t.Fatalf("%s: %+v", held, q)
+		}
+	}
+	if res, err := e.core.Reoffer(testNumber, sip.INVITE, "sendrecv"); err != nil || res.StatusCode != 200 {
+		t.Fatal(res, err)
+	}
+	is("good after their hold", good)
 }

@@ -142,10 +142,12 @@ public struct LiveCall: Decodable, Sendable, Equatable, Identifiable {
     public let queueRevision: Int
     /// The class 0 SMS (闪信) that came with the call.
     public let flash: [FlashText]
+    /// How its voice gets through, from a gateway that tells.
+    public let quality: CallQuality?
 
     private enum CodingKeys: CodingKey {
         case generation, operation, silent, id, incoming, state, number, startedAt, answeredAt, recordId, name, nameSource, avatar
-        case codec, rate, redial, queue, queueFeatures, queueRevision, flash
+        case codec, rate, redial, queue, queueFeatures, queueRevision, flash, quality
     }
 
     public init(from decoder: Decoder) throws {
@@ -170,6 +172,7 @@ public struct LiveCall: Decodable, Sendable, Equatable, Identifiable {
         queueFeatures = try fields.optional(.queueFeatures)
         queueRevision = try fields.value(.queueRevision, default: 0)
         flash = try fields.value(.flash, default: [])
+        quality = try? fields.decodeIfPresent(CallQuality.self, forKey: .quality) // never worth losing the call for
     }
 
     var connected: Bool { answeredAt != nil || state == "active" || state == "held" }

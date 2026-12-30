@@ -213,6 +213,26 @@ private final class Dialer: Sendable {
     }
 }
 
+@MainActor extension AudioLinkTests {
+    // Sound is graded as it arrives, and a new call starts afresh.
+    @Test func gradesHowSoundArrives() async throws {
+        let socket = TestSocket()
+        let link = AudioLink(connect: { socket }, retry: [])
+        link.start { _ in }
+        let feed = Task {
+            while !Task.isCancelled {
+                socket.packet()
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        defer { feed.cancel() }
+        try await waitUntil { link.level == .good }
+        #expect(link.state == .open)
+        link.stop()
+        #expect(link.level == nil)
+    }
+}
+
 extension TestSocket {
     fileprivate func packet(_ size: Int) { input.continuation.yield(Data(repeating: 1, count: size)) }
     fileprivate func packet() { input.continuation.yield(Data(repeating: 1, count: PCM.Rate.narrow.frameBytes)) }

@@ -159,6 +159,8 @@
 | `ui/src/components/CallCenter.tsx`、`Layout.tsx`、`ui/src/lib/api.ts`、`callAudio.ts`、`prefs.tsx`、`ringtone.ts`、`ui/src/pages/Calls.tsx` | 重拨进度、「AI 帮我等」、接手提醒和回听。 | 外呼重拨和排队 |
 | `internal/agent/pdu/pdu.go`、`internal/agent/service/service.go`、`calls.go`、`caller_id.go` | 认出 0 级短信（闪信）；新存下的交给 `flash.go` 归到它要说的那通来电，通话快照和响铃事件带上文字。 | 0 级短信 |
 | `internal/agent/web/api_calls.go`、`ui/src/lib/api.ts`、`ui/src/components/CallCenter.tsx`、`internal/agent/web/dist/*` | 通话状态加 `flash`，网页的来电框和通话栏显示这段文字。 | 0 级短信 |
+| `internal/agent/service/calls.go`、`call_media.go`、`call_waiting.go`、`service.go`、`internal/agent/modem/call.go`、`device.go` | 通话快照加 `Quality`：线路好坏、是谁的信号差、对方是不是没声音了；统计手机传来的声音有没有卡；断线时给正在听的人混入两声提示音。`modem.Call` 加 `Quality`、`Gone`，`Modem` 加 `ReadCell`。 | 通话信号和断线提醒 |
+| `internal/agent/web/api_calls.go`、`ui/src/lib/api.ts`、`callAudio.ts`、`ui/src/components/CallCenter.tsx`、`Visuals.tsx`、`ui/tsconfig.json`、`internal/agent/web/dist/*` | 通话状态加 `quality`，网页通话栏显示信号格和是谁的信号差。 | 通话信号和断线提醒 |
 
 合并上游时，在 `handoff` 分支运行 `git fetch upstream && git merge upstream/main`。预计上表所列的接缝文件会发生冲突。
 
@@ -208,6 +210,7 @@
 - 通话等待与保持新增 `internal/agent/media/hold_test.go`、`internal/agent/ims/hold_test.go`、`internal/agent/ims/mime.go`（从 3GPP TS 24.615 的 `multipart/mixed` 来电等待正文中提取 `application/sdp`）、`internal/agent/service/call_waiting.go` 和 `internal/agent/web/api_hold_test.go`（端到端测试加入 `internal/agent/hostvoice/e2e_test.go`）。保持期间的对话规则（路由集、重发 ACK、491、超时补 BYE）测试在 `internal/agent/ims/hold_dialog_test.go`，模组的多路指令在 `internal/agent/modem/call_test.go`，AI 代接和保持交错的情况在 `internal/agent/service/call_waiting_test.go`，网页选哪一通的测试在 `ui/test/call-focus.test.mjs`。
 - 外呼重拨和排队：自动重拨在 `internal/agent/service/redial.go`，排队状态、按键和回听在 `internal/agent/service/queue.go`、`queue_audio.go`，回铃音在 `ringback.go`，请客服稍等的录音是 `please_wait.s16le`；话术判断和断句在 `internal/agent/assistant/queue_prompt.go`、`queue_turns.go`，云端识别在 `queue.go`，短文本复核在 `queue_review.go`；测试在同目录的 `_test.go` 和 `internal/agent/service/outbound_test.go`、`internal/agent/web/outbound_test.go`。网页在 `ui/src/components/QueueHandoff.tsx`、`ui/src/lib/outbound.ts`、`queueReplay.ts`。App 的端侧提示在 `handoff-ios/HandoffKit/Sources/HandoffKit/QueueIntent.swift`、`QueueCues.swift`、`QueueSuggestion.swift` 和 `handoff-ios/Handoff/Calling/QueueSpeech.swift`。
 - 0 级短信（闪信）跟着来电显示：归到哪一通在 `internal/agent/service/flash.go`，给手机和网页的格式在 `internal/agent/web/call_flash.go`，来电推送里是 `text`（`internal/agent/notify/apple.go`），都配有测试。App 的文字在 `handoff-ios/Handoff/Calling/CallTexts.swift`；系统来电界面只能把它接在名字后面，写法在 `handoff-ios/HandoffKit/Sources/HandoffKit/FlashText.swift`，接听、拒接或结束时 `CallKitBridge` 换回原名。它照旧存进短信列表、照旧通知。走模组的卡要看模组存不存 0 级短信，而且通话中不读短信。模拟用控制接口 `flash`，界面走查是 `CallWalk/test20TextWithCall`。
+- 通话信号和断线提醒（只有主机通话量得到线路，走模组的卡只看得到手机到网关这一段）：丢包分级在 `internal/agent/quality/`（最近 5 秒里最差的一秒不算，最多抵掉 1 秒的语音，偶尔卡一下不提示）；每通电话的收包、静音包、RTCP 收包报告（`github.com/pion/rtcp`）和「对方没声音了」的判断在 `internal/agent/media/line.go`，网关现在每 5 秒也给对方发收包报告，对方在 SDP 里写明不要（`b=RS:0`、`b=RR:0`）就不发；是家里网关还是对方信号差，在 `internal/agent/service/call_quality.go` 里按出问题时模组的 LTE 信号判断，线路好的时候不问模组，责任在这次问题结束前不来回换；给手机和网页的格式在 `internal/agent/web/call_quality.go`。网关到手机、网页这一段由它们自己量：`handoff-ios/HandoffKit/Sources/HandoffKit/CallQuality.swift` 和 `ui/src/lib/callQuality.ts`，分级规则三处要一致。每通电话结束时，网关日志「通话结束」的 `line` 里有丢包、抖动、最长没声音的时间和来回时间，用来校准门限。模拟用控制接口 `line-*`、`signal-*` 和 `choke-audio`，界面走查是 `CallWalk/test21WhoseSignal`。
 
 ## 第三方依赖
 
@@ -221,6 +224,7 @@
 - `github.com/wmnsk/milenage`（MIT）：Milenage（TS 35.206）和 AUTS，`internal/agent/aka` 只包一层固定长度的接口，测试用 TS 35.208 测试集 1、3 核对。
 - `github.com/pion/sdp/v3`（MIT，只依赖 `pion/randutil`）：SDP 的读写，`internal/agent/media/sdp.go` 只管挑 AMR 格式和 RFC 3312 前置条件的几行。
 - `github.com/pion/rtp`（MIT，间接依赖 `github.com/pion/randutil`，MIT）：RTP 包的编解码和序号。抖动缓冲没用 `pion/interceptor` 的 `jitterbuffer`：它遇到丢包不会跳过、迟到的包也不丢，这些策略还得自己写，所以留着 `internal/agent/media/jitter.go`。
+- `github.com/pion/rtcp`（MIT，没有别的依赖）：RTCP 收发报告的编解码，`internal/agent/media/line.go` 决定何时发、怎么解读。丢包和断线怎么算是照 RFC 3550 自己写的，没有参考 Linphone 的通话质量代码（AGPL）。
 - 间接依赖 `github.com/google/btree`（Apache-2.0）、`golang.org/x/time`（BSD-3-Clause），都由 gVisor 带进来；`golang.org/x/term`、`golang.org/x/text` 也随它升了小版本。
 
 ## 合并时留意

@@ -21,6 +21,7 @@ import (
 	"github.com/f0rmatting/haobot/internal/agent/media"
 	"github.com/f0rmatting/haobot/internal/agent/modem"
 	"github.com/f0rmatting/haobot/internal/agent/pcm"
+	"github.com/f0rmatting/haobot/internal/agent/quality"
 	"github.com/f0rmatting/haobot/internal/agent/service"
 	"github.com/f0rmatting/haobot/internal/agent/simims"
 	"github.com/f0rmatting/haobot/internal/agent/simmodem"
@@ -401,6 +402,45 @@ func TestEndToEndFlash(t *testing.T) {
 	e.callIs(t, "the second text", func(c service.CallInfo) bool { return len(c.Flash) == 2 && c.Flash[1].Text == "请接一下" })
 	if msgs := e.messages(t); len(msgs) != 3 || msgs[0].Body != "请接一下" || msgs[0].Kind != store.KindSMS {
 		t.Errorf("messages %+v", msgs)
+	}
+}
+
+// How the voice gets here is known during a call, and whose reception is to
+// blame when it does badly; also when the far end goes without a word.
+func TestEndToEndQuality(t *testing.T) {
+	e := startEndToEnd(t)
+	e.control(t, "/devices/sim0/call", `{"from":"13900000002"}`)
+	e.callIs(t, "ringing", func(c service.CallInfo) bool { return c.State == modem.CallIncoming })
+	if err := e.svc.Answer(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.callIs(t, "answered", func(c service.CallInfo) bool { return c.State == modem.CallActive })
+	if strings.Contains(e.svc.Snapshot().Audio.Error, media.ErrNoCodec.Error()) {
+		t.Skip("no AMR codec in this build")
+	}
+	e.callIs(t, "a good line", func(c service.CallInfo) bool {
+		return c.Quality == service.CallQuality{Line: quality.Good}
+	})
+	e.control(t, "/devices/sim0/signal-weak", "")
+	e.control(t, "/devices/sim0/line-lossy", "")
+	waitFor(t, 8*time.Second, "loss at home", func() bool {
+		c := e.svc.Snapshot().Calls
+		return len(c) == 1 && c[0].Quality == service.CallQuality{Line: quality.Poor, Side: service.SideHome}
+	})
+	e.control(t, "/devices/sim0/line-dead", "")
+	waitFor(t, 10*time.Second, "the far end gone", func() bool {
+		c := e.svc.Snapshot().Calls
+		return len(c) == 1 && c[0].Quality.Gone && c[0].Quality.Side == service.SideHome && c[0].State == modem.CallActive
+	})
+	e.control(t, "/devices/sim0/line-good", "")
+	e.callIs(t, "the far end back", func(c service.CallInfo) bool { return !c.Quality.Gone })
+	if err := e.svc.Hangup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.noCalls(t)
+	waitFor(t, time.Second, "the count", func() bool { return strings.Contains(e.logs.String(), "msg=通话结束") })
+	if _, line, _ := strings.Cut(e.logs.String(), "收到的语音丢 "); !strings.Contains(line, "对方的收包报告 ") {
+		t.Errorf("log: %.300s", line)
 	}
 }
 

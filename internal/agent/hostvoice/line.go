@@ -604,7 +604,7 @@ func (l *line) Calls(context.Context) ([]modem.Call, error) {
 	}
 	var out []modem.Call
 	for _, c := range ua.Calls() {
-		out = append(out, modem.Call{ID: c.ID, Incoming: c.Incoming, State: callStates[c.State], Number: c.Number, Codec: c.Codec, Rate: c.Rate, SuperWideband: c.SuperWideband})
+		out = append(out, modem.Call{ID: c.ID, Incoming: c.Incoming, State: callStates[c.State], Number: c.Number, Codec: c.Codec, Rate: c.Rate, SuperWideband: c.SuperWideband, Quality: c.Quality.Level, Gone: c.Quality.Gone})
 	}
 	return out, nil
 }

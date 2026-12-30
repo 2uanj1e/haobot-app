@@ -215,6 +215,10 @@ def reset_simulated_calls(single):
         return sorted(c["id"] for c in cards) == sorted(expected.values()) and all(not c["calls"] for c in cards)
 
     until("The simulated modem and gateway did not return to idle.", 20, idle)
+    if HOST_VOICE:
+        for name in expected:
+            for action in ("line-good", "signal-good", "restore-audio"):
+                output(*curl, "-f", "-X", "POST", "-o", os.devnull, f"{url}/{name}/{action}")
 
 
 def rule_fixture(pages, focus=False):

@@ -137,6 +137,14 @@ func (s *Service) PauseSimAudio(pause bool) {
 	}
 }
 
+// ChokeSimAudio has the call reach the phones and pages in fits and starts, as
+// over a bad network of theirs: half of every second is missing.
+func (s *Service) ChokeSimAudio(choke bool) {
+	s.audioMu.Lock()
+	s.simAudioChoked = choke
+	s.audioMu.Unlock()
+}
+
 func (s *Service) disconnectMedia() {
 	s.audioMu.Lock()
 	s.media = CallInfo{}

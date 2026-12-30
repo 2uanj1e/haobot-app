@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/f0rmatting/haobot/internal/agent/quality"
 )
 
 const (
@@ -42,6 +44,10 @@ type Call struct {
 	// SuperWideband: the other side can hear more than 8 kHz of sound from us.
 	// Known while a call to us still rings.
 	SuperWideband bool
+	// Quality is how the voice of a call that is up gets through on a host
+	// line, and Gone that nothing comes from the far end any more.
+	Quality quality.Level
+	Gone    bool
 }
 
 // parseCalls reads AT+CLCC lines. EC20 also lists its data connections

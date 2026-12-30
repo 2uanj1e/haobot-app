@@ -281,10 +281,10 @@ func TestCDCZeroLengthPacket(t *testing.T) {
 
 func TestCDCPollsWithoutNotification(t *testing.T) {
 	old := cdcPollAfter
-	cdcPollAfter = 50 * time.Millisecond
+	cdcPollAfter = 300 * time.Millisecond // the fake takes a moment for its reply
 	t.Cleanup(func() { cdcPollAfter = old })
 	link, _, port := openFake(t, false)
-	s := startIMS(t, link, 10*time.Second)
+	s := startIMS(t, link, 30*time.Second)
 	if !port.Connected() || s.Addr != cdcSettings.Addr {
 		t.Fatalf("not connected: %+v", s)
 	}
@@ -340,7 +340,7 @@ func TestCDCReadControlHonoursCtx(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("ReadControl = %v", err)
 		}
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		t.Fatal("ReadControl ignored ctx")
 	}
 }

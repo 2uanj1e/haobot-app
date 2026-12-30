@@ -10,7 +10,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
@@ -178,16 +180,13 @@ func hostServiceWith(t *testing.T, opts Options) (*Service, *healthModem, contex
 const helloPDU = "07911326040000F0040B911346610089F60000208062917314080AE8329BFD4697D9EC37"
 
 func TestHostSMS(t *testing.T) {
-	line := newFakeLine()
-	svc, _, _, _ := hostService(t, line)
+	var announced atomic.Int32
+	svc, _, _, _ := hostServiceWith(t, Options{
+		HostVoice:   func(context.Context, HostVoiceEnv) (HostVoice, error) { return newFakeLine(), nil },
+		VoiceChoice: hostChosen,
+		OnMessages:  func(msgs []store.Message) { announced.Add(int32(len(msgs))) },
+	})
 	ctx := context.Background()
-	var mu sync.Mutex
-	announced := 0
-	svc.opts.OnMessages = func(msgs []store.Message) {
-		mu.Lock()
-		announced += len(msgs)
-		mu.Unlock()
-	}
 	total := func() int {
 		t.Helper()
 		_, n, err := svc.store.ListMessages(ctx, store.Filter{}, 10, 0)
@@ -207,8 +206,9 @@ func TestHostSMS(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if n := total(); n != 1 || announced != 1 {
-		t.Fatalf("%d messages, %d announced, want one", n, announced)
+	waitFor(t, "the announcement", func() bool { return announced.Load() > 0 }) // the service itself may be at it
+	if n := total(); n != 1 || announced.Load() != 1 {
+		t.Fatalf("%d messages, %d announced, want one", n, announced.Load())
 	}
 	// Nor is it new when the module then lists it too.
 	if incoming, err := svc.keepPDU(ctx, strings.ToLower(helloPDU), "ME 第 0 条短信", time.Now()); !incoming || err != nil {
@@ -248,19 +248,19 @@ func TestHostSMS(t *testing.T) {
 		}
 	}
 	// Text with the card's identifier is still text.
-	if err := svc.hostSMS(ctx, ctx, "00040B911346610089F67F00208062917314080AE8329BFD4697D9EC37"); err != nil || total() != 2 || announced != 2 {
-		t.Errorf("%d messages, %d announced, %v", total(), announced, err)
+	if err := svc.hostSMS(ctx, ctx, "00040B911346610089F67F00208062917314080AE8329BFD4697D9EC37"); err != nil || total() != 2 || announced.Load() != 2 {
+		t.Errorf("%d messages, %d announced, %v", total(), announced.Load(), err)
 	}
 
 	// As the program stops nothing is announced any more: the message waits
 	// for the next start.
 	over, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := svc.hostSMS(ctx, over, "00040B911346610089F60000208062917314080AE8329BFD4697D9EC37"); err != nil || total() != 2 || announced != 2 {
-		t.Errorf("%d messages, %d announced, %v", total(), announced, err)
+	if err := svc.hostSMS(ctx, over, "00040B911346610089F60000208062917314080AE8329BFD4697D9EC37"); err != nil || total() != 2 || announced.Load() != 2 {
+		t.Errorf("%d messages, %d announced, %v", total(), announced.Load(), err)
 	}
-	if err := svc.assemble(ctx, time.Now()); err != nil || total() != 3 || announced != 3 {
-		t.Errorf("%d messages, %d announced, %v", total(), announced, err)
+	if err := svc.assemble(ctx, time.Now()); err != nil || total() != 3 || announced.Load() != 3 {
+		t.Errorf("%d messages, %d announced, %v", total(), announced.Load(), err)
 	}
 
 	// Without the store the network must keep it.
@@ -311,16 +311,18 @@ func TestHostDialAnswerHangupDTMF(t *testing.T) {
 }
 
 func TestHostChangesTriggerUpdate(t *testing.T) {
-	line := newFakeLine()
-	svc, _, _, _ := hostService(t, line)
-	start := time.Now()
-	line.set(func(f *fakeLine) {
-		f.calls = []modem.Call{{ID: 4, Incoming: true, State: modem.CallIncoming, Number: "13900000002"}}
+	synctest.Test(t, func(t *testing.T) {
+		line := newFakeLine()
+		svc, _, _, _ := hostService(t, line)
+		synctest.Wait() // the service has nothing else to do
+		line.set(func(f *fakeLine) {
+			f.calls = []modem.Call{{ID: 4, Incoming: true, State: modem.CallIncoming, Number: "13900000002"}}
+		})
+		synctest.Wait() // no time passes: it is the change that has the service look
+		if c := currentCalls(svc); len(c) != 1 {
+			t.Fatalf("calls %+v", c)
+		}
 	})
-	waitFor(t, "call", func() bool { return len(currentCalls(svc)) == 1 })
-	if d := time.Since(start); d > 100*time.Millisecond {
-		t.Fatalf("call showed after %v", d)
-	}
 }
 
 func TestHostAudioUsesLine(t *testing.T) {

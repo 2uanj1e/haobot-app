@@ -458,7 +458,7 @@ func TestListenPair(t *testing.T) {
 		open++
 		return &counted{open: &open}, nil
 	}
-	c, port, err := ListenPair(listen, 100, 10)
+	c, port, err := ListenPair(listen, 104, 3) // so few that its 50 picks do not all miss 108
 	if err != nil || port != 108 || open != 2 {
 		t.Fatalf("port %d, %d open, %v", port, open, err)
 	}
@@ -466,7 +466,7 @@ func TestListenPair(t *testing.T) {
 		t.Fatalf("%d left open", open)
 	}
 	taken[109] = true
-	if _, _, err := ListenPair(listen, 100, 10); err == nil || open != 0 {
+	if _, _, err := ListenPair(listen, 104, 3); err == nil || open != 0 {
 		t.Fatalf("%v, %d open", err, open)
 	}
 }

@@ -495,7 +495,7 @@ func TestOpenAsksAgainWhenTheServerHangsUp(t *testing.T) {
 // It must not be taken for the answer to that.
 func TestOpenDoesNotMixUpLateReplies(t *testing.T) {
 	defer func(d time.Duration) { replyLimit = d }(replyLimit)
-	replyLimit = 300 * time.Millisecond
+	replyLimit = 1500 * time.Millisecond
 	for _, rates := range []service.AssistantRates{narrow, wide, evs} {
 		var dials atomic.Int64
 		at := make(chan audioFormat, 10) // what each connection's server is at in the end
@@ -518,8 +518,10 @@ func TestOpenDoesNotMixUpLateReplies(t *testing.T) {
 				if e["type"] != "session.update" {
 					continue
 				}
-				if late {
-					time.Sleep(replyLimit + 100*time.Millisecond)
+				if late { // once it is asked again: over this connection, or a second
+					for end := time.Now().Add(2 * replyLimit); dials.Load() < 2 && time.Now().Before(end); {
+						time.Sleep(5 * time.Millisecond)
+					}
 				}
 				last.in, last.out = formatOf(e)
 				e["type"] = "session.updated"
@@ -546,8 +548,9 @@ func TestOpenDoesNotMixUpLateReplies(t *testing.T) {
 // A server that did not answer has refused nothing: the format that every model
 // has is asked for again when the others do not do.
 func TestOpenAsksAgainAfterSilence(t *testing.T) {
-	defer func(d time.Duration) { replyLimit = d }(replyLimit)
-	replyLimit = 300 * time.Millisecond
+	was := replyLimit
+	t.Cleanup(func() { replyLimit = was })
+	replyLimit = 1500 * time.Millisecond
 	own := func(r service.AssistantRates) audioFormat { return audioFormat{r.Hears, r.Speaks} }
 	plain := audioFormat{16000, 16000}
 	for _, server := range []struct {
@@ -568,6 +571,7 @@ func TestOpenAsksAgainAfterSilence(t *testing.T) {
 	} {
 		for _, rates := range []service.AssistantRates{narrow, wide, evs} {
 			t.Run(fmt.Sprintf("%s, %v", server.name, rates), func(t *testing.T) {
+				t.Parallel() // they mostly wait
 				var dials atomic.Int64
 				var asked []audioFormat
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -603,7 +607,7 @@ func TestOpenAsksAgainAfterSilence(t *testing.T) {
 					}
 				}))
 				defer srv.Close()
-				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 				defer cancel()
 				ss, err := open(ctx, DefaultConfig(), "ws"+strings.TrimPrefix(srv.URL, "http"), "k", rates)
 				if err == nil {

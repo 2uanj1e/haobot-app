@@ -617,7 +617,6 @@ func TestSMSCentre(t *testing.T) {
 // What the network may answer, and what SendSMS makes of it.
 func TestSendSMSOutcomes(t *testing.T) {
 	was := submitWait
-	submitWait = 300 * time.Millisecond
 	defer func() { submitWait = was }()
 	telOnly := func(o simims.Outcome) func(simims.Submission) simims.Outcome {
 		return func(s simims.Submission) simims.Outcome {
@@ -639,7 +638,7 @@ func TestSendSMSOutcomes(t *testing.T) {
 		"report names no message":  {always(simims.Outcome{Unlinked: true}), "", 1},
 		"late report":              {always(simims.Outcome{After: 150 * time.Millisecond}), "", 1},
 		"no report":                {always(simims.Outcome{Silent: true}), "对方可能已经收到", 1},
-		"report too late":          {always(simims.Outcome{After: 600 * time.Millisecond}), "对方可能已经收到", 1},
+		"report too late":          {always(simims.Outcome{After: 1500 * time.Millisecond}), "对方可能已经收到", 1},
 		"tel: not taken":           {telOnly(simims.Outcome{Status: 416}), "", 2},
 		"neither taken": {func(s simims.Submission) simims.Outcome {
 			if strings.HasPrefix(s.URI, "tel:") {
@@ -653,6 +652,10 @@ func TestSendSMSOutcomes(t *testing.T) {
 		"a cause that means little": {always(simims.Outcome{Cause: 111}), "网络没发出这条短信（原因 111，短信中心 0xC0）", 1},
 	} {
 		t.Run(name, func(t *testing.T) {
+			submitWait = 5 * time.Second
+			if c.want == "对方可能已经收到" { // it runs out
+				submitWait = 300 * time.Millisecond
+			}
 			e := texting(t, simims.Config{}, &inbox{})
 			got := e.submissions(c.decide)
 			err := e.ua.SendSMS(ctxT(t), centreNumber, submitTPDU)
@@ -717,17 +720,18 @@ func TestReportBeforeAnswerTraced(t *testing.T) {
 	var tr traces
 	e := texting(t, simims.Config{}, &inbox{}, func(c *Config) { c.Trace = tr.add })
 	e.submissions(func(simims.Submission) simims.Outcome {
-		return simims.Outcome{Early: true, After: 100 * time.Millisecond}
+		return simims.Outcome{Early: true, After: 600 * time.Millisecond}
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	if err := e.ua.SendSMS(ctx, centreNumber, submitTPDU); err != nil {
 		t.Fatal(err)
 	}
-	if tr.has("← 202 Accepted") {
-		t.Fatal("the report was not first")
-	}
 	cancel()
-	waitFor(t, time.Second, "the answer", func() bool { return tr.has("← 202 Accepted") })
+	waitFor(t, 3*time.Second, "the answer", func() bool { return tr.has("← 202 Accepted") })
+	got := strings.Join(tr.all(), "\n")
+	if n := strings.Index(got, "← MESSAGE"); n < 0 || n > strings.Index(got, "← 202 Accepted") {
+		t.Errorf("the report was not first:\n%s", got)
+	}
 	if tr.has("× MESSAGE") {
 		t.Errorf("traces %q", tr.all())
 	}
@@ -773,6 +777,7 @@ func TestSendSMSCutShort(t *testing.T) {
 			sent := make(chan error, 1)
 			go func() { sent <- e.ua.SendSMS(ctx, centreNumber, submitTPDU) }()
 			waitFor(t, 3*time.Second, "the message", func() bool { return len(got()) == 1 && tr.has("← 202 Accepted") })
+			time.Sleep(500 * time.Millisecond) // for SendSMS to take that in
 			if stopUA {
 				e.stop()
 			} else {
@@ -851,14 +856,16 @@ func TestReportToNothing(t *testing.T) {
 	var logs lockedBuffer
 	e := texting(t, simims.Config{}, &in, func(c *Config) { c.Log = slog.New(slog.NewTextHandler(&logs, nil)) })
 	for _, rp := range []string{"0307", "0507" + "0129"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		status, report, err := e.core.SendMessage(ctx, testNumber, smsType, unhex(rp))
 		cancel()
 		if status != 200 || report != nil || !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("%s: status %d, report %x, %v", rp, status, report, err)
 		}
 	}
-	if n := strings.Count(logs.String(), "没有短信在等它"); n != 2 || len(in.all()) != 0 {
+	warnings := func() int { return strings.Count(logs.String(), "没有短信在等它") }
+	waitFor(t, 3*time.Second, "the warnings", func() bool { return warnings() >= 2 })
+	if n := warnings(); n != 2 || len(in.all()) != 0 {
 		t.Errorf("%d warnings, messages %q", n, in.all())
 	}
 }

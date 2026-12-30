@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -152,40 +153,42 @@ func TestParseCallsSkipsDataConnections(t *testing.T) {
 }
 
 func TestLateReplyIsNotTakenForTheNext(t *testing.T) {
-	host, device := net.Pipe()
-	s := NewSession(host)
-	t.Cleanup(func() { s.Close(); device.Close() })
-	reader := bufio.NewReader(device)
-	write := func(text string) { device.Write([]byte(strings.ReplaceAll(text, "\n", "\r\n"))) }
-	go func() {
-		for {
-			cmd, err := reader.ReadString('\r')
-			if err != nil {
-				return
+	synctest.Test(t, func(t *testing.T) {
+		host, device := net.Pipe()
+		s := NewSession(host)
+		t.Cleanup(func() { s.Close(); device.Close() })
+		reader := bufio.NewReader(device)
+		write := func(text string) { device.Write([]byte(strings.ReplaceAll(text, "\n", "\r\n"))) }
+		go func() {
+			for {
+				cmd, err := reader.ReadString('\r')
+				if err != nil {
+					return
+				}
+				switch strings.TrimSuffix(cmd, "\r") {
+				case "AT+CMGL=4":
+					// Answered only after the command was given up on.
+					time.Sleep(150 * time.Millisecond)
+					write("\n+CMGL: 1,1,,20\nLATE\n\nOK\n")
+				case "AT+CMEE?":
+					write("\n+CMEE: 1\n\nOK\n")
+				case "AT+CSQ":
+					write("\n+CSQ: 20,99\n\nOK\n")
+				}
 			}
-			switch strings.TrimSuffix(cmd, "\r") {
-			case "AT+CMGL=4":
-				// Answered only after the command was given up on.
-				time.Sleep(150 * time.Millisecond)
-				write("\n+CMGL: 1,1,,20\nLATE\n\nOK\n")
-			case "AT+CMEE?":
-				write("\n+CMEE: 1\n\nOK\n")
-			case "AT+CSQ":
-				write("\n+CSQ: 20,99\n\nOK\n")
-			}
-		}
-	}()
+		}()
 
-	_, err := s.Command(context.Background(), "AT+CMGL=4", 50*time.Millisecond)
-	if !errors.Is(err, ErrTimeout) || !s.Stale() {
-		t.Fatalf("err = %v, stale = %v; want a timeout", err, s.Stale())
-	}
-	time.Sleep(50 * time.Millisecond) // the late reply is on its way
-	lines, err := s.Command(context.Background(), "AT+CSQ", time.Second)
-	if err != nil || len(lines) != 1 || lines[0] != "+CSQ: 20,99" {
-		t.Fatalf("AT+CSQ = %q, %v; the late AT+CMGL reply leaked in", lines, err)
-	}
-	if s.Stale() {
-		t.Fatal("still stale after the modem answered")
-	}
+		_, err := s.Command(context.Background(), "AT+CMGL=4", 50*time.Millisecond)
+		if !errors.Is(err, ErrTimeout) || !s.Stale() {
+			t.Fatalf("err = %v, stale = %v; want a timeout", err, s.Stale())
+		}
+		time.Sleep(50 * time.Millisecond) // the late reply is on its way
+		lines, err := s.Command(context.Background(), "AT+CSQ", time.Second)
+		if err != nil || len(lines) != 1 || lines[0] != "+CSQ: 20,99" {
+			t.Fatalf("AT+CSQ = %q, %v; the late AT+CMGL reply leaked in", lines, err)
+		}
+		if s.Stale() {
+			t.Fatal("still stale after the modem answered")
+		}
+	})
 }

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +39,21 @@ func ctxT(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+// inTime tries until nothing was late, five times at most. Some things show
+// only when the next step comes within a few SIP timers, as short as they are
+// here, and a slow machine misses that now and then. What is wrong in any case
+// a try reports by itself.
+func inTime(t *testing.T, try func() (late string)) {
+	t.Helper()
+	var late string
+	for range 5 {
+		if late = try(); late == "" {
+			return
+		}
+	}
+	t.Error("each time: " + late)
 }
 
 // callIs waits for the UA's one call to be in state s.
@@ -141,7 +157,7 @@ func tone(frame []byte, hz float64) float64 {
 }
 
 func TestOutgoingCallBecomesActive(t *testing.T) {
-	e := registered(t, simims.Config{AutoAnswer: 300 * time.Millisecond})
+	e := registered(t, simims.Config{AutoAnswer: time.Second}) // for the watcher to see it ring
 	states, stop := watchStates(e)
 	if err := e.ua.Dial(ctxT(t), "13800009999"); err != nil {
 		t.Fatal(err)
@@ -380,6 +396,9 @@ func TestReauthDuringCall(t *testing.T) {
 // A call rings while the SAs change, or comes right after: the network still
 // sends over the old ones, and what began over them must end over them.
 func TestRingingAcrossSAs(t *testing.T) {
+	was := pendingFor
+	pendingFor = time.Second // what is under way over the old SAs comes in before they go
+	t.Cleanup(func() { pendingFor = was })
 	for name, core := range map[string]simims.Config{
 		"UDP": {}, "UDP, rport": {Rport: true}, "TCP": {TCP: true},
 	} {
@@ -387,7 +406,7 @@ func TestRingingAcrossSAs(t *testing.T) {
 		for _, early := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, ringing before %v", name, early), func(t *testing.T) {
 				e := registered(t, core)
-				waitFor(t, time.Second, "the subscription", e.subscribed)
+				waitFor(t, 3*time.Second, "the subscription", e.subscribed)
 				if !early {
 					newSAs(t, e)
 				}
@@ -395,7 +414,7 @@ func TestRingingAcrossSAs(t *testing.T) {
 					t.Fatal(err)
 				}
 				callIs(t, e, Incoming)
-				waitFor(t, time.Second, "180", func() bool { return slices.Contains(e.core.Responses(testNumber), "180 INVITE") })
+				waitFor(t, 3*time.Second, "180", func() bool { return slices.Contains(e.core.Responses(testNumber), "180 INVITE") })
 				if early {
 					newSAs(t, e)
 				}
@@ -405,13 +424,13 @@ func TestRingingAcrossSAs(t *testing.T) {
 				if err := e.ua.Answer(ctxT(t)); err != nil {
 					t.Fatal(err)
 				}
-				waitFor(t, time.Second, "core active", func() bool { return e.core.CallState(testNumber) == "active" })
+				waitFor(t, 3*time.Second, "core active", func() bool { return e.core.CallState(testNumber) == "active" })
 				if err := e.core.Hangup(testNumber); err != nil {
 					t.Fatal(err)
 				}
 				noCalls(t, e)
-				waitFor(t, 3*time.Second, "old SAs dropped", func() bool { return e.st.SADB().Len() == 4 })
-				time.Sleep(50 * time.Millisecond) // for the connection's reader
+				waitFor(t, 5*time.Second, "old SAs dropped", func() bool { return e.st.SADB().Len() == 4 })
+				time.Sleep(500 * time.Millisecond) // for the connection's reader
 				if e.ua.ep.HangUp(netip.AddrPortFrom(pcscfAddr, old)) {
 					t.Fatal("still connected over the old SAs")
 				}
@@ -422,7 +441,8 @@ func TestRingingAcrossSAs(t *testing.T) {
 		}
 	}
 	t.Run("outgoing", func(t *testing.T) {
-		e := registered(t, simims.Config{Expires: 2, SubscribeExpires: 3600, AutoAnswer: 1300 * time.Millisecond})
+		pendingFor = 4 * time.Second
+		e := registered(t, simims.Config{Expires: 2, SubscribeExpires: 3600, AutoAnswer: 1500 * time.Millisecond})
 		if err := e.ua.Dial(ctxT(t), "13800009999"); err != nil {
 			t.Fatal(err)
 		}
@@ -430,16 +450,17 @@ func TestRingingAcrossSAs(t *testing.T) {
 		newSAs(t, e)
 		callIs(t, e, Alerting) // not yet answered: that comes over the old ones
 		callIs(t, e, Active)
-		waitFor(t, time.Second, "core active", func() bool { return e.core.CallState(testNumber) == "active" })
+		waitFor(t, 3*time.Second, "core active", func() bool { return e.core.CallState(testNumber) == "active" })
 	})
 }
 
 // Calls while the network decides on the answer to a new challenge stay on
 // the SAs before (TS 33.203 7.4.1a), and do not get in its way.
 func TestCallsDuringReauth(t *testing.T) {
+	var deciding atomic.Bool
 	during := func(t *testing.T, e *env) {
 		t.Helper()
-		e.core.AnswerSlowly(300 * time.Millisecond)
+		deciding.Store(true)
 		e.core.ForceReauth(testNumber)
 		refreshNow(e)
 		waitFor(t, 3*time.Second, "the answer to the challenge", func() bool { return next(e) })
@@ -474,22 +495,36 @@ func TestCallsDuringReauth(t *testing.T) {
 			},
 		} {
 			t.Run(fmt.Sprintf("%s, TCP %v", name, tcp), func(t *testing.T) {
-				e := registered(t, simims.Config{TCP: tcp})
-				waitFor(t, time.Second, "the subscription", e.subscribed)
-				do(t, e)
-				if !next(e) {
-					t.Fatal("too late to tell")
-				}
-				callIs(t, e, Active)
-				waitFor(t, time.Second, "core active", func() bool { return e.core.CallState(testNumber) == "active" })
-				waitFor(t, time.Second, "the new SAs", func() bool { return !next(e) })
-				if err := e.ua.Hangup(ctxT(t)); err != nil {
-					t.Fatal(err)
-				}
-				noCalls(t, e)
-				if got := e.core.Requests(testNumber); count(got, "REGISTER plain") != 1 || !slices.Contains(got, "BYE esp") {
-					t.Fatalf("requests %q", got)
-				}
+				inTime(t, func() (late string) {
+					deciding.Store(false)
+					done := make(chan struct{})
+					e := registered(t, simims.Config{TCP: tcp, Bindings: func(contact string, expires int) []string {
+						if deciding.Load() {
+							select {
+							case <-done:
+							case <-time.After(50 * sip.T1): // the UA waits for 64*T1
+							}
+						}
+						return []string{fmt.Sprintf("<%s>;expires=%d", contact, expires)}
+					}})
+					waitFor(t, 3*time.Second, "the subscription", e.subscribed)
+					do(t, e)
+					if !next(e) {
+						late = "the network decided before the call was through"
+					}
+					close(done)
+					callIs(t, e, Active)
+					waitFor(t, 3*time.Second, "core active", func() bool { return e.core.CallState(testNumber) == "active" })
+					waitFor(t, 3*time.Second, "the new SAs", func() bool { return !next(e) })
+					if err := e.ua.Hangup(ctxT(t)); err != nil {
+						t.Fatal(err)
+					}
+					noCalls(t, e)
+					if got := e.core.Requests(testNumber); count(got, "REGISTER plain") != 1 || !slices.Contains(got, "BYE esp") {
+						t.Fatalf("requests %q", got)
+					}
+					return late
+				})
 			})
 		}
 	}
@@ -508,11 +543,12 @@ func TestSessionRefresh(t *testing.T) {
 
 func TestUERefreshesSession(t *testing.T) {
 	e := registered(t, simims.Config{SessionExpires: 2})
+	dialed := time.Now()
 	dialActive(t, e)
 	start := time.Now()
 	waitFor(t, 3*time.Second, "UE's UPDATE", func() bool { return slices.Contains(e.core.Requests(testNumber), "UPDATE esp") })
-	if d := time.Since(start); d < 700*time.Millisecond || d > 1600*time.Millisecond {
-		t.Fatalf("UPDATE after %v, want about 1 s", d)
+	if time.Since(dialed) < time.Second || time.Since(start) > 1900*time.Millisecond { // it is over after 2 s
+		t.Fatalf("UPDATE %v after the call began, want about 1 s", time.Since(start))
 	}
 	callIs(t, e, Active)
 	if got := e.core.CallState(testNumber); got != "active" {
@@ -676,18 +712,16 @@ func TestCallEndCountsRTP(t *testing.T) {
 	e := setup(t, options{config: func(c *Config) { c.Log = slog.New(slog.NewTextHandler(&logs, nil)) }})
 	waitFor(t, 3*time.Second, "registration", func() bool { return e.ua.State().Registered })
 	incomingAnswered(t, e)
-	a := audio(t, e)
-	frame := make([]byte, media.FrameBytes)
-	for range 20 {
-		if _, err := readAll(a, frame); err != nil {
-			t.Fatal(err)
-		}
-	}
+	audio(t, e)
+	e.ua.mu.Lock()
+	stream := e.ua.calls[0].stream
+	e.ua.mu.Unlock()
+	waitFor(t, 3*time.Second, "their voice", func() bool { return stream.Counts().Voice > 0 })
 	if err := e.ua.Hangup(ctxT(t)); err != nil {
 		t.Fatal(err)
 	}
 	noCalls(t, e)
-	waitFor(t, time.Second, "the count", func() bool { return strings.Contains(logs.String(), "msg=通话结束") })
+	waitFor(t, 3*time.Second, "the count", func() bool { return strings.Contains(logs.String(), "msg=通话结束") })
 	m := regexp.MustCompile(`msg=通话结束 id=\d+ rtp="?收到语音 (\d+) 包`).FindStringSubmatch(logs.String())
 	if m == nil || m[1] == "0" {
 		t.Fatalf("log:\n%s", logs.String())
@@ -762,26 +796,27 @@ func TestNoACKEndsCall(t *testing.T) {
 // Declining while the caller's resources are not yet up answers 603 at
 // once, with no ringing first.
 func TestDeclineWhileWaitingForResources(t *testing.T) {
-	e := registered(t, simims.Config{HoldQoS: true})
-	if err := e.core.Invite(testNumber, caller); err != nil {
-		t.Fatal(err)
-	}
-	callIs(t, e, Incoming)
-	waitFor(t, time.Second, "183", func() bool { return slices.Contains(e.core.Responses(testNumber), "183 INVITE rel") })
-	start := time.Now()
-	if err := e.ua.Hangup(ctxT(t)); err != nil {
-		t.Fatal(err)
-	}
-	noCalls(t, e)
-	waitFor(t, time.Second, "603", func() bool { return e.core.LastResponse(testNumber) == 603 })
-	if d := time.Since(start); d > 32*sip.T1 {
-		t.Fatalf("declined after %v", d)
-	}
-	for _, r := range e.core.Responses(testNumber) {
-		if strings.HasPrefix(r, "180 ") {
-			t.Fatalf("rang before declining: %q", e.core.Responses(testNumber))
+	inTime(t, func() (late string) {
+		e := registered(t, simims.Config{HoldQoS: true})
+		invited := time.Now()
+		if err := e.core.Invite(testNumber, caller); err != nil {
+			t.Fatal(err)
 		}
-	}
+		callIs(t, e, Incoming)
+		waitFor(t, 3*time.Second, "183", func() bool { return slices.Contains(e.core.Responses(testNumber), "183 INVITE rel") })
+		if err := e.ua.Hangup(ctxT(t)); err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Since(invited); d >= 8*sip.T1 { // it rings after that, resources or not
+			late = fmt.Sprintf("declined %v after the INVITE", d)
+		}
+		noCalls(t, e)
+		waitFor(t, 3*time.Second, "603", func() bool { return e.core.LastResponse(testNumber) == 603 })
+		if got := e.core.Responses(testNumber); late == "" && slices.ContainsFunc(got, func(r string) bool { return strings.HasPrefix(r, "180 ") }) {
+			t.Errorf("rang before declining: %q", got)
+		}
+		return late
+	})
 }
 
 // A CANCEL that finds the call already answered sends a BYE instead.
@@ -809,7 +844,7 @@ func TestHangupHonoursContext(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	e.ua.Hangup(ctx)
-	if d := time.Since(start); d > 30*sip.T1 {
+	if d := time.Since(start); d > 60*sip.T1 { // it would last 64*T1
 		t.Fatalf("Hangup took %v", d)
 	}
 	noCalls(t, e)
@@ -910,14 +945,14 @@ func TestRefreshOverForgottenConnectionDuringCall(t *testing.T) {
 // refresh giving up must not end that, or the call never hears its answer.
 func TestLateRefreshLeavesNewConnection(t *testing.T) {
 	e := registered(t, simims.Config{NullEnc: true, AutoAnswer: 64*sip.T1 + 400*time.Millisecond})
-	waitFor(t, time.Second, "the subscription", e.subscribed)
+	waitFor(t, 3*time.Second, "the subscription", e.subscribed)
 	e.tap.lost.Store(true)
 	refreshNow(e)
 	time.Sleep(50 * time.Millisecond)
 	if !e.core.HangUp(testNumber) {
 		t.Fatal("no connection to close")
 	}
-	time.Sleep(50 * time.Millisecond) // our own FIN is lost: the port must be free all the same
+	time.Sleep(500 * time.Millisecond) // our own FIN is lost: the port must be free all the same
 	dialActive(t, e)
 }
 

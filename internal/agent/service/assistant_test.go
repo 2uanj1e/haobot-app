@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
@@ -223,30 +224,32 @@ func TestURCsRoutedToTheATPort(t *testing.T) {
 }
 
 func TestAssistantLeavesCallWhenModelDown(t *testing.T) {
-	ai := &fakeAssistant{delay: 300 * time.Millisecond, readyErr: errors.New("连接实时语音接口失败（503）"), done: make(chan struct{})}
-	svc, st, fake, _ := healthService(t, Options{Assistant: ai})
+	synctest.Test(t, func(t *testing.T) {
+		ai := &fakeAssistant{delay: 300 * time.Millisecond, readyErr: errors.New("连接实时语音接口失败（503）"), done: make(chan struct{})}
+		svc, st, fake, _ := healthService(t, Options{Assistant: ai})
 
-	fake.ring(modem.Call{ID: 3, Incoming: true, State: modem.CallIncoming, Number: "13800000008"})
-	waitFor(t, "pickup scheduled", func() bool { return !svc.Snapshot().Assistant.AnswerAt.IsZero() })
-	waitFor(t, "pickup called off", func() bool { return svc.Snapshot().Assistant.AnswerAt.IsZero() })
-	time.Sleep(1500 * time.Millisecond)
-	if fake.saw("ATA") {
-		t.Fatal("answered a call the assistant cannot talk on")
-	}
-	if len(currentCalls(svc)) != 1 {
-		t.Fatal("the call stopped ringing")
-	}
-	events, _, err := st.ListEvents(context.Background(), store.EventFilter{}, 20, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, e := range events {
-		found = found || strings.Contains(e.Text, "AI 助手没有接听")
-	}
-	if !found {
-		t.Fatalf("no log entry explains the unanswered call: %+v", events)
-	}
+		fake.ring(modem.Call{ID: 3, Incoming: true, State: modem.CallIncoming, Number: "13800000008"})
+		waitFor(t, "pickup scheduled", func() bool { return !svc.Snapshot().Assistant.AnswerAt.IsZero() })
+		waitFor(t, "pickup called off", func() bool { return svc.Snapshot().Assistant.AnswerAt.IsZero() })
+		time.Sleep(1500 * time.Millisecond)
+		if fake.saw("ATA") {
+			t.Fatal("answered a call the assistant cannot talk on")
+		}
+		if len(currentCalls(svc)) != 1 {
+			t.Fatal("the call stopped ringing")
+		}
+		events, _, err := st.ListEvents(context.Background(), store.EventFilter{}, 20, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, e := range events {
+			found = found || strings.Contains(e.Text, "AI 助手没有接听")
+		}
+		if !found {
+			t.Fatalf("no log entry explains the unanswered call: %+v", events)
+		}
+	})
 }
 
 func TestFailedPickupLeavesCallToOwner(t *testing.T) {

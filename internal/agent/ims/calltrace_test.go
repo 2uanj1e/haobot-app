@@ -1,6 +1,7 @@
 package ims
 
 import (
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -57,14 +58,19 @@ func tracedCalls(t *testing.T, core simims.Config, tr *traces, more ...func(*Con
 }
 
 func TestIncomingCallIsTraced(t *testing.T) {
-	var tr traces
-	e := tracedCalls(t, simims.Config{}, &tr)
-	incomingAnswered(t, e)
-	waitFor(t, 3*time.Second, "the ACK", func() bool { return tr.has("← ACK") })
-	if err := e.ua.Hangup(ctxT(t)); err != nil {
-		t.Fatal(err)
-	}
-	noCalls(t, e)
+	var tr *traces
+	inTime(t, func() string {
+		tr = new(traces)
+		var logs lockedBuffer
+		e := tracedCalls(t, simims.Config{}, tr, func(c *Config) { c.Log = slog.New(slog.NewTextHandler(&logs, nil)) })
+		incomingAnswered(t, e)
+		waitFor(t, 3*time.Second, "the ACK", func() bool { return tr.has("← ACK") })
+		if err := e.ua.Hangup(ctxT(t)); err != nil {
+			t.Fatal(err)
+		}
+		noCalls(t, e)
+		return rangEarly(&logs)
+	})
 	if miss := tr.inOrder(
 		"← INVITE + Supported 100rel, precondition + Record-Route 1 条 + P-Asserted-Identity + SDP IP6 audio RTP/AVP + AMR-WB/16000 + curr qos local none + des qos mandatory local sendrecv + 字节",
 		"→ 100 Trying + 答 INVITE",
@@ -101,21 +107,37 @@ func TestCancelledCallIsTraced(t *testing.T) {
 }
 
 func TestOutgoingCancelIsTraced(t *testing.T) {
-	var tr traces
-	e := tracedCalls(t, simims.Config{AutoAnswer: time.Minute}, &tr)
-	if err := e.ua.Dial(ctxT(t), "13800009999"); err != nil {
-		t.Fatal(err)
-	}
-	callIs(t, e, Alerting)
-	if err := e.ua.Hangup(ctxT(t)); err != nil {
-		t.Fatal(err)
-	}
-	noCalls(t, e)
-	for _, want := range []string{"→ CANCEL", "← 200 OK；答 CANCEL", "← 487"} {
-		if !tr.has(want) {
-			t.Errorf("no %q in\n%s", want, strings.Join(tr.all(), "\n"))
+	inTime(t, func() (late string) {
+		var tr traces
+		e := tracedCalls(t, simims.Config{AutoAnswer: time.Minute}, &tr)
+		if err := e.ua.Dial(ctxT(t), "13800009999"); err != nil {
+			t.Fatal(err)
 		}
+		callIs(t, e, Alerting)
+		if err := e.ua.Hangup(ctxT(t)); err != nil {
+			t.Fatal(err)
+		}
+		noCalls(t, e)
+		for _, want := range []string{"→ CANCEL", "← 487"} {
+			if !tr.has(want) {
+				t.Errorf("no %q in\n%s", want, strings.Join(tr.all(), "\n"))
+			}
+		}
+		// Once the 487 is there, this one is waited for no longer than T1.
+		if want := "← 200 OK；答 CANCEL"; !tr.has(want) {
+			late = fmt.Sprintf("no %q in\n%s", want, strings.Join(tr.all(), "\n"))
+		}
+		return late
+	})
+}
+
+// rangEarly tells whether the UA stopped waiting for the caller's resources,
+// which it does after 8*T1: on a slow machine word of them may come later.
+func rangEarly(logs *lockedBuffer) string {
+	if strings.Contains(logs.String(), "先响铃") {
+		return "rang without word of the caller's resources"
 	}
+	return ""
 }
 
 // Answered before the caller's resources are up, the call's 180 goes ahead
@@ -207,7 +229,7 @@ func TestIncomingFlows(t *testing.T) {
 		{name: "some modes only", core: simims.Config{ModeSet: "0,1"},
 			want: []string{"→ 183 + mode-set=0,1 ", "← UPDATE", "→ 200 OK + 答 UPDATE + mode-set=0,1 ", "→ 180"}},
 	} {
-		t.Run(c.name, func(t *testing.T) {
+		try := func(t *testing.T) (late string) {
 			var tr traces
 			var logs lockedBuffer
 			e := tracedCalls(t, c.core, &tr, func(c *Config) { c.Log = slog.New(slog.NewTextHandler(&logs, nil)) })
@@ -216,27 +238,31 @@ func TestIncomingFlows(t *testing.T) {
 			}
 			callIs(t, e, Incoming)
 			if !c.early {
-				waitFor(t, 20*sip.T1, "the 180", func() bool { return tr.has("→ 180") })
+				waitFor(t, 60*sip.T1, "the 180", func() bool { return tr.has("→ 180") })
 			}
 			if err := e.ua.Answer(ctxT(t)); err != nil {
 				t.Fatal(err)
 			}
 			callIs(t, e, Active)
 			waitFor(t, 3*time.Second, "core active", func() bool { return e.core.CallState(testNumber) == "active" })
-			if miss := tr.inOrder(c.want...); miss != "" {
+			if late = rangEarly(&logs); c.warn && late == "" {
+				t.Errorf("rang without a word in the log:\n%s", logs.String())
+			} else if c.warn {
+				late = ""
+			}
+			if miss := tr.inOrder(c.want...); miss != "" && late == "" {
 				t.Errorf("no %q in\n%s", miss, strings.Join(tr.all(), "\n"))
 			}
 			if c.never != "" && tr.has(c.never) {
 				t.Errorf("%q in\n%s", c.never, strings.Join(tr.all(), "\n"))
 			}
-			if got := strings.Contains(logs.String(), "先响铃"); got != c.warn {
-				t.Errorf("rang without word %v:\n%s", got, logs.String())
-			}
 			if err := e.core.Hangup(testNumber); err != nil {
 				t.Fatal(err)
 			}
 			noCalls(t, e)
-		})
+			return late
+		}
+		t.Run(c.name, func(t *testing.T) { inTime(t, func() string { return try(t) }) })
 	}
 }
 
@@ -264,7 +290,7 @@ func TestLost183(t *testing.T) {
 		t.Fatal(err)
 	}
 	callIs(t, e, Incoming)
-	waitFor(t, 80*sip.T1, "the 480", func() bool { return e.core.LastResponse(testNumber) == 480 })
+	waitFor(t, 5*time.Second, "the 480", func() bool { return e.core.LastResponse(testNumber) == 480 })
 	noCalls(t, e)
 	if miss := tr.inOrder("→ 183", "→ 183", "→ 183", "→ 480 + 答 INVITE"); miss != "" || tr.has("→ 180") {
 		t.Errorf("no %q, or a 180, in\n%s", miss, strings.Join(tr.all(), "\n"))

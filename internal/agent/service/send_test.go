@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/warthog618/sms"
@@ -266,50 +267,52 @@ func TestHostSendDoesNotBlock(t *testing.T) {
 // it could be cut off with the network about to report, and be sent again; one
 // whose turn does not come is not sent.
 func TestHostSendQueue(t *testing.T) {
-	was := sendTimeout
-	sendTimeout = 600 * time.Millisecond
-	defer func() { sendTimeout = was }()
-	line := newFakeLine()
-	sending := make(chan time.Duration, 8)
-	hold := make(chan struct{})
-	line.send = func(ctx context.Context) error {
-		end, _ := ctx.Deadline()
-		sending <- time.Until(end)
-		<-hold
-		return nil
-	}
-	svc, _, _, _ := hostService(t, line)
-	send := func(text string) int64 {
-		t.Helper()
-		msg, err := svc.Send(context.Background(), "13800138000", text)
-		if err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		was := sendTimeout
+		sendTimeout = 600 * time.Millisecond
+		defer func() { sendTimeout = was }()
+		line := newFakeLine()
+		sending := make(chan time.Duration, 8)
+		hold := make(chan struct{})
+		line.send = func(ctx context.Context) error {
+			end, _ := ctx.Deadline()
+			sending <- time.Until(end)
+			<-hold
+			return nil
 		}
-		return msg.ID
-	}
-	first := send("一")
-	<-sending
-	second := send("二")
-	time.Sleep(400 * time.Millisecond)
-	hold <- struct{}{}
-	if left := <-sending; left < partTimeout-time.Second {
-		t.Errorf("the second has %v left", left)
-	}
-	third := send("三")
-	if m := outcomeOf(t, svc, third); m.Status != store.StatusFailed || m.Error != errSendQueue.Error() {
-		t.Errorf("the third: %s %s", m.Status, m.Error)
-	}
-	close(hold)
-	for _, id := range []int64{first, second} {
-		if m := outcomeOf(t, svc, id); m.Status != store.StatusSent {
-			t.Errorf("%+v", m)
+		svc, _, _, _ := hostService(t, line)
+		send := func(text string) int64 {
+			t.Helper()
+			msg, err := svc.Send(context.Background(), "13800138000", text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return msg.ID
 		}
-	}
-	line.mu.Lock()
-	defer line.mu.Unlock()
-	if len(line.sent) != 2 {
-		t.Errorf("%d messages sent, want 2", len(line.sent))
-	}
+		first := send("一")
+		<-sending
+		second := send("二")
+		time.Sleep(400 * time.Millisecond)
+		hold <- struct{}{}
+		if left := <-sending; left < partTimeout-time.Second {
+			t.Errorf("the second has %v left", left)
+		}
+		third := send("三")
+		if m := outcomeOf(t, svc, third); m.Status != store.StatusFailed || m.Error != errSendQueue.Error() {
+			t.Errorf("the third: %s %s", m.Status, m.Error)
+		}
+		close(hold)
+		for _, id := range []int64{first, second} {
+			if m := outcomeOf(t, svc, id); m.Status != store.StatusSent {
+				t.Errorf("%+v", m)
+			}
+		}
+		line.mu.Lock()
+		defer line.mu.Unlock()
+		if len(line.sent) != 2 {
+			t.Errorf("%d messages sent, want 2", len(line.sent))
+		}
+	})
 }
 
 // Nothing is sent while the line has no registration.

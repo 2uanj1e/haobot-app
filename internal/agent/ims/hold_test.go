@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -158,9 +159,7 @@ func TestEndAndAccept(t *testing.T) {
 	waitCalls(t, e, func(c []Call) bool {
 		return len(c) == 1 && c[0].ID == second.ID && c[0].State == Active
 	}, "only second active")
-	if e.core.CallCount(testNumber) != 1 {
-		t.Fatalf("core call count %d, want 1", e.core.CallCount(testNumber))
-	}
+	waitFor(t, 3*time.Second, "the core to have one call", func() bool { return e.core.CallCount(testNumber) == 1 })
 	_ = first
 }
 
@@ -243,10 +242,20 @@ func TestLoneHoldResumeAndIncomingReinvite(t *testing.T) {
 }
 
 func TestHoldAndAcceptRollbackOnEarlyCancel(t *testing.T) {
-	// With HoldQoS, incoming call 2 waits on caller resources (up to 8*T1)
-	// before ringing/answering, letting us cancel it reliably right after
-	// AnswerCall has put call 1 on hold.
-	e := registered(t, simims.Config{})
+	// The second caller hangs up before the first call's hold is agreed on:
+	// only then does AnswerCall turn to the second.
+	var e *env
+	var hold sync.Once
+	e = registered(t, simims.Config{RefuseReinvite: func(req *sip.Request) int {
+		if strings.Contains(string(req.Body()), "a=sendonly") {
+			hold.Do(func() {
+				if err := e.core.HangupFrom(testNumber, caller2); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		return 0
+	}})
 	first := incomingAnswered(t, e)
 	e.core.SetHoldQoS(true)
 	if err := e.core.Invite(testNumber, caller2); err != nil {
@@ -254,16 +263,9 @@ func TestHoldAndAcceptRollbackOnEarlyCancel(t *testing.T) {
 	}
 	calls := waitCalls(t, e, func(c []Call) bool { return len(c) == 2 && c[1].State == Waiting }, "waiting")
 	second := calls[1]
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		waitFor(t, 2*time.Second, "first held during answer", func() bool { return e.core.CallHeld(testNumber, 0) })
-		_ = e.core.HangupFrom(testNumber, caller2)
-	}()
 	if err := e.ua.AnswerCall(ctxT(t), second.ID, true); err == nil {
 		t.Fatal("expected error when waiting call cancelled during answer")
 	}
-	<-done
 	waitCalls(t, e, func(c []Call) bool { return len(c) == 1 && c[0].ID == first.ID && c[0].State == Active }, "first resumed after rollback")
 	waitFor(t, 2*time.Second, "core sees first unheld", func() bool { return !e.core.CallHeld(testNumber, 0) })
 }
@@ -288,17 +290,26 @@ func heldAndActive(t *testing.T, e *env) (first, second Call) {
 func TestSwapUndoneWhenTheHeldCallEnds(t *testing.T) {
 	for _, during := range []string{"hold", "resume"} {
 		t.Run(during, func(t *testing.T) {
-			e := registered(t, simims.Config{SlowReinvite: 200 * time.Millisecond})
+			var left atomic.Int32 // re-INVITEs until the one that waits for the hangup
+			came, gone := make(chan struct{}), make(chan struct{})
+			e := registered(t, simims.Config{SlowReinvite: time.Millisecond, RefuseReinvite: func(*sip.Request) int {
+				if left.Add(-1) == 0 {
+					close(came)
+					<-gone
+				}
+				return 0
+			}})
 			first, second := heldAndActive(t, e)
-			before := count(e.core.Requests(testNumber), "INVITE esp")
+			left.Store(1)
+			if during == "resume" {
+				left.Store(2)
+			}
 			swapped := make(chan error, 1)
 			go func() { swapped <- e.ua.HoldCall(ctxT(t), first.ID, false) }()
-			sent := before + 1
-			if during == "resume" {
-				sent++
-			}
-			waitFor(t, 2*time.Second, "the re-INVITE", func() bool { return count(e.core.Requests(testNumber), "INVITE esp") == sent })
-			if err := e.core.HangupFrom(testNumber, caller); err != nil {
+			<-came
+			err := e.core.HangupFrom(testNumber, caller)
+			close(gone)
+			if err != nil {
 				t.Fatal(err)
 			}
 			if err := <-swapped; !errors.Is(err, ErrNoCall) {
@@ -377,13 +388,18 @@ func TestSwapUndoneWhenRefused(t *testing.T) {
 		waitCalls(t, e, func(c []Call) bool { return len(c) == 1 && c[0].ID == second.ID && c[0].State == Active }, "the call before the swap")
 	})
 	t.Run("no answer to anything", func(t *testing.T) {
-		e := registered(t, simims.Config{SlowReinvite: 100 * time.Millisecond})
+		var e *env
+		var cut atomic.Bool
+		e = registered(t, simims.Config{SlowReinvite: 100 * time.Millisecond, RefuseReinvite: func(*sip.Request) int {
+			if cut.Load() { // the hold came, and nothing gets through from here on
+				e.tap.cut.Store(true)
+			}
+			return 0
+		}})
 		first, _ := heldAndActive(t, e)
-		before := count(e.core.Requests(testNumber), "INVITE esp")
+		cut.Store(true)
 		swapped := make(chan error, 1)
 		go func() { swapped <- e.ua.HoldCall(ctxT(t), first.ID, false) }()
-		waitFor(t, 2*time.Second, "the hold", func() bool { return count(e.core.Requests(testNumber), "INVITE esp") > before })
-		e.tap.cut.Store(true)
 		if err := <-swapped; !errors.Is(err, ErrNoCall) || !strings.Contains(err.Error(), "没有回应") {
 			t.Errorf("got %v, want that nobody answered", err)
 		}

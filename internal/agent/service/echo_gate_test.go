@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"math"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/pcm"
@@ -146,28 +148,36 @@ func TestEchoGate(t *testing.T) {
 // recording; its voice does.
 func TestEchoIsTakenOutOfTheCall(t *testing.T) {
 	for _, rate := range callRates {
-		b := answered(t, rate)
-		s := b.attach(rate)
-		n := pcm.FrameBytes(rate)
-		echoes := 0 // frames in which it is still to be heard
-		go speak(join(silence(rate, 10), voice(rate, 25, -12), silence(rate, 100)), n, func(f []byte) { b.far.Write(f) })
-		go speak(join(silence(rate, 30), chirp(rate, 20, -46), silence(rate, 20), voice(rate, 20, -25)), n, func(f []byte) { s.Write(f) })
-		came := false
-		for deadline := time.After(4 * time.Second); !came; {
-			select {
-			case f := <-b.said:
-				if l := loudness(f); l > -30 {
-					came = true
-				} else if l > -65 {
-					echoes++
+		synctest.Test(t, func(t *testing.T) {
+			b := answered(t, rate)
+			s := b.attach(rate)
+			n := pcm.FrameBytes(rate)
+			echoes := 0 // frames in which it is still to be heard
+			var speakers sync.WaitGroup
+			speakers.Go(func() {
+				speak(join(silence(rate, 10), voice(rate, 25, -12), silence(rate, 100)), n, func(f []byte) { b.far.Write(f) })
+			})
+			speakers.Go(func() {
+				speak(join(silence(rate, 30), chirp(rate, 20, -46), silence(rate, 20), voice(rate, 20, -25)), n, func(f []byte) { s.Write(f) })
+			})
+			came := false
+			for deadline := time.After(4 * time.Second); !came; {
+				select {
+				case f := <-b.said:
+					if l := loudness(f); l > -30 {
+						came = true
+					} else if l > -65 {
+						echoes++
+					}
+				case <-deadline:
+					t.Fatalf("%d Hz: our voice did not come through", rate)
 				}
-			case <-deadline:
-				t.Fatalf("%d Hz: our voice did not come through", rate)
 			}
-		}
-		if echoes > 2 { // while the gate shuts, and the start of our voice
-			t.Errorf("%d Hz: the far end gets %d frames of its echo", rate, echoes)
-		}
-		s.Close()
+			if echoes > 2 { // while the gate shuts, and the start of our voice
+				t.Errorf("%d Hz: the far end gets %d frames of its echo", rate, echoes)
+			}
+			speakers.Wait()
+			s.Close()
+		})
 	}
 }

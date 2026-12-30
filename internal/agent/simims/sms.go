@@ -153,7 +153,7 @@ type Outcome struct {
 	Early    bool          // the report comes before the answer to the MESSAGE
 	Silent   bool          // no report comes
 	Unlinked bool          // the report does not say which MESSAGE it is about
-	After    time.Duration // the report takes this long
+	After    time.Duration // the report takes this long, or with Early the answer after it
 }
 
 // OnSubmit has f decide about the short messages UEs send from now on.
@@ -211,13 +211,16 @@ func (c *Core) submit(s *subscriber, req *sip.Request, tx sip.ServerTransaction,
 	if !out.Early {
 		c.respond(req, tx, 202, "Accepted")
 	}
-	time.Sleep(out.After)
+	if !out.Early {
+		time.Sleep(out.After)
+	}
 	if !out.Silent {
 		if err := c.reportSubmission(s, req.CallID().Value(), sub.Ref, out); err != nil {
 			c.log.Warn("submit report", "error", err)
 		}
 	}
 	if out.Early {
+		time.Sleep(out.After)
 		c.respond(req, tx, 202, "Accepted")
 	}
 }

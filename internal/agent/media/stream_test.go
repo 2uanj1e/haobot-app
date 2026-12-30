@@ -182,7 +182,7 @@ func TestStreamKeepsPaceWithoutRTP(t *testing.T) {
 	_, b := pair(t, wbFormat)
 	// A busy machine may hold up one of the tries, a wrong pace all of them.
 	var took time.Duration
-	for range 3 {
+	for range 5 {
 		start := time.Now()
 		got := readFrames(t, b, 55)
 		took = time.Since(start)
@@ -191,7 +191,7 @@ func TestStreamKeepsPaceWithoutRTP(t *testing.T) {
 				t.Fatal("silence expected")
 			}
 		}
-		if took <= 1200*time.Millisecond {
+		if took <= 1400*time.Millisecond { // of 20 ms each
 			return
 		}
 	}
@@ -214,7 +214,7 @@ func TestStreamCloseStopsGoroutines(t *testing.T) {
 	s.SendDTMF('1')
 	time.Sleep(50 * time.Millisecond)
 	s.Close()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}

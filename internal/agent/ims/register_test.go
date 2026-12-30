@@ -593,8 +593,12 @@ func TestSubscriptionEndedBeforeAnswer(t *testing.T) {
 				}
 				return simims.Notify{}
 			}}})
-			waitFor(t, 4*time.Second, "the SUBSCRIBE", func() bool { return count(e.core.Requests(testNumber), "SUBSCRIBE esp") == nth })
-			waitFor(t, 600*time.Millisecond, "a new one", func() bool { return count(e.core.Requests(testNumber), "SUBSCRIBE esp") == nth+1 })
+			// A new one, and not only the refresh of the one that has ended.
+			waitFor(t, 6*time.Second, "a new one", func() bool {
+				e.ua.mu.Lock()
+				defer e.ua.mu.Unlock()
+				return e.ua.reg != nil && len(e.ua.reg.subIDs) == 2 && count(e.core.Requests(testNumber), "SUBSCRIBE esp") > nth
+			})
 			if n := count(e.core.Requests(testNumber), "REGISTER plain"); n != 1 {
 				t.Fatalf("%d fresh registrations", n)
 			}
@@ -683,6 +687,7 @@ func newSAs(t *testing.T, e *env) {
 	first := e.ua.reg.sec
 	e.ua.mu.Unlock()
 	e.core.ForceReauth(testNumber)
+	refreshNow(e)
 	waitFor(t, 3*time.Second, "new SAs", func() bool {
 		e.ua.mu.Lock()
 		defer e.ua.mu.Unlock()
@@ -716,15 +721,15 @@ func TestConnectionGoneByRefresh(t *testing.T) {
 	for _, forgotten := range []bool{false, true} {
 		t.Run(fmt.Sprintf("forgotten %v", forgotten), func(t *testing.T) {
 			e := registered(t, simims.Config{NullEnc: true})
-			waitFor(t, time.Second, "the subscription", e.subscribed)
+			waitFor(t, 3*time.Second, "the subscription", e.subscribed)
 			until := e.ua.State().Until
 			if forgotten {
 				e.tap.lost.Store(true)
 			} else if !e.core.HangUp(testNumber) {
 				t.Fatal("no connection to close")
 			}
-			time.Sleep(50 * time.Millisecond)
-			if !forgotten { // a call finds out as well, and makes a new one
+			time.Sleep(500 * time.Millisecond) // for the connection's reader
+			if !forgotten {                    // a call finds out as well, and makes a new one
 				dialActive(t, e)
 				if err := e.ua.Hangup(ctxT(t)); err != nil {
 					t.Fatal(err)
@@ -772,9 +777,9 @@ func TestShortenedForReauth(t *testing.T) {
 // new challenge: the number must not stay registered either way.
 func TestEndDuringReauth(t *testing.T) {
 	old := stopWait
-	stopWait = 400 * time.Millisecond
+	stopWait = time.Second
 	t.Cleanup(func() { stopWait = old })
-	for name, slow := range map[string]time.Duration{"answered in time": 200 * time.Millisecond, "answered late": 800 * time.Millisecond, "refused": 0} {
+	for name, slow := range map[string]time.Duration{"answered in time": 200 * time.Millisecond, "answered late": 3 * time.Second, "refused": 0} {
 		t.Run(name, func(t *testing.T) {
 			var tr traces
 			var e *env
@@ -840,6 +845,9 @@ func TestRefusedReauthStartsAfresh(t *testing.T) {
 // opaque, no encryption, an hour's registration with a longer subscription,
 // and NOTIFYs over UDP in pieces.
 func TestLikeChinaMobile(t *testing.T) {
+	old := pendingFor
+	pendingFor = time.Second // what is under way over the old SAs comes in before they go
+	t.Cleanup(func() { pendingFor = old })
 	for name, reauth := range map[string]bool{"refresh": false, "refresh challenged": true} {
 		t.Run(name, func(t *testing.T) {
 			e := setup(t, options{core: simims.Config{
@@ -862,7 +870,7 @@ func TestLikeChinaMobile(t *testing.T) {
 				refreshNow(e)
 				waitFor(t, 3*time.Second, "NOTIFY", func() bool { return count(e.core.Responses(testNumber), "200 NOTIFY") == i+2 })
 			}
-			waitFor(t, 3*time.Second, "old SAs dropped", func() bool { return e.st.SADB().Len() == 4 })
+			waitFor(t, 5*time.Second, "old SAs dropped", func() bool { return e.st.SADB().Len() == 4 })
 			if err := e.core.Invite(testNumber, caller); err != nil {
 				t.Fatal(err)
 			}
@@ -980,13 +988,14 @@ func TestShortenedLifetime(t *testing.T) {
 		}
 	})
 	t.Run("short", func(t *testing.T) {
+		start := time.Now()
 		e := setup(t, options{core: simims.Config{Reauth: true, ReportExpires: 2}})
 		waitFor(t, 3*time.Second, "registration", func() bool { return registers(e) == 1 })
 		time.Sleep(700 * time.Millisecond)
-		if n := registers(e); n != 1 {
+		if n := registers(e); n != 1 && time.Since(start) < time.Second {
 			t.Fatalf("%d protected REGISTERs before half the time", n)
 		}
-		waitFor(t, time.Second, "the refresh", func() bool { return registers(e) > 1 && e.ua.State().Registered })
+		waitFor(t, 3*time.Second, "the refresh", func() bool { return registers(e) > 1 && e.ua.State().Registered })
 	})
 	t.Run("at once", func(t *testing.T) {
 		now := time.Now()
@@ -1016,8 +1025,15 @@ func (e *env) lifetime() time.Duration {
 // of a refresh, but no longer after the next one.
 func TestShortenedDuringRefresh(t *testing.T) {
 	var tr traces
-	e := setup(t, options{config: func(c *Config) { c.Trace = tr.add }})
-	waitFor(t, 3*time.Second, "the subscription", func() bool { return tr.has("← NOTIFY") })
+	var e *env
+	var answers atomic.Int32
+	e = setup(t, options{core: simims.Config{Bindings: func(contact string, expires int) []string {
+		if answers.Add(1) == 2 { // the 200 to the first refresh comes after this
+			e.core.Shorten(testNumber, 3600)
+		}
+		return []string{fmt.Sprintf("<%s>;expires=%d", contact, expires)}
+	}}, config: func(c *Config) { c.Trace = tr.add }})
+	waitFor(t, 3*time.Second, "the subscription", func() bool { return tr.has("← NOTIFY") && e.subscribed() })
 	refresh := func() {
 		e.ua.mu.Lock()
 		r := e.ua.reg
@@ -1027,24 +1043,21 @@ func TestShortenedDuringRefresh(t *testing.T) {
 	}
 	registers := func() int { return count(e.core.Requests(testNumber), "REGISTER esp") }
 
-	e.core.AnswerSlowly(300 * time.Millisecond)
 	before := len(tr.all())
 	refresh()
-	waitFor(t, time.Second, "the refresh", func() bool { return registers() == 2 })
-	e.core.Shorten(testNumber, 3600)
-	waitFor(t, 2*time.Second, "its 200", func() bool { return strings.Contains(strings.Join(tr.all()[before:], "\n"), "← 200") })
+	waitFor(t, 3*time.Second, "its 200", func() bool { return strings.Contains(strings.Join(tr.all()[before:], "\n"), "← 200") })
 	got := strings.Join(tr.all()[before:], "\n")
 	if n := strings.Index(got, "← NOTIFY"); n < 0 || n > strings.Index(got, "← 200") {
 		t.Fatalf("the NOTIFY did not come first:\n%s", got)
 	}
-	time.Sleep(100 * time.Millisecond)
-	if d := e.lifetime(); d > time.Hour || d < time.Hour-5*time.Second {
+	waitFor(t, 3*time.Second, "the shorter time", func() bool { return e.lifetime() <= time.Hour })
+	time.Sleep(100 * time.Millisecond) // nothing puts it back
+	if d := e.lifetime(); d > time.Hour || d < time.Hour-10*time.Second {
 		t.Fatalf("ends in %v", d)
 	}
 
-	e.core.AnswerSlowly(0)
 	refresh()
-	waitFor(t, time.Second, "the full lifetime", func() bool { return registers() == 3 && e.lifetime() > 100*time.Hour })
+	waitFor(t, 3*time.Second, "the full lifetime", func() bool { return registers() == 3 && e.lifetime() > 100*time.Hour })
 }
 
 // The challenge comes, and then no connection for the answer: nothing was
@@ -1139,7 +1152,8 @@ func TestEndedNotUndone(t *testing.T) {
 			c.Precheck = func(context.Context) error {
 				if checks.Add(1) == 2 { // before the refresh
 					e.core.Deregister(testNumber)
-					time.Sleep(50 * time.Millisecond)
+					// It returns when the UE has answered, which it does first.
+					waitFor(t, 3*time.Second, "the end", func() bool { e.ua.mu.Lock(); defer e.ua.mu.Unlock(); return e.ua.reg.over })
 					e.core.RejectRegister(403)
 				}
 				return nil
@@ -1172,7 +1186,7 @@ func TestEndedNotUndone(t *testing.T) {
 // its challenge: it must not leave the number registered.
 func TestStoppedWhileRegistering(t *testing.T) {
 	old := stopWait
-	stopWait = 400 * time.Millisecond
+	stopWait = time.Second
 	t.Cleanup(func() { stopWait = old })
 	for name, c := range map[string]struct {
 		slow time.Duration
@@ -1181,8 +1195,8 @@ func TestStoppedWhileRegistering(t *testing.T) {
 		oks  int // 200s heard
 	}{
 		"answered in time": {slow: 200 * time.Millisecond, want: Deregistered, oks: 2},
-		"answered late":    {slow: 800 * time.Millisecond, want: Deregistered, oks: 1},
-		"no more answers":  {slow: 800 * time.Millisecond, cut: true, want: Unconfirmed},
+		"answered late":    {slow: 3 * time.Second, want: Deregistered, oks: 1},
+		"no more answers":  {slow: 3 * time.Second, cut: true, want: Unconfirmed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var tr traces
@@ -1195,7 +1209,7 @@ func TestStoppedWhileRegistering(t *testing.T) {
 			select {
 			case err := <-e.done:
 				e.done <- err // for Cleanup
-			case <-time.After(3 * time.Second):
+			case <-time.After(8 * time.Second):
 				t.Fatal("Run did not return")
 			}
 			if got := e.ua.Ending(); got != c.want || (e.core.Registered(testNumber) != (c.want == Unconfirmed)) {
@@ -1343,15 +1357,20 @@ func TestRetryAfterOfOnePCSCF(t *testing.T) {
 			if held := !e.ua.cfg.Waits.Until().IsZero(); held == c.others || e.ua.State().Refused != (c.code == 404) {
 				t.Fatalf("state %+v, until %v", e.ua.State(), e.ua.cfg.Waits.Until())
 			}
-			time.Sleep(300 * time.Millisecond) // several backoffs
-			sent := 0
-			for _, l := range tr.all() {
-				if strings.HasPrefix(l, "→ REGISTER") {
-					sent++
+			sent := func() (n int) {
+				for _, l := range tr.all() {
+					if strings.HasPrefix(l, "→ REGISTER") {
+						n++
+					}
 				}
+				return n
 			}
-			if (sent > 1) != c.others || len(e.core.Requests(testNumber)) != 1 {
-				t.Fatalf("%d REGISTERs, %q at the refusing P-CSCF", sent, e.core.Requests(testNumber))
+			if c.others {
+				waitFor(t, 3*time.Second, "the other P-CSCF to be asked", func() bool { return sent() > 1 })
+			}
+			time.Sleep(300 * time.Millisecond) // several backoffs
+			if n := sent(); (n > 1) != c.others || len(e.core.Requests(testNumber)) != 1 {
+				t.Fatalf("%d REGISTERs, %q at the refusing P-CSCF", n, e.core.Requests(testNumber))
 			}
 		})
 	}

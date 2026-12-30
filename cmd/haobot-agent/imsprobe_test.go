@@ -355,8 +355,8 @@ func TestProbeDeregisterUnconfirmed(t *testing.T) {
 	hub, _ := probeHub(t)
 	toHostAtOnce(t, hub)
 	o := registerOptions()
-	o.Hold = 300 * time.Millisecond
-	out := &probeOut{want: "保持 300ms", seen: make(chan struct{})}
+	o.Hold = 3 * time.Second
+	out := &probeOut{want: "保持 3s", seen: make(chan struct{})}
 	go func() {
 		<-out.seen
 		hub.Core().RejectRegister(403)
@@ -375,17 +375,21 @@ func TestProbeDeregisterUnconfirmed(t *testing.T) {
 // Stopped while the network decides on the REGISTER: the probe takes back
 // what the network may have accepted, and says so.
 func TestProbeStoppedWhileRegistering(t *testing.T) {
-	for name, limit := range map[string]time.Duration{"interrupted": 10 * time.Second, "out of time": 700 * time.Millisecond} {
+	for name, limit := range map[string]time.Duration{"interrupted": 10 * time.Second, "out of time": 2 * time.Second} {
 		t.Run(name, func(t *testing.T) {
 			hub, d := probeHub(t)
 			toHostAtOnce(t, hub)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			out := &probeOut{want: "← 401", seen: make(chan struct{})}
+			// The 200 comes after the end of the probe's time, or of our patience.
+			core, slowly := coreOf(t, hub), time.Second
+			if name == "out of time" {
+				slowly = 3 * time.Second
+			}
+			core.AnswerSlowly(slowly)
+			out := new(probeOut)
 			go func() {
-				<-out.seen
-				hub.Core().AnswerSlowly(time.Second)
-				for !hub.Core().Registered(d.Number()) && ctx.Err() == nil {
+				for !core.Registered(d.Number()) && ctx.Err() == nil {
 					time.Sleep(5 * time.Millisecond)
 				}
 				if name == "interrupted" {
@@ -414,13 +418,18 @@ func TestProbeRegistrationLost(t *testing.T) {
 	toHostAtOnce(t, hub)
 	o := registerOptions()
 	o.Hold = 20 * time.Second
-	out := &probeOut{want: "← NOTIFY", seen: make(chan struct{})}
-	go func() {
-		<-out.seen
-		hub.Core().Deregister(d.Number())
-	}()
+	out := new(probeOut)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	go func() {
+		for s := ""; !strings.Contains(s, "保持 20s") || !strings.Contains(s, "← NOTIFY"); s = out.String() {
+			if ctx.Err() != nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		hub.Core().Deregister(d.Number())
+	}()
 	err := probe(ctx, o, out)
 	if err == nil || !strings.Contains(err.Error(), "登记中途没了") {
 		t.Fatalf("probe = %v\n%s", err, out)

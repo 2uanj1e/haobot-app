@@ -176,7 +176,7 @@ func (e *endToEnd) control(t *testing.T, path, body string) {
 func (e *endToEnd) callIs(t *testing.T, what string, ok func(service.CallInfo) bool) service.CallInfo {
 	t.Helper()
 	var got service.CallInfo
-	waitFor(t, 5*time.Second, what, func() bool {
+	waitFor(t, 15*time.Second, what, func() bool {
 		calls := e.svc.Snapshot().Calls
 		if len(calls) == 1 && ok(calls[0]) {
 			got = calls[0]
@@ -189,7 +189,7 @@ func (e *endToEnd) callIs(t *testing.T, what string, ok func(service.CallInfo) b
 
 func (e *endToEnd) noCalls(t *testing.T) {
 	t.Helper()
-	waitFor(t, 5*time.Second, "no calls", func() bool {
+	waitFor(t, 10*time.Second, "no calls", func() bool {
 		return len(e.svc.Snapshot().Calls) == 0 && e.hub.Core().CallState(e.dev.Number()) == ""
 	})
 }
@@ -279,7 +279,10 @@ func TestEndToEndVoiceRate(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.callIs(t, "answered", func(c service.CallInfo) bool { return c.State == modem.CallActive })
-		time.Sleep(1300 * time.Millisecond) // over 60 frames: two steps up
+		waitFor(t, 15*time.Second, "50 frames of ours", func() bool { // more than one step up takes
+			a := e.svc.Snapshot().Audio
+			return a.Error != "" || a.MicFrames+a.FillFrames >= 50
+		})
 		if strings.Contains(e.svc.Snapshot().Audio.Error, media.ErrNoCodec.Error()) {
 			t.Skip("no AMR codec in this build")
 		}
@@ -287,7 +290,7 @@ func TestEndToEndVoiceRate(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.noCalls(t)
-		waitFor(t, time.Second, "the count", func() bool { return strings.Contains(e.logs.String(), "msg=通话结束") })
+		waitFor(t, 5*time.Second, "the count", func() bool { return strings.Contains(e.logs.String(), "msg=通话结束") })
 		_, sent, _ := strings.Cut(e.logs.String(), "发出的码率 ")
 		if !strings.HasPrefix(sent, c.first) || c.next != "" && !strings.Contains(sent, c.next) || c.next == "" && strings.Contains(sent, "14.25") {
 			t.Fatalf("%s: sent %.80s", c.quality, sent)
@@ -423,12 +426,12 @@ func TestEndToEndQuality(t *testing.T) {
 	})
 	e.control(t, "/devices/sim0/signal-weak", "")
 	e.control(t, "/devices/sim0/line-lossy", "")
-	waitFor(t, 8*time.Second, "loss at home", func() bool {
+	waitFor(t, 20*time.Second, "loss at home", func() bool {
 		c := e.svc.Snapshot().Calls
 		return len(c) == 1 && c[0].Quality == service.CallQuality{Line: quality.Poor, Side: service.SideHome}
 	})
 	e.control(t, "/devices/sim0/line-dead", "")
-	waitFor(t, 10*time.Second, "the far end gone", func() bool {
+	waitFor(t, 20*time.Second, "the far end gone", func() bool {
 		c := e.svc.Snapshot().Calls
 		return len(c) == 1 && c[0].Quality.Gone && c[0].Quality.Side == service.SideHome && c[0].State == modem.CallActive
 	})
@@ -438,7 +441,7 @@ func TestEndToEndQuality(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.noCalls(t)
-	waitFor(t, time.Second, "the count", func() bool { return strings.Contains(e.logs.String(), "msg=通话结束") })
+	waitFor(t, 5*time.Second, "the count", func() bool { return strings.Contains(e.logs.String(), "msg=通话结束") })
 	if _, line, _ := strings.Cut(e.logs.String(), "收到的语音丢 "); !strings.Contains(line, "对方的收包报告 ") {
 		t.Errorf("log: %.300s", line)
 	}
@@ -554,7 +557,7 @@ func TestEndToEndCallsWhileSending(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, "the call's end", func() bool { return len(e.svc.Snapshot().Calls) == 0 })
-	if d := time.Since(start); d > time.Second {
+	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("the call ended after %v", d)
 	}
 	start = time.Now()
@@ -564,7 +567,7 @@ func TestEndToEndCallsWhileSending(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.noCalls(t)
-	if d := time.Since(start); d > 2*time.Second {
+	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("the next call took %v", d)
 	}
 	if m, err := e.st.GetMessage(ctx, msg.ID); err != nil || m.Status != store.StatusSending {

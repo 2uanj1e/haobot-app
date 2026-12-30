@@ -18,7 +18,7 @@ func modeHub(t *testing.T) (*simmodem.Hub, *simmodem.Device) {
 	d.SetIMSNeedsRestart(true)
 	d.SetRebootTime(50 * time.Millisecond)
 	poll, reopen, drop := modePoll, modeReopen, modeDrop
-	modePoll, modeReopen, modeDrop = 20*time.Millisecond, 20*time.Millisecond, time.Second
+	modePoll, modeReopen, modeDrop = 20*time.Millisecond, 20*time.Millisecond, 10*time.Second
 	t.Cleanup(func() { modePoll, modeReopen, modeDrop = poll, reopen, drop })
 	return hub, d
 }

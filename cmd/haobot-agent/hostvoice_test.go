@@ -128,18 +128,13 @@ func TestWaitStopped(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		n.Store(0)
 	}()
-	start := time.Now()
-	if !waitStopped(func() int { return int(n.Load()) }, time.Second) || time.Since(start) > 500*time.Millisecond {
+	if !waitStopped(func() int { return int(n.Load()) }, 10*time.Second) {
 		t.Fatal("did not see the sessions end")
 	}
 	if waitStopped(func() int { return 1 }, 50*time.Millisecond) {
 		t.Fatal("waited past the budget")
 	}
-	start = time.Now()
-	new(hostVoice).waitStopped(func() int { return 1 }, nil)
-	if time.Since(start) > 10*time.Millisecond {
-		t.Fatal("waited although host voice is off")
-	}
+	new(hostVoice).waitStopped(func() int { t.Error("waited although host voice is off"); return 0 }, nil)
 }
 
 // The owner's choice wins over the list; without one the list decides.

@@ -59,7 +59,7 @@ func TestBarkChainOnSimulator(t *testing.T) {
 	}
 	nextEvent := func(kind string) service.CallEvent {
 		t.Helper()
-		eventually(t, 5*time.Second, func() bool { return len(events) > 0 })
+		eventually(t, 10*time.Second, func() bool { return len(events) > 0 })
 		e := <-events
 		if e.Kind != kind || e.Record.Number != number || e.Record.ID == 0 {
 			t.Fatalf("unexpected %s event, record %d, number %q", e.Kind, e.Record.ID, e.Record.Number)
@@ -79,7 +79,7 @@ func TestBarkChainOnSimulator(t *testing.T) {
 		ring["call"] != "1" || ring["level"] != "timeSensitive" || ring["url"] != link+"/calls" {
 		t.Fatalf("incorrect ringing push for record %d", recordID)
 	}
-	eventually(t, 5*time.Second, func() bool {
+	eventually(t, 10*time.Second, func() bool {
 		calls := svc.Snapshot().Calls
 		return len(calls) == 1 && calls[0].Number == number && calls[0].Incoming && calls[0].State == modem.CallIncoming
 	})

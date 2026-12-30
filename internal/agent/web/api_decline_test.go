@@ -31,7 +31,7 @@ func (holdCall) Handle(_ context.Context, c *service.AssistantCall) { <-c.Done()
 
 func awaitCall(t *testing.T, condition func() bool) {
 	t.Helper()
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(15 * time.Second)
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	for !condition() {

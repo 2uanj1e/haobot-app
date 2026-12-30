@@ -46,6 +46,9 @@ func TestAnswersLeaveFrom(t *testing.T) {
 // When superseded SAs go: those nothing was accepted over at once, others at
 // the end of their registration, or soon after the P-CSCF uses the new ones.
 func TestSupersededSAsGo(t *testing.T) {
+	old := pendingFor
+	pendingFor = 2 * time.Second // half of it is what a slow machine may be late
+	t.Cleanup(func() { pendingFor = old })
 	e := setup(t, options{core: simims.Config{TCP: true}})
 	waitFor(t, 3*time.Second, "the subscription", e.subscribed)
 	u := e.ua
@@ -80,7 +83,7 @@ func TestSupersededSAsGo(t *testing.T) {
 	if !there(s) {
 		t.Fatal("gone before their time")
 	}
-	waitFor(t, pendingFor, "their end", func() bool { return !there(s) })
+	waitFor(t, 2*pendingFor, "their end", func() bool { return !there(s) })
 
 	s = stale(true, 41002, 5190, time.Hour)
 	from := func(port uint16) net.Addr { return net.UDPAddrFromAddrPort(netip.AddrPortFrom(pcscfAddr, port)) }
@@ -96,7 +99,7 @@ func TestSupersededSAsGo(t *testing.T) {
 	if !there(s) {
 		t.Fatal("gone with transactions under way")
 	}
-	waitFor(t, 3*pendingFor/4, "the end of what was under way", func() bool { return !there(s) })
+	waitFor(t, 19*pendingFor/20, "the end of what was under way", func() bool { return !there(s) })
 
 	// What really comes in counts. And a P-CSCF that keeps its client port
 	// keeps its connection from it.
@@ -105,10 +108,10 @@ func TestSupersededSAsGo(t *testing.T) {
 		t.Fatal(err)
 	}
 	callIs(t, e, Incoming)
-	waitFor(t, 2*pendingFor, "the end after a real message", func() bool { return !there(s) })
+	waitFor(t, 3*pendingFor, "the end after a real message", func() bool { return !there(s) })
 	pc := r.sec.server.portC
 	gone := stale(false, 41003, pc, 0)
-	time.Sleep(50 * time.Millisecond) // for the connection's reader
+	time.Sleep(500 * time.Millisecond) // for the connection's reader
 	if there(gone) || !u.ep.HangUp(netip.AddrPortFrom(pcscfAddr, pc)) {
 		t.Fatal("the connection over the SAs in use was closed")
 	}

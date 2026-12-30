@@ -457,14 +457,36 @@ func TestStopWhileSMSIsKept(t *testing.T) {
 // Our own deregistration also brings a NOTIFY that the registration has
 // ended: no reason to register again, and the log must not say so.
 func TestNotifyOfOurOwnEnd(t *testing.T) {
-	var logs lockedBuffer
-	e := setup(t, options{config: func(c *Config) { c.Log = slog.New(slog.NewTextHandler(&logs, nil)) }})
-	waitFor(t, 3*time.Second, "the subscription", e.subscribed)
-	e.stop()
-	waitFor(t, 3*time.Second, "the log", func() bool { return strings.Contains(logs.String(), "登记已注销") })
-	if strings.Contains(logs.String(), "重新登记") {
-		t.Fatalf("logs:\n%s", logs.String())
+	run := func(t *testing.T) (*env, func(string) bool) {
+		var logs lockedBuffer
+		e := setup(t, options{config: func(c *Config) { c.Log = slog.New(slog.NewTextHandler(&logs, nil)) }})
+		waitFor(t, 3*time.Second, "the subscription", e.subscribed)
+		return e, func(s string) bool { return strings.Contains(logs.String(), s) }
 	}
+	t.Run("while leaving", func(t *testing.T) {
+		e, logged := run(t)
+		e.ua.mu.Lock()
+		e.ua.reg.leaving = true // as unregister has it until the network answers
+		e.ua.mu.Unlock()
+		e.core.Deregister(testNumber)
+		waitFor(t, 3*time.Second, "the log", func() bool { return logged("登记已注销") })
+		if logged("重新登记") {
+			t.Error("the log says that we register again")
+		}
+	})
+	// The whole way. The NOTIFY may lose against the end of Run, which then
+	// has nothing to log.
+	t.Run("deregistered", func(t *testing.T) {
+		e, logged := run(t)
+		e.stop()
+		if err := <-e.done; err != nil {
+			t.Fatal(err)
+		}
+		e.done <- nil // for the cleanup
+		if logged("重新登记") {
+			t.Error("the log says that we register again")
+		}
+	})
 }
 
 // Requests that come in the clear are dropped; the log has the first.

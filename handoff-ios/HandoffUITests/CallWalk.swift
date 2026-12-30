@@ -701,7 +701,8 @@ nonisolated final class CallWalk: WalkCase {
         try activeCall()
         let bars = app.images["call.quality"].firstMatch
         let note = app.staticTexts["call.quality.note"].firstMatch
-        func says(_ text: String?, _ bar: String, seconds: TimeInterval = 20) throws {
+        // A simulator that stood still for a moment has the page blame this side too, for 10 s or more.
+        func says(_ text: String?, _ bar: String, seconds: TimeInterval = 40) throws {
             try wait("The call page did not say 「\(text ?? bar)」.", seconds: seconds) {
                 bars.current?.label == bar && (text == nil ? !note.exists : note.current?.label == text)
             }
@@ -720,10 +721,10 @@ nonisolated final class CallWalk: WalkCase {
         try says("你这边和对方信号都不好", "通话信号很差")
         try shot("signal-both-" + variant)
         try modem("line-good", card: modemName)
-        try says("你这边信号很差", "通话信号很差", seconds: 40)
+        try says("你这边信号很差", "通话信号很差")
         try shot("signal-phone-" + variant)
         try modem("restore-audio", card: modemName)
-        try says(nil, "通话信号良好", seconds: 40)
+        try says(nil, "通话信号良好")
 
         try modem("signal-weak", card: modemName)
         try modem("line-lossy", card: modemName)
@@ -731,13 +732,16 @@ nonisolated final class CallWalk: WalkCase {
         try shot("signal-home-" + variant)
         try modem("signal-good", card: modemName)
         try modem("line-good", card: modemName)
-        try says(nil, "通话信号良好", seconds: 40)
+        try says(nil, "通话信号良好")
 
         try modem("line-dead", card: modemName)
-        try says("听不到对方了，对方可能已断线", "没有通话信号", seconds: 25)
+        try says("听不到对方了，对方可能已断线", "没有通话信号")
         try shot("signal-gone-" + variant)
         try modem("line-good", card: modemName)
-        try wait("The page still says that the far end is gone.") { !note.exists }
+        // The voice that was missing still counts for a while, so another note may follow.
+        try wait("The page still says that the far end is gone.") {
+            (bars.current?.label ?? "没有通话信号") != "没有通话信号" && note.current?.label.hasPrefix("听不到对方了") != true
+        }
         try tap("挂断")
         try endsQuietly("after the far end came back")
     }

@@ -32,15 +32,16 @@ type callJSON struct {
 	OnPhone       bool                `json:"onPhone,omitempty"` // for the web page: an iPhone has this call
 	Unowned       bool                `json:"unowned,omitempty"` // for the web page: its caller hears nobody
 	owner         int64
-	ID            int        `json:"id"`
-	Incoming      bool       `json:"incoming"`
-	State         string     `json:"state"` // active, held, dialing, alerting, incoming, waiting
-	Number        string     `json:"number"`
-	StartedAt     time.Time  `json:"startedAt"`
-	AnsweredAt    *time.Time `json:"answeredAt"`
-	RecordID      int64      `json:"recordId"`
-	Codec         string     `json:"codec,omitempty"` // as in callRecordJSON
-	Rate          int        `json:"rate,omitempty"`
+	ID            int         `json:"id"`
+	Incoming      bool        `json:"incoming"`
+	State         string      `json:"state"` // active, held, dialing, alerting, incoming, waiting
+	Number        string      `json:"number"`
+	StartedAt     time.Time   `json:"startedAt"`
+	AnsweredAt    *time.Time  `json:"answeredAt"`
+	RecordID      int64       `json:"recordId"`
+	Codec         string      `json:"codec,omitempty"` // as in callRecordJSON
+	Rate          int         `json:"rate,omitempty"`
+	Flash         []flashJSON `json:"flash,omitempty"` // handoff: see call_flash.go
 	caller
 }
 
@@ -72,6 +73,7 @@ func (s *Server) toCallsJSON(snap service.Snapshot) ([]callJSON, audioJSON) {
 			Redial: c.Redial, Queue: c.Queue, QueueFeatures: !c.Incoming, QueueRevision: c.QueueRevision,
 			ID: c.ID, Incoming: c.Incoming, State: state, Number: c.Number, StartedAt: c.StartedAt,
 			AnsweredAt: timePtr(c.AnsweredAt), RecordID: c.RecordID, Codec: c.Codec, Rate: c.Rate, caller: s.caller(c.Number),
+			Flash: s.toFlashJSON(c),
 		})
 	}
 	a := snap.Audio

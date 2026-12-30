@@ -18,6 +18,7 @@ bin/haobot-agent serve -transport sim -sim-devices 2 -data "$(mktemp -d)"
 | --- | --- | --- |
 | `GET /devices` | 无 | 按设备编号返回数组。每项包含 `name`、`imei`、`number`、`call`、`stored` 和 `sent`。 |
 | `POST /devices/{name}/sms` | `{"from":"10690000","text":"验证码 654321"}` | 接收一条短信。 |
+| `POST /devices/{name}/flash` | 同上 | 接收一条 0 级短信（闪信）。 |
 | `POST /devices/{name}/call` | `{"from":"13900000002"}` | 模拟来电。 |
 | `POST /devices/{name}/answer` | 无 | 对方接起模组拨出的电话。 |
 | `POST /devices/{name}/hangup` | 无 | 对方挂断当前电话。 |

@@ -106,7 +106,7 @@ func ControlHandler(h *Hub, audio ...func(string, bool)) http.Handler {
 			io.WriteString(w, `{"ok":true}`)
 		})
 	}
-	for _, action := range []string{"sms", "call", "answer", "hangup"} {
+	for _, action := range []string{"sms", "flash", "call", "answer", "hangup"} {
 		mux.HandleFunc("POST /devices/{name}/"+action, func(w http.ResponseWriter, r *http.Request) {
 			d := h.Device(r.PathValue("name"))
 			if d == nil {
@@ -232,7 +232,10 @@ func (h *Hub) applyControl(w http.ResponseWriter, r *http.Request, d *Device, ac
 		return errControlBody
 	}
 	if core != nil && core.TakesSMS(d.Number()) {
-		return d.receiveByIMS(core, *in.From, *in.Text)
+		return d.receiveByIMS(core, *in.From, *in.Text, action == "flash")
+	}
+	if action == "flash" {
+		return d.ReceiveFlash(*in.From, *in.Text)
 	}
 	return d.ReceiveSMS(*in.From, *in.Text)
 }

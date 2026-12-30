@@ -27,6 +27,7 @@ struct IncomingCallView: View {
                             .font(.subheadline)
                     }
                     CallIdentity(cardID: cardID, number: call.number, call: call, incoming: true)
+                    CallTexts(call: call)
                     if let aiAt { assistantControls(aiAt).disabled(actionsDisabled) }
                     if !silent {
                         Button(center.ringerSilenced ? "恢复铃声" : "静音铃声",

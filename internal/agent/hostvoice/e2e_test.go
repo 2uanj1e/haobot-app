@@ -386,6 +386,24 @@ func TestEndToEndSMS(t *testing.T) {
 	}
 }
 
+// A class 0 SMS (闪信) over IMS shows with the call it comes before, and is in
+// the store like any other.
+func TestEndToEndFlash(t *testing.T) {
+	e := startEndToEnd(t)
+	e.control(t, "/devices/sim0/sms", `{"from":"10690000","text":"普通短信"}`)
+	e.control(t, "/devices/sim0/flash", `{"from":"10690000","text":"快递到楼下了"}`)
+	e.control(t, "/devices/sim0/call", `{"from":"13900000002"}`)
+	c := e.callIs(t, "ringing", func(c service.CallInfo) bool { return c.Incoming && c.State == modem.CallIncoming })
+	if len(c.Flash) != 1 || c.Flash[0].Text != "快递到楼下了" || c.Flash[0].From != "10690000" {
+		t.Errorf("shown with the call: %+v", c.Flash)
+	}
+	e.control(t, "/devices/sim0/flash", `{"from":"13900000002","text":"请接一下"}`)
+	e.callIs(t, "the second text", func(c service.CallInfo) bool { return len(c.Flash) == 2 && c.Flash[1].Text == "请接一下" })
+	if msgs := e.messages(t); len(msgs) != 3 || msgs[0].Body != "请接一下" || msgs[0].Kind != store.KindSMS {
+		t.Errorf("messages %+v", msgs)
+	}
+}
+
 // The module's storage is not read while a call goes on; an SMS over IMS
 // does not wait for the call to end.
 func TestEndToEndSMSDuringCall(t *testing.T) {

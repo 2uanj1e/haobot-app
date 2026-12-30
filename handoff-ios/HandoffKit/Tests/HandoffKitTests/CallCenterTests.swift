@@ -3015,4 +3015,17 @@ extension CallCenterTests {
         #expect(server.requests.count == 3)
         #expect(audio.events.allSatisfy { $0 == .stop })
     }
+
+    /// The class 0 SMS that came with a call are read with it; most calls have none.
+    @Test func textWithCall() throws {
+        let texted: Card = try API.decode(Data("""
+        {"id":"sim","calls":[{"id":1,"recordId":31,"state":"incoming","incoming":true,"number":"13900000002",
+         "flash":[{"text":"快递到楼下了"},{"text":"稍后来电","from":"10690000","name":"快递"}]}]}
+        """.utf8))
+        let flash = texted.calls[0].flash
+        #expect(flash.map(\.text) == ["快递到楼下了", "稍后来电"])
+        #expect(flash.map(\.from) == [nil, "10690000"])
+        #expect(flash[1].name == "快递")
+        #expect(try card("incoming").calls[0].flash.isEmpty)
+    }
 }

@@ -23,6 +23,7 @@ struct AssistantCallView: View {
                 CallScroll(alignment: .top) {
                     VStack(spacing: 8) {
                         CallIdentity(cardID: cardID, number: call.number, call: call, compact: true)
+                        CallTexts(call: call)
                         Group {
                             if ai.phase == "connecting" {
                                 Text("AI 正在接起…")

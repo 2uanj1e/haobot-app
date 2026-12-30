@@ -376,6 +376,7 @@ struct InCallView: View {
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity)
             if let call { LiveCallSound(call: call) }
+            if !keyboard { CallTexts(call: call).padding(.top, 4) }
         }
         .frame(maxWidth: .infinity)
         .fixedSize(horizontal: false, vertical: true)
@@ -481,6 +482,7 @@ struct InCallView: View {
                     .monospacedDigit()
                     .padding(.top, 2)
             }
+            CallTexts(call: waiting.call).padding(.top, 4)
 
             AudioStatus(voice: voice)
                 .padding(.top, 8)

@@ -37,6 +37,10 @@ type SDP struct {
 	// Direction is "sendonly", "recvonly" or "inactive" as the sender sees
 	// it, or empty for sendrecv.
 	Direction string
+	// RTCP is where the sender takes reports, if it says so, see RemoteRTCP;
+	// NoRTCP that it wants none (b=RS:0 and b=RR:0, RFC 3556).
+	RTCP   netip.AddrPort
+	NoRTCP bool
 
 	// lines are the media lines of a description we read, which its answer
 	// matches one by one (RFC 3264 6); the audio above is number at.
@@ -212,6 +216,19 @@ func (s *SDP) remoteStrength() string {
 // RemoteRTP is where RTP to the other side goes.
 func (s *SDP) RemoteRTP() netip.AddrPort { return netip.AddrPortFrom(s.Addr, uint16(s.Port)) }
 
+// RemoteRTCP is where our reports about the call's voice go: the port after the
+// one for RTP unless the SDP names another (RFC 3605). It is not valid when the
+// other side wants none.
+func (s *SDP) RemoteRTCP() netip.AddrPort {
+	switch {
+	case s.NoRTCP:
+		return netip.AddrPort{}
+	case s.RTCP.IsValid():
+		return s.RTCP
+	}
+	return netip.AddrPortFrom(s.Addr, uint16(s.Port+1))
+}
+
 func dtmfRate(wideband bool) int {
 	if wideband {
 		return 16000
@@ -384,14 +401,35 @@ func ParseSDP(b []byte, evs bool) (*SDP, error) {
 			}
 		case "curr", "des", "conf":
 			s.qos(a.Key, a.Value)
+		case "rtcp": // a port, and maybe "IN IP6" with an address
+			f := strings.Fields(a.Value)
+			if len(f) == 0 {
+				continue
+			}
+			port, err := strconv.ParseUint(f[0], 10, 16)
+			if err != nil || port == 0 {
+				continue
+			}
+			at := addr
+			if len(f) >= 4 {
+				if at, err = netip.ParseAddr(f[3]); err != nil {
+					continue
+				}
+			}
+			s.RTCP = netip.AddrPortFrom(at, uint16(port))
 		}
 	}
 	maxRate := 0
+	reports := map[string]uint64{}
 	for _, b := range slices.Concat(d.Bandwidth, m.Bandwidth) { // the stream's own goes before the session's
 		if b.Type == "AS" && !b.Experimental && b.Bandwidth < 10000 {
 			maxRate = int(b.Bandwidth)
 		}
+		if (b.Type == "RS" || b.Type == "RR") && !b.Experimental {
+			reports[b.Type] = b.Bandwidth
+		}
 	}
+	s.NoRTCP = len(reports) == 2 && reports["RS"] == 0 && reports["RR"] == 0
 	events := map[int]uint8{}
 	for _, f := range m.MediaName.Formats {
 		n, err := strconv.ParseUint(f, 10, 7)

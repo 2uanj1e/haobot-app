@@ -137,7 +137,8 @@ type Core struct {
 	smsRef    byte                   // the last RP message reference used
 	onSubmit  func(number string, s Submission) Outcome
 
-	evs atomic.Int32 // an EVSUse
+	evs  atomic.Int32 // an EVSUse
+	line atomic.Int32 // a LineUse
 
 	wrapWaiting  bool
 	challengeEnd bool

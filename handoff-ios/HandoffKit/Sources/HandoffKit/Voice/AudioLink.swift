@@ -113,9 +113,15 @@ private final class LiveAudioSocket: AudioSocket {
     /// that must not flash on screen. So trouble shows only once there has
     /// been no audio for `grace`.
     public private(set) var showsTrouble = false
+    /// How the call's voice gets here; nil until that is known.
+    public private(set) var level: CallQuality.Level?
     // An outgoing leg may be alerting without ringback PCM.
     public var expectsMedia = true {
-        didSet { if oldValue != expectsMedia { lastPacket = .now } }
+        didSet {
+            guard oldValue != expectsMedia else { return }
+            lastPacket = .now
+            meter.pause()
+        }
     }
 
     private let connect: @Sendable () async throws -> any AudioSocket
@@ -128,6 +134,7 @@ private final class LiveAudioSocket: AudioSocket {
     @ObservationIgnored private var pathTask: Task<Void, Never>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     @ObservationIgnored private var lastPacket = ContinuousClock.now
+    @ObservationIgnored private var meter = ArrivalMeter()
     @ObservationIgnored private var handler: (@Sendable (Data) -> Void)?
     @ObservationIgnored private var reader: Task<Void, Never>?
     @ObservationIgnored private var writer: Task<Void, Never>?
@@ -231,7 +238,7 @@ private final class LiveAudioSocket: AudioSocket {
                         // A completed handshake followed by an immediate failure still spends one attempt.
                         if PCM.Rate(frame: frame) != nil {
                             if self?.recovering == true { self?.recovering = false }
-                            self?.lastPacket = .now
+                            self?.arrived()
                             failures = 0
                             nextAttempt = nil
                         }
@@ -263,9 +270,21 @@ private final class LiveAudioSocket: AudioSocket {
         }
     }
 
+    private func arrived() {
+        lastPacket = .now
+        guard expectsMedia else { return }
+        meter.frame(at: lastPacket)
+        if level != meter.level { level = meter.level }
+    }
+
+    /// The app itself did not get to the frames for a moment, as while the audio
+    /// engine starts. That says nothing about the way here.
+    public func heldUp() { meter.pause() }
+
     private func attach(_ socket: any AudioSocket) {
         self.socket = socket
         lastPacket = .now
+        meter.pause() // the break itself counts for nothing: it was shown
         watchdog = Task { [weak self, silence] in
             while let last = self?.lastPacket, !Task.isCancelled {
                 do { try await Task.sleep(until: last + silence, clock: .continuous) } catch { return }
@@ -336,6 +355,8 @@ private final class LiveAudioSocket: AudioSocket {
         reader?.cancel()
         reader = nil
         detach()
+        meter = ArrivalMeter()
+        level = nil
         state = .connecting
     }
 }

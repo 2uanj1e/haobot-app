@@ -86,3 +86,11 @@ func (d *Device) reboot() {
 		d.mu.Unlock()
 	})
 }
+
+// SetWeakSignal has the module receive its cell badly, or well again. Its calls
+// do not suffer by it: see simims.Core.SetLine for that.
+func (d *Device) SetWeakSignal(weak bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.weakSignal = weak
+}

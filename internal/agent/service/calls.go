@@ -14,6 +14,7 @@ import (
 
 	"github.com/f0rmatting/haobot/internal/agent/modem"
 	"github.com/f0rmatting/haobot/internal/agent/pcm"
+	"github.com/f0rmatting/haobot/internal/agent/quality"
 	"github.com/f0rmatting/haobot/internal/agent/store"
 )
 
@@ -98,6 +99,7 @@ type CallInfo struct {
 	Codec                 string // handoff: see keepSound
 	Rate                  int
 	Flash                 []FlashText // handoff: class 0 SMS that came with it, see flash.go
+	Quality               CallQuality // handoff: see call_quality.go
 }
 
 // AudioState tells the UI whether call audio reaches the browser.
@@ -144,6 +146,7 @@ type callState struct {
 	voiceOn  bool // AT+QPCMV is enabled
 	// handoff: no dialing or answering before this time, see voice_ready.go
 	quietUntil time.Time
+	reception  reception // handoff: see call_quality.go
 }
 
 // isCallURC reports result codes that mean a call changed.
@@ -268,6 +271,7 @@ func (s *Service) updateCalls(ctx context.Context, m *modem.Modem) error {
 		if c.State == modem.CallActive {
 			s.keepSound(ctx, t, c) // handoff: see audio_rate.go
 		}
+		s.judgeLine(ctx, m, t, c, now) // handoff: see call_quality.go
 	}
 
 	gap := s.redialGap(ctx, now)
@@ -545,6 +549,11 @@ type audioBridge struct {
 
 	echo echoGate // handoff: see echo_gate.go
 
+	// handoff: see call_quality.go
+	warning [][]byte      // guarded by audioMu: what the listeners are to hear besides the call
+	phone   quality.Meter // guarded by mu
+	paced   time.Time     // guarded by mu: when the modem last took a frame
+
 	mu    sync.Mutex
 	stats audioStats
 
@@ -582,6 +591,7 @@ func (a *AudioStream) Write(voice []byte) error {
 	}
 	b.echo.from(a) // handoff: see echo_gate.go
 	frame := a.rates.toCall(b.rate, voice)
+	missing := 0
 	select {
 	case b.up <- frame:
 	default:
@@ -595,7 +605,17 @@ func (a *AudioStream) Write(voice []byte) error {
 		b.mu.Lock()
 		b.stats.Dropped++
 		b.mu.Unlock()
+		missing = 1
 	}
+	// The way here was blocked, and now all comes at once; unless it is the
+	// modem that takes nothing.
+	b.mu.Lock()
+	now := time.Now()
+	if now.Sub(b.paced) > 5*frameTime {
+		missing = 0
+	}
+	b.phone.Add(now, 1, missing)
+	b.mu.Unlock()
 	return nil
 }
 
@@ -701,13 +721,18 @@ func (s *Service) pumpAudio(b *audioBridge) {
 						frame = silence
 					}
 				}
-				if len(s.listeners) > 0 {
+				if len(s.listeners) > 0 && !(s.simAudioChoked && now.UnixMilli()%1000 < 500) {
 					heard := frame
 					select {
 					case speech := <-b.monitor:
 						heard = append([]byte(nil), frame...)
 						mix(heard, speech)
 					default:
+					}
+					if len(b.warning) > 0 { // handoff: see call_quality.go
+						heard = append([]byte(nil), heard...)
+						mix(heard, b.warning[0])
+						b.warning = b.warning[1:]
 					}
 					for l := range s.listeners {
 						select {
@@ -845,6 +870,9 @@ func (s *Service) paceUplink(b *audioBridge) {
 			b.rec.add(trackUp, frame)
 		}
 		b.mu.Lock()
+		if err == nil {
+			b.paced = time.Now()
+		}
 		switch {
 		case err != nil:
 			b.stats.WriteFails++

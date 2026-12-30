@@ -45,6 +45,9 @@ type Call struct {
 	// SuperWideband says that the other side can hear more than 8 kHz of sound
 	// from us. A call to us has it as soon as it rings.
 	SuperWideband bool
+	// Quality is how the voice of a call that is up gets through; zero as long
+	// as nothing can be said about it.
+	Quality media.Quality
 }
 
 var (
@@ -75,6 +78,8 @@ type call struct {
 	port      int
 	local     *media.SDP // what we last sent
 	remote    netip.AddrPort
+	reports   netip.AddrPort // where our RTCP goes, see media.SDP.RemoteRTCP
+	oneWay    bool           // the far end said it sends no voice, or maybe only music on hold
 	format    media.Format
 	stream    *media.Stream
 	streamErr error
@@ -141,6 +146,7 @@ func (u *UA) Calls() []Call {
 		c.SuperWideband = x.format.SuperWideband()
 		if x.stream != nil {
 			c.Codec, c.Rate = x.stream.Sound()
+			c.Quality = x.stream.Quality(x.State == Active && !x.localHeld && !x.oneWay)
 		}
 		out = append(out, c)
 	}
@@ -288,15 +294,15 @@ func (u *UA) endCall(c *call) {
 		stream, conn := c.stream, c.conn
 		c.stream, c.conn = nil, nil
 		u.mu.Unlock()
-		sound := "没有开始"
+		sound, line := "没有开始", ""
 		if stream != nil {
 			stream.Close()
-			sound = stream.Counts().String()
+			sound, line = stream.Counts().String(), stream.LineReport()
 		} else if conn != nil {
 			conn.Close()
 		}
 		u.notify()
-		u.log.Info("通话结束", "id", c.ID, "rtp", sound)
+		u.log.Info("通话结束", "id", c.ID, "rtp", sound, "line", line)
 		if resume != nil {
 			go u.autoResume(resume)
 		}
@@ -313,15 +319,13 @@ func (u *UA) autoResume(c *call) {
 	}
 }
 
-// openRTP opens an even port in 40000–40998 for RTP.
+// openRTP opens an even port in 40000–40998 for RTP and the next for RTCP.
 func (u *UA) openRTP() (net.PacketConn, int, error) {
-	for range 50 {
-		port := 40000 + 2*int(randUint32()%500)
-		if conn, err := u.st.ListenUDP(uint16(port)); err == nil {
-			return conn, port, nil
-		}
+	conn, port, err := media.ListenPair(func(port uint16) (net.PacketConn, error) { return u.st.ListenUDP(port) }, 40000, 500)
+	if err != nil {
+		return nil, 0, fmt.Errorf("挑不出空闲的语音端口：%w", err)
 	}
-	return nil, 0, errors.New("挑不出空闲的语音端口")
+	return conn, port, nil
 }
 
 // startMedia sends RTP to remote in format f, starting the stream the
@@ -337,6 +341,7 @@ func (u *UA) startMedia(c *call, remote netip.AddrPort, f media.Format) {
 				return
 			}
 		}
+		c.stream.SetReports(c.reports)
 		c.remote, c.format = remote, f
 		return
 	}
@@ -353,6 +358,7 @@ func (u *UA) startMedia(c *call, remote netip.AddrPort, f media.Format) {
 		u.log.Warn("通话没有声音", "err", err)
 		return
 	}
+	s.SetReports(c.reports)
 	c.stream, c.conn, c.remote, c.format = s, nil, remote, f
 }
 
@@ -373,14 +379,21 @@ func (u *UA) takeSDP(c *call, m sip.Message) {
 	if f.EVS.Unmet {
 		u.log.Warn("对方应答里的 EVS 参数我们做不到，按最接近的来")
 	}
-	if _, ack := m.(*sip.Request); ack {
-		u.mu.Lock()
+	u.mu.Lock()
+	c.described(s)
+	if _, ack := m.(*sip.Request); !ack {
+		c.oneWay = false
+	} else {
 		c.remoteHeld = s.Mute()
 		f.Mute = c.localHeld || s.Mute()
-		u.mu.Unlock()
 	}
+	u.mu.Unlock()
 	u.startMedia(c, s.RemoteRTP(), f)
 }
+
+// described takes in what an SDP says besides where its voice goes and what it
+// is in; u.mu is held.
+func (c *call) described(s *media.SDP) { c.reports, c.oneWay = s.RemoteRTCP(), s.Direction != "" }
 
 // ProgressFor is the receive-only path before answer. A 183 may provide
 // announcements but must never, by itself, be presented as ringing (RFC 3960).
@@ -897,6 +910,7 @@ func (u *UA) reinvited(c *call, res *sip.Response, seq uint32, localHeld bool) {
 	}
 	f := ans.Formats[0]
 	u.mu.Lock()
+	c.described(ans)
 	c.remoteHeld = ans.Mute()
 	f.Mute = localHeld || ans.Mute()
 	u.mu.Unlock()
@@ -1301,6 +1315,7 @@ func (u *UA) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	c := newCall(u.callSeq, true, state, callerNumber(req))
 	c.dlg = sipnet.UASDialog(req, sip.GenerateTagN(8)) // short for the 183, 45 random bits
 	c.conn, c.port, c.local, c.remote, c.format = conn, port, answer, offer.RemoteRTP(), f
+	c.described(offer)
 	if offer.Ready() {
 		c.qosReady()
 	}
@@ -1709,6 +1724,7 @@ func (u *UA) offerAnswer(c *call, req *sip.Request) (res *sip.Response, ready, o
 		sipnet.Require(res, "precondition")
 	}
 	answer.Follow(c.local)
+	c.described(offer)
 	c.remoteHeld = offer.Mute()
 	if c.localHeld {
 		if offer.Mute() {

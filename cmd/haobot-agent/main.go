@@ -422,9 +422,10 @@ func runServe(args []string) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	sim.audio = func(id string, paused bool) {
+	sim.audio = func(id, action string) {
 		if svc := devices.Device(id); svc != nil {
-			svc.PauseSimAudio(paused)
+			svc.PauseSimAudio(action == "cut-audio")
+			svc.ChokeSimAudio(action == "choke-audio")
 		}
 	}
 	if err := sim.start(ctx, conn.base.Kind, log); err != nil {

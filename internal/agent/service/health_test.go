@@ -47,6 +47,7 @@ type healthModem struct {
 
 	ims  string // what AT+QCFG="ims" reports, as 1,1; "" refuses
 	mute string // commands that begin with it go unanswered
+	cell string // the end of what AT+QENG="servingcell" reports, as RSRP,RSRQ,RSSI,SINR; "" refuses
 
 	// calls are the voice calls AT+CLCC reports, besides a data bearer.
 	calls  []modem.Call
@@ -166,6 +167,11 @@ func (f *healthModem) answer(cmd string) string {
 			return "ERROR"
 		}
 		return `+QCFG: "ims",` + f.ims + "\r\nOK"
+	case cmd == `AT+QENG="servingcell"`:
+		if f.cell == "" {
+			return "ERROR"
+		}
+		return `+QENG: "servingcell","NOCONN","LTE","FDD",460,00,1A2B,1,1650,3,5,5,1A,` + f.cell + "\r\nOK"
 	case cmd == "AT+QPCMV?":
 		if f.failVoiceQuery {
 			return "ERROR"

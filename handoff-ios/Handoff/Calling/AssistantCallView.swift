@@ -28,7 +28,13 @@ struct AssistantCallView: View {
                             if ai.phase == "connecting" {
                                 Text("AI 正在接起…")
                             } else {
-                                CallDuration(call: call, prefix: "AI 已接听 ")
+                                let reception = model.reception(call, voice: voice)
+                                HStack(spacing: 6) {
+                                    CallDuration(call: call, prefix: "AI 已接听 ")
+                                    if let reception { ReceptionBars(reception: reception) }
+                                }
+                                .announcesGone(reception)
+                                ReceptionNote(reception: reception)
                                 LiveCallSound(call: call)
                             }
                         }

@@ -318,6 +318,8 @@ struct InCallView: View {
         let phone = phoneText(number)
         let compact = keyboard || large || (call?.queue?.needsOwner == true && call?.queue?.canReplay == true)
         let noName = name == phone
+        let reception = center.switching ? nil : call.flatMap { model.reception($0, voice: voice) }
+        let barsBelow = large && model.cardTag(for: cardID) != nil // no room beside the card's name
         VStack(spacing: compact ? 6 : 10) {
             if !compact && height >= 260 {
                 CallPortrait(name: name, number: number, path: call?.avatar, size: min(116, max(74, height * 0.25)))
@@ -371,13 +373,19 @@ struct InCallView: View {
                             .accessibilityIdentifier("call.connecting")
                     }
                 }
+                if let reception, !barsBelow { ReceptionBars(reception: reception) }
             }
             .font(large ? .subheadline.weight(.medium) : .system(size: 17, weight: .medium))
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity)
+            if !keyboard { // whose keys must not move
+                if let reception, barsBelow { ReceptionBars(reception: reception).font(.subheadline) }
+                ReceptionNote(reception: reception)
+            }
             if let call { LiveCallSound(call: call) }
             if !keyboard { CallTexts(call: call).padding(.top, 4) }
         }
+        .announcesGone(reception)
         .frame(maxWidth: .infinity)
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -891,7 +899,7 @@ struct AudioStatus: View {
             case .retrying, .open:
                 if voice.link?.recovering == true {
                     // A call that just ended drops its audio a moment before the screen changes.
-                    if voice.link?.showsTrouble == true { Text("网络不好，正在重连声音…") }
+                    if voice.link?.showsTrouble == true { Text("手机到家里的网络不好，正在重连声音…") }
                 } else if let failure = voice.audioNotice {
                     Text(failure)
                     Button("重新打开声音") { voice.restartEngine() }.buttonStyle(.bordered)
@@ -909,6 +917,60 @@ struct AudioStatus: View {
         }
         .foregroundStyle(Color.warningOrange)
         .font(.callout)
+    }
+}
+
+extension AppModel {
+    /// How the voice of a call gets through. Nothing is said of one on hold, nor
+    /// while its sound reconnects, which `AudioStatus` tells.
+    func reception(_ call: LiveCall, voice: VoiceEngine) -> CallReception? {
+        let link = voice.link
+        guard call.state == "active", link?.recovering != true, link?.state != .lost else { return nil }
+        return CallReception(freshStatus && !isOffline ? call.quality : nil,
+                             link: link?.state == .open ? link?.level : nil)
+    }
+}
+
+/// The signal of the worst part of the way between the far end and here.
+struct ReceptionBars: View {
+    let reception: CallReception
+
+    var body: some View {
+        let (bars, label) = switch reception.level {
+        case .good: (1.0, "通话信号良好")
+        case .fair: (0.5, "通话信号不稳")
+        case .poor: (0.25, "通话信号很差")
+        case nil: (0.0, "没有通话信号")
+        }
+        Image(systemName: "cellularbars", variableValue: bars)
+            .foregroundStyle(reception.note == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.warningOrange))
+            .accessibilityLabel(label)
+            .accessibilityIdentifier("call.quality")
+    }
+}
+
+/// Whose signal is bad, in words; nothing while all is well.
+struct ReceptionNote: View {
+    let reception: CallReception?
+
+    var body: some View {
+        if let note = reception?.note {
+            Text(verbatim: note)
+                .font(.callout)
+                .foregroundStyle(Color.warningOrange)
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("call.quality.note")
+        }
+    }
+}
+
+extension View {
+    /// Has VoiceOver say that the other side cannot be heard any more. Goes on
+    /// something that is there all the time, which the note is not.
+    func announcesGone(_ reception: CallReception?) -> some View {
+        onChange(of: reception?.isGone == true) { _, gone in
+            if gone, let note = reception?.note { AccessibilityNotification.Announcement(note).post() }
+        }
     }
 }
 

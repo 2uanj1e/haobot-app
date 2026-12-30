@@ -285,6 +285,8 @@ type Stream struct {
 	heardKey bool
 	partial  []byte // written bytes short of a frame
 	counts   Counts
+	line     line           // handoff: see line.go
+	reportTo netip.AddrPort // where our RTCP goes, if anywhere
 
 	frames chan []byte
 	keys   chan byte
@@ -314,6 +316,12 @@ func NewStream(conn net.PacketConn, remote netip.AddrPort, f Format, rate int) (
 		up: pcm.NewResampler(codec.Rate(), rate), down: pcm.NewResampler(rate, codec.Rate()),
 		ssrc: random32(), seq: rtp.NewRandomSequencer(), ts: random32(), marker: true,
 		frames: make(chan []byte, 8), keys: make(chan byte, 16), dtmf: make(chan byte, 16), done: make(chan struct{}),
+		line: newLine(f),
+	}
+	if p, ok := conn.(*ports); ok { // handoff: see line.go
+		s.wg.Add(2)
+		go s.receiveReports(p.rtcp)
+		go s.sendReports(p.rtcp, reportEvery)
 	}
 	s.wg.Add(3)
 	go s.receive()
@@ -341,6 +349,7 @@ func (s *Stream) SetRemote(remote netip.AddrPort, f Format) error {
 	}
 	s.marker = s.marker || old.Mute && !f.Mute
 	s.remote, s.format = remote, f
+	s.line.limits(f)
 	if f.codec() == old.codec() && (f.ModeSet != old.ModeSet || f.EVS != old.EVS) {
 		s.limit, s.plain = f.top(), false
 		s.setMode(f.mode())
@@ -436,6 +445,8 @@ func (s *Stream) take(b []byte, from net.Addr) {
 		return
 	}
 	h, payload := pkt.Header, pkt.Payload
+	now, before := time.Now(), s.line.heard
+	s.line.packet(&h, now)
 	switch {
 	case h.PayloadType == s.format.PT:
 		cmr, frames, err := s.format.unpack(payload)
@@ -454,8 +465,11 @@ func (s *Stream) take(b []byte, from net.Addr) {
 		if speech == 0 {
 			s.counts.Quiet++
 		}
+		s.line.voice(h.Timestamp, dtmfRate(s.format.Wideband), speech == 0, before, now)
 		s.asked(cmr)
-		s.jit.push(h.SequenceNumber, frames)
+		if !s.jit.push(h.SequenceNumber, frames) {
+			s.line.late(1, now)
+		}
 	case h.PayloadType == s.format.DTMFPT && s.format.DTMFPT != 0:
 		key, ok := parseDTMF(payload)
 		if !ok {
@@ -530,6 +544,10 @@ func (s *Stream) next() []int16 {
 	defer s.mu.Unlock()
 	if len(s.pending) == 0 {
 		s.pending, _ = s.jit.pop()
+		if s.jit.spilled > 0 {
+			s.line.late(s.jit.spilled, time.Now())
+			s.jit.spilled = 0
+		}
 	}
 	var frame []byte
 	if len(s.pending) > 0 {
@@ -712,6 +730,7 @@ func (s *Stream) sendVoice(voice []int16) error {
 
 // packet builds the next RTP packet; s.mu is held.
 func (s *Stream) packet(pt uint8, marker bool, ts uint32, payload []byte) ([]byte, error) {
+	s.line.sent(ts, len(payload), time.Now())
 	return (&rtp.Packet{
 		Header: rtp.Header{
 			Version: 2, PayloadType: pt, Marker: marker,

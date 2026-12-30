@@ -108,6 +108,7 @@ type Device struct {
 	rebootTime   time.Duration // how long a reboot keeps the ports away
 	dropDelay    time.Duration // how long the AT port still answers after OK to a reboot
 	refuseReboot bool          // AT+CFUN=1,1 answers ERROR
+	weakSignal   bool          // AT+QENG tells of a cell barely received
 	reboots      int
 	hungUntil    time.Time // the AT port answers nothing until then, see hang
 	imsRefuse    uint16    // nonzero: the ims connection is refused with this end reason

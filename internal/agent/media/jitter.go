@@ -26,19 +26,22 @@ type jitter struct {
 	waited  int // ticks with packets queued, before it starts
 	misses  int // ticks in a row without any packet
 	deep    int // ticks in a row that left more than target queued
+	spilled int // packets dropped because too many came at once; the user of it resets it
 }
 
 func newJitter(target, max int) *jitter {
 	return &jitter{target: target, max: max, pkts: make(map[uint16][][]byte)}
 }
 
-func (j *jitter) push(seq uint16, frames [][]byte) {
+// push takes in a packet, unless it comes too late to be played.
+func (j *jitter) push(seq uint16, frames [][]byte) bool {
 	if behind := int16(j.next - seq); j.played && behind > jitterStale {
 		*j = *newJitter(j.target, j.max)
 	} else if j.played && behind > 0 {
-		return // too late
+		return false
 	}
 	j.pkts[seq] = frames
+	return true
 }
 
 // oldest returns the lowest queued sequence number.
@@ -71,6 +74,7 @@ func (j *jitter) pop() (frames [][]byte, ok bool) {
 	for len(j.pkts) > j.max {
 		delete(j.pkts, j.oldest())
 		j.next = j.oldest()
+		j.spilled++
 	}
 	if hole := int(j.oldest() - j.next); hole > j.max {
 		j.next = j.oldest() // too much to wait for

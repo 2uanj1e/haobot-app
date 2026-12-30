@@ -1,5 +1,7 @@
 // Typed client for the agent's JSON API (internal/agent/web).
 
+import type { CallQuality } from "./callQuality";
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -217,6 +219,7 @@ export interface LiveCall extends Named, CallSound {
   unowned?: boolean; // its caller hears nobody: the assistant lost it
   // Class 0 SMS (闪信) that came with the call; from is set when somebody else sent it.
   flash?: { text: string; from?: string; name?: string }[];
+  quality?: CallQuality;
   id: number;
   incoming: boolean;
   state: "active" | "held" | "dialing" | "alerting" | "incoming" | "waiting" | "answering";

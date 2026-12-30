@@ -252,6 +252,49 @@ test("queue and user mutes both survive hold and switching to another caller", a
   callAudio.syncCalls([]);
 });
 
+test("gaps before the answer say nothing about this page's connection", async (t) => {
+  const { callAudio } = await call("no");
+  let now = 1000;
+  t.mock.method(performance, "now", () => now);
+  let socket;
+  const open = async (...args) => {
+    callAudio.stop();
+    await callAudio.start("dev", ...args);
+    socket = sockets.at(-1);
+    socket.onopen();
+    await settle();
+  };
+  await open("", false, "our-dial");
+  // seconds of sound, of which only the first half comes in time
+  const hear = (n, stop = 0) => {
+    for (let i = 0; i < n * 50; i++) {
+      now += 20;
+      if (i % 50 >= stop / 20) socket.onmessage({ data: new ArrayBuffer(640) });
+    }
+  };
+  const leg = { incoming: false, operation: "our-dial", generation: "one" };
+  callAudio.syncCalls([{ ...leg, state: "alerting" }]);
+  hear(8, 500);
+  now += 4000;
+  assert.equal(callAudio.arrival(), undefined);
+  callAudio.syncCalls([{ ...leg, state: "active" }]);
+  hear(4);
+  assert.equal(callAudio.arrival(), "good");
+  hear(8, 500);
+  assert.equal(callAudio.arrival(), "poor");
+  callAudio.syncCalls([{ ...leg, state: "held" }]);
+  assert.equal(callAudio.arrival(), undefined);
+  // A new socket on a call that is up starts afresh, without another status.
+  callAudio.syncCalls([{ ...leg, state: "active" }]);
+  hear(8, 500);
+  await open("one");
+  assert.equal(callAudio.arrival(), undefined);
+  hear(4);
+  assert.equal(callAudio.arrival(), "good");
+  callAudio.stop();
+  callAudio.syncCalls([]);
+});
+
 test("the stop button can cancel a pending dial before audio even opens", async () => {
   const { callAudio } = await call("no");
   const pending = callAudio.start("dev", "", false, "cancel-me");

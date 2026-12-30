@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emiago/sipgo/sip"
@@ -40,14 +41,15 @@ type simCall struct {
 	endOnce sync.Once
 
 	// Media.
-	conn   net.PacketConn
-	port   int
-	local  *media.SDP
-	remote netip.AddrPort
-	format media.Format
-	stream *media.Stream
-	held   bool   // the UE put this call on hold
-	route  string // the Route its requests in this call must have, if we gave it one
+	conn    net.PacketConn
+	port    int
+	local   *media.SDP
+	remote  netip.AddrPort
+	reports netip.AddrPort // where RTCP goes
+	format  media.Format
+	stream  *media.Stream
+	held    bool   // the UE put this call on hold
+	route   string // the Route its requests in this call must have, if we gave it one
 
 	// A call from the UE: the core answers.
 	rel     sipnet.Reliable
@@ -96,6 +98,34 @@ const evsPlain, evsOffered = ";mode-change-capability=2", ";cmr=0;dtx=0;ch-aw-re
 // SetEVS changes the calls from now on. The build must have EVS for a call to
 // have sound with it.
 func (c *Core) SetEVS(use EVSUse) { c.evs.Store(int32(use)) }
+
+// LineUse is how the calls' voice gets from the network to the UE.
+type LineUse int32
+
+const (
+	LineGood  LineUse = iota
+	LineLossy         // one packet in eight is lost
+	LineDead          // nothing comes any more, and nobody ends the call
+)
+
+// SetLine changes the calls there are and those to come.
+func (c *Core) SetLine(use LineUse) { c.line.Store(int32(use)) }
+
+// lineConn is a call's socket on the network's side, for RTP or for RTCP.
+type lineConn struct {
+	net.PacketConn
+	use     *atomic.Int32 // a LineUse
+	reports bool
+	n       atomic.Uint32
+}
+
+func (l *lineConn) WriteTo(b []byte, to net.Addr) (int, error) {
+	use := LineUse(l.use.Load())
+	if use == LineDead || use == LineLossy && !l.reports && l.n.Add(1)%8 == 0 {
+		return len(b), nil
+	}
+	return l.PacketConn.WriteTo(b, to)
+}
 
 // SetHoldQoS toggles whether incoming calls hold their QoS resources update.
 func (c *Core) SetHoldQoS(hold bool) {
@@ -206,13 +236,10 @@ func (c *Core) endCall(call *simCall) {
 }
 
 func (c *Core) openRTP() (net.PacketConn, int, error) {
-	for range 50 {
-		port := 50000 + 2*int(random32()%500)
-		if conn, err := c.st.ListenUDP(uint16(port)); err == nil {
-			return conn, port, nil
-		}
-	}
-	return nil, 0, errors.New("no free RTP port")
+	return media.ListenPair(func(port uint16) (net.PacketConn, error) {
+		conn, err := c.st.ListenUDP(port)
+		return &lineConn{PacketConn: conn, use: &c.line, reports: port%2 == 1}, err
+	}, 50000, 500)
 }
 
 // startMedia plays 1 s of 440 Hz and, fainter, 6 kHz, which only a wideband
@@ -232,6 +259,7 @@ func (c *Core) startMedia(call *simCall) {
 		c.log.Warn("simims: no media", "err", err)
 		return
 	}
+	st.SetReports(call.reports)
 	call.stream, call.conn = st, nil
 	s := call.s
 	c.mu.Unlock()
@@ -299,7 +327,7 @@ func readFull(st *media.Stream, p []byte) (int, error) {
 // setMedia takes in the UE's SDP; c.mu is held.
 func setMedia(call *simCall, sdp *media.SDP) {
 	if len(sdp.Formats) > 0 {
-		call.remote, call.format = sdp.RemoteRTP(), sdp.Formats[0]
+		call.remote, call.reports, call.format = sdp.RemoteRTP(), sdp.RemoteRTCP(), sdp.Formats[0]
 	}
 }
 

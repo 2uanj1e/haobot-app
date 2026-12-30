@@ -14,7 +14,7 @@ import (
 )
 
 type simFlags struct {
-	audio     func(string, bool)
+	audio     func(imei, action string)
 	assistant bool
 	devices   int
 	control   string

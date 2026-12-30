@@ -193,7 +193,14 @@ func (p *atPort) answer(cmd string) string {
 	case "AT+QNWINFO":
 		return `+QNWINFO: "FDD LTE","46000","LTE BAND 3",1650` + ok
 	case `AT+QENG="servingcell"`:
-		return `+QENG: "servingcell","NOCONN","LTE","FDD",460,00,1A2B,1,1650,3,5,5,1A,-85,-10,-65,20` + ok
+		d.mu.Lock()
+		weak := d.weakSignal
+		d.mu.Unlock()
+		radio := "-85,-10,-65,20"
+		if weak {
+			radio = "-119,-18,-95,-4"
+		}
+		return `+QENG: "servingcell","NOCONN","LTE","FDD",460,00,1A2B,1,1650,3,5,5,1A,` + radio + ok
 	case "AT+CMEE?":
 		return "+CMEE: 2" + ok
 	case "AT+CPMS?":

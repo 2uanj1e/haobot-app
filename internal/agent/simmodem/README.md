@@ -22,6 +22,9 @@ bin/haobot-agent serve -transport sim -sim-devices 2 -data "$(mktemp -d)"
 | `POST /devices/{name}/call` | `{"from":"13900000002"}` | 模拟来电。 |
 | `POST /devices/{name}/answer` | 无 | 对方接起模组拨出的电话。 |
 | `POST /devices/{name}/hangup` | 无 | 对方挂断当前电话。 |
+| `POST /devices/{name}/signal-weak`、`signal-good` | 无 | 模组自己的 LTE 信号变得很弱、恢复。 |
+| `POST /devices/{name}/line-lossy`、`line-dead`、`line-good` | 无 | 对方传来的语音每 8 包丢 1 包、完全断掉但不挂断、恢复。只对主机通话有效，所有设备一起变，对之后的通话也有效。 |
+| `POST /devices/{name}/cut-audio`、`choke-audio`、`restore-audio` | 无 | 网关到 App 和网页的声音断开、每秒卡住半秒、恢复。 |
 
 `call` 取值为 `""`（空闲）、`ringing`（来电）、`dialing`（外呼待接）或 `active`（已接通）。`stored` 是模组中尚存的短信分段数。`sent` 按发送先后列出完整短信，每条含 `to`、`text` 和 RFC 3339 时间 `at`。操作成功返回 200 和 `{"ok":true}`，设备不存在返回 404，通话状态冲突返回 409，请求体错误返回 400。
 

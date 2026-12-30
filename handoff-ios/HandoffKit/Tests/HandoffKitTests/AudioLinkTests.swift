@@ -300,9 +300,10 @@ extension TestSocket {
         defer { link.stop() }
         link.start { _ in }
         try await waitUntil { link.state == .open }
+        // Taken before the packet: the link notes its own time a moment later.
+        let lastAudio = ContinuousClock.now
         first.packet()
         try await waitUntil { first.reads.withLock { $0 } == 2 }
-        let lastAudio = ContinuousClock.now
         first.fail()
         try await waitUntil { link.recovering }
         #expect(!link.showsTrouble || ContinuousClock.now - lastAudio >= .milliseconds(200))

@@ -117,6 +117,8 @@ nonisolated final class BehaviourWalk: WalkCase {
             try see(sent, "the outgoing bubble at the bottom")
             let incoming = app.staticTexts["walk-incoming-at-anchor"].firstMatch
             try see(incoming, "the preceding incoming bubble")
+            // It may still be on its way up.
+            try see(app.keyboards.firstMatch, "the keyboard after sending")
             guard let sentFrame = sent.current?.frame, let preceding = incoming.current?.frame,
                   sentFrame.midY > preceding.midY, visible(app.keyboards.firstMatch),
                   !(input.stringValue ?? "").contains("walk-reply") else {

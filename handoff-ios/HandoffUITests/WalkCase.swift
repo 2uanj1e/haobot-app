@@ -146,7 +146,9 @@ nonisolated class WalkCase: XCTestCase {
     var search: XCUIElement { app.searchFields.firstMatch }
     var editor: XCUIElement { app.textViews.firstMatch }
     var list: XCUIElement {
-        let collection = app.collectionViews.firstMatch
+        // The Chinese keyboard's row of candidates is a collection as well, and can come first.
+        let collection = app.collectionViews.allElementsBoundByIndex.first { ($0.current?.frame.height ?? 0) > 100 }
+            ?? app.collectionViews.firstMatch
         return collection.exists ? collection : app.tables.firstMatch
     }
 

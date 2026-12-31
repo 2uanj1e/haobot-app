@@ -409,8 +409,16 @@ class SimulatorAppearance:
             self.set(self.original)
 
 
+def paste_writer(work):
+    """`simctl pbcopy` can report success and write nothing (macOS 27.3.1), so a program in the simulator copies."""
+    tool = work / "paste-writer"
+    output("xcrun", "--sdk", "iphonesimulator", "swiftc", "-target", "arm64-apple-ios18.0-simulator",
+           "-module-cache-path", ROOT / ".cache/walk-swift", DEV / "walk-paste.swift", "-o", tool, timeout=90)
+    return tool
+
+
 @contextlib.contextmanager
-def controls(part, sim, launcher, gateway_pid, appearance, variant=None):
+def controls(part, sim, launcher, gateway_pid, appearance, paste, variant=None):
     # Expose only this round's actions. Cookies and signals stay on the host.
     key = secrets.token_hex(16)
     def signal_gateway(sig):
@@ -570,7 +578,7 @@ def controls(part, sim, launcher, gateway_pid, appearance, variant=None):
                 self.send_error(403)
                 return
             try:
-                if part in ("behaviour", "offline") and self.path == "/pasteboard":
+                if part in ("behaviour", "offline", "calls") and self.path == "/pasteboard":
                     data = sp.check_output(["xcrun", "simctl", "pbpaste", sim], stderr=sp.DEVNULL, timeout=8)
                     self.send_response(200)
                     self.end_headers()
@@ -581,7 +589,7 @@ def controls(part, sim, launcher, gateway_pid, appearance, variant=None):
                     if not 0 < size <= 2048:
                         raise Problem("Invalid simulator paste fixture length.")
                     text = json.loads(self.rfile.read(size))["text"]
-                    sp.run(["xcrun", "simctl", "pbcopy", sim], input=text.encode(),
+                    sp.run(["xcrun", "simctl", "spawn", sim, paste], input=text.encode(),
                            stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=8, check=True)
                 elif part == "calls" and self.path.startswith("/call-"):
                     call_check(self.path)
@@ -901,6 +909,7 @@ def run(parts, sim):
             if xcode([*base, "build-for-testing", *version], build_log, 900):
                 raise Problem("Build for testing failed.")
             appearance = SimulatorAppearance(sim, tmp)
+            paste = paste_writer(tmp)
         except (Problem, OSError) as error:
             for part in parts:
                 folder = OUTPUT / part
@@ -933,7 +942,7 @@ def run(parts, sim):
                     appearance.set("dark" if part == "dark" or variant == "dual-dark" else "light")
                     single = part == "single" or variant == "single-light"
                     with gateway(single, work if variant else None) as (launcher, pid, link), \
-                            controls(part, sim, launcher, pid, appearance, variant) as control:
+                            controls(part, sim, launcher, pid, appearance, paste, variant) as control:
                         if sim not in booted_phones():
                             raise Problem("The selected iPhone is no longer booted.")
                         env = {**os.environ, **control, "TEST_RUNNER_PAIR_LINK": link,

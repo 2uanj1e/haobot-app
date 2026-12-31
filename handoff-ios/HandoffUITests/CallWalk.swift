@@ -746,6 +746,104 @@ nonisolated final class CallWalk: WalkCase {
         try endsQuietly("after the far end came back")
     }
 
+    func test22DialSearchAndPaste() throws {
+        try prepare()
+        try tab("通话")
+        let record = row("张师傅")
+        try reveal(record, "a call in the history")
+        record.press(forDuration: 1)
+        try tap("拷贝号码")
+        try copyFeedback(expected: "13900000003")
+
+        try tap("拨号盘")
+        let number = app.staticTexts["dial.number"].firstMatch
+        let match = button("dial.match")
+        func type(_ digits: String) throws {
+            for digit in digits { try openRow(button("key.\(digit)"), "key \(digit)") }
+        }
+        func shows(_ label: String) throws {
+            try wait("Expected the match \(label), found \(match.current?.label ?? "none").") { match.current?.label == label }
+        }
+        func edit(_ action: String) throws {
+            try see(number, "the number")
+            number.press(forDuration: 1)
+            let item = app.menuItems[action].firstMatch
+            try wait("The menu did not offer \(action), only \(app.menuItems.allElementsBoundByIndex.map(\.label)).") { visible(item) }
+            item.tap()
+        }
+        func clear() throws {
+            button("删除").press(forDuration: 2.5)
+            try wait("The number was not deleted.") { number.current?.label == "输入号码" }
+        }
+        let five = try frame(of: button("key.5"), named: "key 5")
+        func keysStay(_ when: String) throws {
+            XCTAssertEqual(try frame(of: button("key.5"), named: "key 5"), five, "The keys moved \(when).")
+        }
+        let left = try frame(of: button("key.1"), named: "key 1").minX
+        let right = try frame(of: button("key.3"), named: "key 3").maxX
+        try type("9")
+        XCTAssertFalse(match.exists)
+        try type("7")
+        try shows("张师傅，139 0000 0003，首字母 zs")
+        try keysStay("when a match appeared")
+        // The row is as wide as the keys: 8, 14 and 2 are its paddings in DialMatches.
+        let found = try frame(of: match, named: "the match")
+        XCTAssertEqual(found.minX - 8, left, accuracy: 1, "The match is not in line with the keys.")
+        XCTAssertEqual(found.maxX + 14, right, accuracy: 1, "The match is not in line with the keys.")
+        try shot("dial-match-" + variant)
+        try tap(match, "the match")
+        try wait("The match did not fill in its number.") { number.current?.label == "139 0000 0003" }
+        try shows("张师傅，139 0000 0003，号码")
+        try clear()
+        try type("5269")
+        try shows("老王，139 0000 0004，拼音 lao w")
+        try clear()
+
+        try type("139")
+        try shows("张师傅，139 0000 0003，号码")
+        let others = app.buttons["dial.matches"].firstMatch
+        XCTAssertEqual(try frame(of: match, named: "the match").minX - 8, left, accuracy: 1)
+        XCTAssertEqual(try frame(of: others, named: "the other matches").maxX + 2, right, accuracy: 1)
+        try tap(others, "the other matches")
+        try tap(row("老王", "139 0000 0004"), "another match")
+        try wait("The other match did not fill in its number.") { number.current?.label == "139 0000 0004" }
+
+        func copyElsewhere(_ text: String) throws {
+            XCUIDevice.shared.press(.home)
+            try control("paste", json: ["text": text])
+            app.activate()
+            try see(number, "the dial pad again")
+            // A press during the animation back into the app is lost.
+            Thread.sleep(forTimeInterval: 1)
+        }
+        try copyElsewhere("我的电话 138-0013-8000，到了打给我")
+        try edit("粘贴")
+        // The system's own Paste does not ask whether the app may read it.
+        try wait("The number was not found in the pasted sentence.", seconds: 3) { number.current?.label == "138 0013 8000" }
+        XCTAssertFalse(match.exists)
+        try keysStay("under a pasted number")
+        try shot("dial-paste-" + variant)
+        try edit("拷贝")
+        try copyFeedback(expected: "13800138000")
+
+        try copyElsewhere("验证码384921，5分钟内有效")
+        try edit("粘贴")
+        try see(app.staticTexts["没找到能拨的号码"].firstMatch, "why nothing was pasted")
+        XCTAssertEqual(number.current?.label, "138 0013 8000")
+
+        try copyElsewhere("+86 139 0000 0003")
+        try edit("粘贴")
+        try wait("The number with its country was not pasted.", seconds: 3) { number.current?.label == "+8613900000003" }
+        try shows("张师傅，139 0000 0003，号码")
+        try keysStay("under a number with its country")
+        try shot("dial-country-" + variant)
+
+        for _ in 0..<12 { try openRow(button("key.5"), "key 5") }
+        try keysStay("under a number that is too long")
+        XCTAssertEqual(try frame(of: number, named: "the number").width, right - left, accuracy: 1)
+        try shot("dial-long-" + variant)
+    }
+
     private func musicOffer(live: Bool) throws {
         try prepareCall(suggest: false, music: true)
         try tab("通话")

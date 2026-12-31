@@ -9,6 +9,10 @@ private let keyTone: [String: SystemSoundID] = [
     "6": 1206, "7": 1207, "8": 1208, "9": 1209, "*": 1210, "#": 1211,
 ]
 
+private let keyLetters = [
+    "2": "ABC", "3": "DEF", "4": "GHI", "5": "JKL", "6": "MNO", "7": "PQRS", "8": "TUV", "9": "WXYZ",
+]
+
 struct DialPadView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -18,6 +22,7 @@ struct DialPadView: View {
     @State private var selection: String?
     @State private var number = ""
     @State private var invalidPaste = false
+    @State private var directory = DialDirectory()
     let library: Library
 
     init(library: Library, number: String, cardID: String?) {
@@ -33,18 +38,18 @@ struct DialPadView: View {
     var body: some View {
         CallSheet {
             GeometryReader { area in
-                let pad = PhoneKeyLayout(size: area.size, accessibility: typeSize.isAccessibilitySize)
-                // Keep the number and picker above the grid. The controls
-                // stay fixed even when a long number or warning needs to scroll.
+                let pad = PhoneKeyLayout(size: area.size, display: displayHeight)
+                // Keep the picker, the number and who it is above the grid. The
+                // controls stay fixed even when a small screen needs to scroll.
                 let spare = max(0, area.size.height - 5 * pad.diameter - 4 * pad.rowGap)
-                let bottom = min(60, spare / 4)
+                let bottom = max(0, min(60, spare - displayHeight))
                 VStack(spacing: 0) {
                     CallScroll(alignment: .bottom, bounces: false) {
                         VStack(spacing: 0) {
-                            display
+                            display(pad)
                                 .padding(.vertical, 8)
                                 .frame(minHeight: spare - bottom)
-                            PhoneKeys(pad: pad, tones: true, longPressZero: {
+                            PhoneKeys(pad: pad, tones: true, letters: true, longPressZero: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 number.append(number.isEmpty ? "+" : "0")
                             }) { number.append($0) }
@@ -57,9 +62,29 @@ struct DialPadView: View {
             }
         }
         .onChange(of: number) { invalidPaste = false }
+        .task(id: Source(people: model.names.people, calls: library.calls)) {
+            directory = await Self.directory(Source(people: model.names.people, calls: library.calls))
+        }
     }
 
-    private var display: some View {
+    private nonisolated struct Source: Equatable {
+        let people: [NameBook.Person]
+        let calls: [CallRecord]
+    }
+
+    @concurrent private static func directory(_ source: Source) async -> DialDirectory {
+        DialDirectory(people: source.people, calls: source.calls)
+    }
+
+    private var matchHeight: CGFloat { typeSize.isAccessibilitySize ? 64 : 52 }
+
+    /// The row for a match is always kept free: keys must not move under a typing finger.
+    private var displayHeight: CGFloat {
+        let picker: CGFloat = library.cards.count > 1 ? (typeSize.isAccessibilitySize ? 86 : 52) : 0
+        return picker + 82 + matchHeight
+    }
+
+    private func display(_ pad: PhoneKeyLayout) -> some View {
         VStack(spacing: 8) {
             if library.cards.count > 1 {
                 Picker("SIM 卡", selection: Binding(get: { card?.id ?? "" }, set: { selection = $0 })) {
@@ -74,9 +99,12 @@ struct DialPadView: View {
             Text(verbatim: number.isEmpty ? "输入号码" : number.hasPrefix("+") ? number : phoneText(number))
                 .font(.system(size: min(displaySize, 48)).monospacedDigit())
                 .foregroundStyle(number.isEmpty ? Color.secondary : Color.primary)
-                .minimumScaleFactor(0.65)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity)
+                // On one line, or a long number would push the keys down. As in the
+                // Phone app it shrinks first and then loses its beginning.
+                .lineLimit(1)
+                .minimumScaleFactor(0.55)
+                .truncationMode(.head)
+                .frame(width: pad.width) // in line with the outer keys, like the match
                 .overlay {
                     NumberEditMenu(copyNumber: number.isEmpty ? nil : { model.copy(number) },
                                    pasteNumber: pasteNumber)
@@ -87,14 +115,30 @@ struct DialPadView: View {
                     if !number.isEmpty { Button("拷贝") { model.copy(number) } }
                     if UIPasteboard.general.hasStrings { Button("粘贴", action: pasteNumber) }
                 }
-            if let issue = callIssue(card) {
-                Text(issue).font(.callout).foregroundStyle(.secondary)
-            } else if invalidPaste {
-                Text("粘贴的号码格式不正确").font(.callout).foregroundStyle(.secondary)
-            } else if number.contains("*") || number.contains("#") || number.count(where: \.isNumber) > 20 {
-                Text("请输入 3 到 20 位数字，国际号码以 + 开头").font(.callout).foregroundStyle(.secondary)
+            ZStack { // which takes its height with nothing in it, too
+                if let warning {
+                    Text(warning)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.7)
+                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                } else {
+                    DialMatches(matches: directory.matches(number)) { number = $0.number }
+                }
             }
+            .frame(width: pad.width, height: matchHeight)
         }
+    }
+
+    private var warning: String? {
+        if let issue = callIssue(card) { return issue }
+        if invalidPaste { return "没找到能拨的号码" }
+        if number.contains("*") || number.contains("#") || number.count(where: \.isNumber) > 20 {
+            return "请输入 3 到 20 位数字，国际号码以 + 开头"
+        }
+        return nil
     }
 
     private var canRedial: Bool {
@@ -125,7 +169,7 @@ struct DialPadView: View {
     }
 
     private func pasteNumber() {
-        guard let text = UIPasteboard.general.string, let pasted = dialNumber(from: text) else {
+        guard let text = UIPasteboard.general.string, let pasted = pastedNumber(in: text) else {
             invalidPaste = true
             return
         }
@@ -144,47 +188,139 @@ struct DialPadView: View {
     }
 }
 
+/// Who the typed keys may mean, best first. A tap puts the number on the dial pad.
+private struct DialMatches: View {
+    let matches: [DialDirectory.Match]
+    let pick: (DialDirectory.Match) -> Void
+
+    var body: some View {
+        if let best = matches.first {
+            HStack(spacing: 0) {
+                Button { pick(best) } label: { row(best) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: [best.name, phoneText(best.number), reason(best)].joined(separator: "，")))
+                    .accessibilityHint("填入这个号码")
+                    .accessibilityIdentifier("dial.match")
+                if matches.count > 1 {
+                    Menu {
+                        ForEach(matches.dropFirst()) { match in
+                            Button { pick(match) } label: {
+                                Text(verbatim: match.name)
+                                Text(verbatim: phoneText(match.number))
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("其他匹配的联系人")
+                    .accessibilityIdentifier("dial.matches")
+                }
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, matches.count > 1 ? 2 : 14)
+            .padding(.vertical, 4)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        }
+    }
+
+    /// The name and number come first: what matched is shortened, then left out, to fit them.
+    private func row(_ match: DialDirectory.Match) -> some View {
+        ViewThatFits(in: .horizontal) {
+            row(match, tag: reason(match))
+            row(match, tag: String(reason(match).prefix { $0 != " " }))
+            row(match, tag: nil)
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func row(_ match: DialDirectory.Match, tag: String?) -> some View {
+        HStack(spacing: 10) {
+            AvatarView(name: match.name, path: match.avatar, size: 34)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(verbatim: match.name)
+                    .font(.body.weight(.semibold))
+                Text(verbatim: phoneText(match.number))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let tag {
+                Text(verbatim: tag)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+            }
+        }
+    }
+
+    private func reason(_ match: DialDirectory.Match) -> String {
+        switch match.reason {
+        case .number: "号码"
+        case .pinyin(let letters): "拼音 " + letters
+        case .initials(let letters): "首字母 " + letters
+        case .letters(let letters): "名字 " + letters
+        }
+    }
+}
+
 private struct NumberEditMenu: UIViewRepresentable {
     let copyNumber: (() -> Void)?
     let pasteNumber: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> MenuView { MenuView() }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        let coordinator = context.coordinator
-        view.addInteraction(coordinator.interaction)
-        view.addGestureRecognizer(UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.showMenu)))
-        return view
+    func updateUIView(_ view: MenuView, context: Context) {
+        view.copyNumber = copyNumber
+        view.pasteNumber = pasteNumber
     }
 
-    func updateUIView(_ view: UIView, context: Context) {
-        context.coordinator.menu = self
-    }
+    /// Shows the system's own Copy and Paste. After its Paste iOS does not ask
+    /// whether the app may read what another app copied; after a button of ours it does.
+    final class MenuView: UIView, UIEditMenuInteractionDelegate {
+        var copyNumber: (() -> Void)?
+        var pasteNumber: () -> Void = {}
+        private lazy var interaction = UIEditMenuInteraction(delegate: self)
 
-    final class Coordinator: NSObject, UIEditMenuInteractionDelegate {
-        var menu: NumberEditMenu
-        lazy var interaction = UIEditMenuInteraction(delegate: self)
+        init() {
+            super.init(frame: .zero)
+            addInteraction(interaction)
+            addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(showMenu)))
+        }
 
-        init(_ menu: NumberEditMenu) { self.menu = menu }
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-        @objc func showMenu(_ gesture: UILongPressGestureRecognizer) {
-            guard gesture.state == .began, let view = gesture.view,
-                  menu.copyNumber != nil || UIPasteboard.general.hasStrings else { return }
-            let point = CGPoint(x: view.bounds.midX, y: view.bounds.minY)
+        override var canBecomeFirstResponder: Bool { true }
+
+        override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+            switch action {
+            case #selector(copy(_:)): copyNumber != nil
+            case #selector(paste(_:)): UIPasteboard.general.hasStrings
+            default: false
+            }
+        }
+
+        override func copy(_ sender: Any?) { copyNumber?() }
+        override func paste(_ sender: Any?) { pasteNumber() }
+
+        @objc private func showMenu(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, copyNumber != nil || UIPasteboard.general.hasStrings else { return }
+            becomeFirstResponder()
+            let point = CGPoint(x: bounds.midX, y: bounds.minY)
             interaction.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point))
         }
 
         func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
                                  suggestedActions: [UIMenuElement]) -> UIMenu? {
-            var actions: [UIAction] = []
-            if let copy = menu.copyNumber {
-                actions.append(UIAction(title: "拷贝") { _ in copy() })
-            }
-            if UIPasteboard.general.hasStrings {
-                actions.append(UIAction(title: "粘贴") { [menu] _ in menu.pasteNumber() })
-            }
-            return UIMenu(children: actions)
+            UIMenu(children: suggestedActions)
         }
     }
 }
@@ -254,10 +390,12 @@ struct PhoneKeyLayout {
     let diameter: CGFloat
     let columnGap: CGFloat
     let rowGap: CGFloat
+    var width: CGFloat { 3 * diameter + 2 * columnGap }
 
-    init(size: CGSize, accessibility: Bool, inCall: Bool = false) {
+    /// `display` is the height that the dial pad's number and match take over the keys.
+    init(size: CGSize, accessibility: Bool = false, inCall: Bool = false, display: CGFloat = 0) {
         let rows: CGFloat = inCall ? 4 : 5
-        let reserve: CGFloat = inCall ? (accessibility ? 270 : 180) : (accessibility ? 184 : 152)
+        let reserve: CGFloat = inCall ? (accessibility ? 270 : 180) : display + 24
         let budget = size.height - reserve
         let widthLimit = min(90, (size.width * 0.205).rounded())
         diameter = max(44, min(widthLimit, floor((budget - (rows - 1) * 8) / rows)))
@@ -273,6 +411,8 @@ struct PhoneKeys: View {
     // The dial pad plays the Phone app's key tones; the in-call keypad stays
     // silent so system sounds never compete with the voice engine.
     var tones = false
+    /// To spell a name with. In a call the keys only send tones.
+    var letters = false
     var longPressZero: (() -> Void)?
     let press: (String) -> Void
 
@@ -300,7 +440,17 @@ struct PhoneKeys: View {
             .font(.system(size: min(digitSize, pad.diameter * 0.65)).monospacedDigit())
             .lineLimit(1)
             .minimumScaleFactor(0.7)
+            .offset(y: letters && key != "*" && key != "#" ? pad.diameter * -0.07 : 0)
             .frame(width: pad.diameter, height: pad.diameter)
+            .overlay(alignment: .bottom) {
+                if letters, let text = keyLetters[key] {
+                    Text(verbatim: text)
+                        .font(.system(size: pad.diameter * 0.13, weight: .semibold))
+                        .tracking(1.5)
+                        .padding(.bottom, pad.diameter * 0.12)
+                        .accessibilityHidden(true)
+                }
+            }
             .background(Color(uiColor: .tertiarySystemFill), in: Circle())
             .contentShape(Rectangle())
         if key == "0", let longPressZero {

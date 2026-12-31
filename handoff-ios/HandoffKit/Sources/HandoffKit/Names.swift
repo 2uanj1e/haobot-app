@@ -2,6 +2,18 @@ import Foundation
 import Observation
 
 @MainActor @Observable public final class NameBook {
+    public struct Person: Equatable, Sendable {
+        public let name: String
+        public let numbers: [String]
+
+        public init(name: String, numbers: [String]) {
+            self.name = name
+            self.numbers = numbers
+        }
+    }
+
+    /// Everyone in the phone's contacts, for the dial pad to search.
+    public private(set) var people: [Person] = []
     private var contacts: [String: String] = [:]
 
     public init() {}
@@ -15,6 +27,7 @@ import Observation
             }
         }
         contacts = names
+        self.people = people.map { Person(name: $0.name, numbers: $0.numbers) }
     }
 
     public func name(_ number: String, server: String?) -> String {

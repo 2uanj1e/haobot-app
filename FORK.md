@@ -139,3 +139,4 @@
 - 在沙箱外运行 `make ui`，产物与仓库中提交的 `internal/agent/web/dist` 逐字节一致（2026-12-09 验证，pnpm 10.8.0）。
 - Codex 沙箱中解析出的 pnpm 仓库位置与安装依赖时不同，`make ui` 调用的 `pnpm install` 会要求删除并重装 `ui/node_modules`。沙箱内使用 `cd ui && pnpm build` 复用已有依赖。该命令已在沙箱内构建成功，产物与已提交的 5 个文件逐字节一致。
 - Go 检查统一运行 `scripts/check.sh`。单独运行 Go 命令前，先执行 `. scripts/env.sh`，Go 的构建缓存和模块缓存都位于仓库内的 `.cache/`。
+- 拨号盘边拨边找联系人：按号码、九宫格拼音（62 是 ma）或首字母匹配，在 `handoff-ios/HandoffKit/Sources/HandoffKit/DialSearch.swift`，拼音用系统自带的转换，公司和称呼里读法不同的字（行、厦、会……）在同一文件的 `usualReadings` 里补。找的是手机通讯录（要打开「显示通讯录里的名字」）和通话记录里家里给的名字，只在手机上比对。粘贴时从文字里认出号码在 `PastedNumber.swift`，宁可认不出也不认错：短号和不带区号的座机要跟在「拨打」「客服」这类词后面，或者在开头。界面在 `handoff-ios/Handoff/Calling/DialPadView.swift`，测试是同名的 `DialSearchTests.swift`、`PastedNumberTests.swift` 和界面走查的 `test22DialSearchAndPaste`。

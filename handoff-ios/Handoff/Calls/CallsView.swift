@@ -78,6 +78,11 @@ struct CallsView: View {
                 CallHistoryRow(call: call, now: now, name: model.names.name(call.number, server: call.name),
                                card: library.cardTag(for: call.deviceId))
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 11, trailing: 16))
+                    .contextMenu {
+                        if dialNumber(from: call.number) != nil {
+                            Button("拷贝号码") { model.copy(call.number.filter { !$0.isWhitespace }) }
+                        }
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if !model.isOffline {
                             Button("删除") { deletion = call }.tint(.red)

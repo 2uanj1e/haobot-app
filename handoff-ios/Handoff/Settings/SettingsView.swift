@@ -35,7 +35,7 @@ struct SettingsView: View {
                 } footer: {
                     OfflineEditFooter()
                 }
-                Section("通知和显示") {
+                Section {
                     remoteRow("通知", icon: "bell.fill", color: .red, page: .notifications, loaded: store.rules != nil)
                     Toggle(isOn: Binding(get: { model.contacts.enabled }, set: { on in
                         Task { await model.run { try await model.contacts.setEnabled(on) } }
@@ -52,6 +52,10 @@ struct SettingsView: View {
                             if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                         }
                     }
+                } header: {
+                    Text("通知和显示")
+                } footer: {
+                    Text("打开通讯录后，在拨号盘上按号码、拼音或首字母也能找到联系人")
                 }
                 Section("通用") {
                     link("连接", icon: "house.fill", color: .blue, page: .connection, value: ConnectionView.label(model.link))

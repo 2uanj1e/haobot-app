@@ -549,7 +549,14 @@ struct MessageRoute: Hashable {
         switch url.host()?.lowercased() {
         case "pair": pair(url, confirmReplacement: true)
         case "home" where session.api != nil: tab = .home
-        case "messages" where session.api != nil: openMessages()
+        case "messages" where session.api != nil:
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func value(_ name: String) -> String? { query.first { $0.name == name }?.value }
+            if let card = value("card"), let peer = value("peer") {
+                openMessages(Conversation.ID(cardID: card, peer: peer))
+            } else {
+                openMessages()
+            }
         case "calls" where session.api != nil:
             openCalls()
             // All call notifications use the same URL. Resolve it against

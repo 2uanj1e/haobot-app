@@ -65,6 +65,7 @@ struct SettingsView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("设置")
+            .toolbarTitleDisplayMode(.inlineLarge)
             .refreshable { if !model.isOffline { await store.load() } }
             .modifier(PageFeedback())
             .navigationDestination(for: SettingsPage.self, destination: destination)

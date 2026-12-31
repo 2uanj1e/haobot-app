@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -42,6 +43,9 @@ const (
 	cdcWriteTimeout   = 2 * time.Second
 	// cdcWait bounds each interrupt and bulk read, so Close never waits long.
 	cdcWait = 250 * time.Millisecond
+	// cdcAnswerWithin is the longest wwan-go waits for an answer
+	// (qcom.DefaultRequestTimeout); after that nobody wants it.
+	cdcAnswerWithin = 30 * time.Second
 )
 
 // cdcPollAfter is how long after a control message the link fetches the
@@ -60,9 +64,10 @@ type cdcLink struct {
 	once   sync.Once
 	wg     sync.WaitGroup
 
-	ctlMu   sync.Mutex // one control transfer at a time
-	owed    bool       // a control message went out; replies may still be waiting
-	written time.Time  // when, or when a fetch last found something; both under ctlMu
+	ctlMu      sync.Mutex           // one control transfer at a time; it guards these three
+	owed       bool                 // replies may still be waiting, or on their way
+	last       time.Time            // when the last control message or fetch was
+	unanswered map[qmiTxn]time.Time // requests without an answer yet, and when they went out
 
 	readMu  sync.Mutex
 	writeMu sync.Mutex
@@ -77,7 +82,8 @@ func newCDCLink(dev cdcDevice, iface uint16) (*cdcLink, error) {
 	l := &cdcLink{
 		dev: dev, iface: iface,
 		frames: make(chan []byte, 64), dead: make(chan struct{}), closed: make(chan struct{}),
-		buf: make([]byte, cdcPacketSize),
+		unanswered: map[qmiTxn]time.Time{},
+		buf:        make([]byte, cdcPacketSize),
 	}
 	if _, err := dev.Control(cdcHostToDevice, cdcSetLineState, cdcDTR, iface, nil, cdcControlTimeout); err != nil {
 		dev.Close()
@@ -90,10 +96,10 @@ func newCDCLink(dev cdcDevice, iface uint16) (*cdcLink, error) {
 
 // notifications waits for "response available" and fetches each reply.
 // While a control message is owed a reply and no notification has come for
-// cdcPollAfter, it fetches anyway, until the module has nothing left: a
-// missed notification then costs a second, not the transaction. Only a
-// failing interrupt endpoint ends the link; a failed fetch counts as
-// nothing pending.
+// cdcPollAfter, it fetches anyway, until every request has its answer and the
+// module has nothing left: a missed notification then costs a second, not the
+// transaction, however long the module takes. Only a failing interrupt
+// endpoint ends the link; a failed fetch counts as nothing pending.
 func (l *cdcLink) notifications() {
 	defer l.wg.Done()
 	note := make([]byte, 64) // notifications are 8–10 bytes; room for a full interrupt packet
@@ -107,7 +113,7 @@ func (l *cdcLink) notifications() {
 		switch {
 		case errors.Is(err, errUSBTimeout):
 			l.ctlMu.Lock()
-			late := l.owed && time.Since(l.written) >= cdcPollAfter
+			late := l.owed && time.Since(l.last) >= cdcPollAfter
 			l.ctlMu.Unlock()
 			if late {
 				l.fetch()
@@ -135,11 +141,16 @@ func (l *cdcLink) fetch() {
 	if err == nil {
 		frames = splitQMUX(buf[:n])
 	}
-	if len(frames) == 0 {
-		l.owed = false
-	} else {
-		l.written = time.Now() // look again later in case more is waiting
+	for _, f := range frames {
+		if txn, answer, ok := qmiTxnOf(f); ok && answer {
+			delete(l.unanswered, txn)
+		}
 	}
+	if len(frames) == 0 { // else look again later in case more is waiting
+		maps.DeleteFunc(l.unanswered, func(_ qmiTxn, sent time.Time) bool { return time.Since(sent) >= cdcAnswerWithin })
+		l.owed = len(l.unanswered) > 0
+	}
+	l.last = time.Now()
 	l.ctlMu.Unlock()
 	for _, f := range frames {
 		select {
@@ -166,6 +177,27 @@ func splitQMUX(b []byte) [][]byte {
 	return out
 }
 
+// qmiTxn tells one QMI request from another; its answer carries the same.
+type qmiTxn struct {
+	service, client uint8
+	id, message     uint16
+}
+
+// qmiTxnOf reads the headers of a QMUX frame. answer is false for a request
+// and for an indication.
+func qmiTxnOf(f []byte) (txn qmiTxn, answer, ok bool) {
+	if len(f) < 11 {
+		return qmiTxn{}, false, false
+	}
+	txn = qmiTxn{service: f[4], client: f[5]}
+	if txn.service == 0 { // the control service counts transactions in one byte
+		txn.id, txn.message = uint16(f[7]), binary.LittleEndian.Uint16(f[8:])
+		return txn, f[6] == 0x01, true
+	}
+	txn.id, txn.message = binary.LittleEndian.Uint16(f[7:]), binary.LittleEndian.Uint16(f[9:])
+	return txn, f[6] == 0x02, true
+}
+
 func (l *cdcLink) WriteControl(frame []byte) error {
 	l.ctlMu.Lock()
 	defer l.ctlMu.Unlock()
@@ -177,7 +209,10 @@ func (l *cdcLink) WriteControl(frame []byte) error {
 	if _, err := l.dev.Control(cdcHostToDevice, cdcSendEncapsulated, 0, l.iface, frame, cdcControlTimeout); err != nil {
 		return fmt.Errorf("%d 号口发不出控制消息：%w", l.iface, err)
 	}
-	l.owed, l.written = true, time.Now()
+	l.owed, l.last = true, time.Now()
+	if txn, _, ok := qmiTxnOf(frame); ok {
+		l.unanswered[txn] = l.last
+	}
 	return nil
 }
 

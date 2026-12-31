@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/f0rmatting/haobot/internal/agent/qmi"
@@ -28,7 +29,8 @@ type ctlCall struct {
 type fakeCDC struct {
 	port   *qmitest.Port
 	notify bool
-	glue   bool // a fetch returns everything waiting, not one frame
+	glue   bool          // a fetch returns everything waiting, not one frame
+	slow   time.Duration // each reply takes this long; set before the first request
 
 	mu        sync.Mutex
 	calls     []ctlCall
@@ -52,6 +54,11 @@ func newFakeCDC(port *qmitest.Port, notify bool) *fakeCDC {
 		for {
 			frame, err := port.ReadControl(context.Background())
 			if err != nil {
+				return
+			}
+			select {
+			case <-time.After(f.slow):
+			case <-f.done:
 				return
 			}
 			f.queue(frame)
@@ -225,6 +232,19 @@ func TestCDCStartsData(t *testing.T) {
 		}
 	}
 
+	// Every answer was taken for one, or the link would go on asking.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		link.ctlMu.Lock()
+		left := len(link.unanswered)
+		link.ctlMu.Unlock()
+		if left == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests still count as unanswered", left)
+		}
+	}
+
 	up := make(chan []byte, 1)
 	port.SetUplink(func(p []byte) { up <- p })
 	pkt := bytes.Repeat([]byte{0x60, 1}, 50)
@@ -281,13 +301,90 @@ func TestCDCZeroLengthPacket(t *testing.T) {
 
 func TestCDCPollsWithoutNotification(t *testing.T) {
 	old := cdcPollAfter
-	cdcPollAfter = 300 * time.Millisecond // the fake takes a moment for its reply
+	cdcPollAfter = 50 * time.Millisecond
 	t.Cleanup(func() { cdcPollAfter = old })
 	link, _, port := openFake(t, false)
 	s := startIMS(t, link, 30*time.Second)
 	if !port.Connected() || s.Addr != cdcSettings.Addr {
 		t.Fatalf("not connected: %+v", s)
 	}
+}
+
+// fetches is how many times the link has asked for a response so far.
+func (f *fakeCDC) fetches() int {
+	calls, _ := f.record()
+	n := 0
+	for _, c := range calls {
+		if c.request == cdcGetEncapsulated {
+			n++
+		}
+	}
+	return n
+}
+
+// A reply that takes longer than cdcPollAfter and whose notification is
+// missed is still fetched, whatever else comes before it.
+func TestCDCFetchesSlowReply(t *testing.T) {
+	indication := []byte{0x01, 0x0B, 0x00, 0x80, 0x00, 0x00, 0x02, 0xFE, 0x21, 0x00, 0x00, 0x00} // numbered like the request
+	other := []byte{0x01, 0x0B, 0x00, 0x80, 0x00, 0x00, 0x01, 0x07, 0x21, 0x00, 0x00, 0x00}      // answers another transaction
+	for _, c := range []struct {
+		name   string
+		before func(*fakeCDC) // 100 ms after the request
+	}{
+		{"nothing", func(*fakeCDC) {}},
+		{"an indication", func(f *fakeCDC) { f.queue(indication) }},
+		{"another answer", func(f *fakeCDC) { f.queue(other) }},
+		{"an idle notification", func(f *fakeCDC) { f.notes <- struct{}{} }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				link, dev, _ := openFake(t, false)
+				dev.slow = 3500 * time.Millisecond
+				time.AfterFunc(100*time.Millisecond, func() { c.before(dev) })
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				start := time.Now()
+				if err := qmi.Ping(ctx, link); err != nil {
+					t.Fatal(err)
+				}
+				if took := time.Since(start); took > dev.slow+cdcPollAfter+cdcWait {
+					t.Errorf("took %v", took)
+				}
+			})
+		})
+	}
+}
+
+// The link asks by itself only while a reply may still come: not for long
+// after the answer, and not for ever when there is none.
+func TestCDCStopsAsking(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		link, dev, _ := openFake(t, true)
+		if err := qmi.Ping(t.Context(), link); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		if n := dev.fetches(); n > 2 { // the reply, and one look for more
+			t.Errorf("%d fetches for one reply", n)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		link, dev, _ := openFake(t, false)
+		dev.slow = time.Hour
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := qmi.Ping(ctx, link); err == nil {
+			t.Fatal("an answer from nowhere")
+		}
+		n := dev.fetches()
+		if n < 20 || n > 31 {
+			t.Errorf("%d fetches in the 30 s a request may take", n)
+		}
+		time.Sleep(10 * time.Minute)
+		if more := dev.fetches() - n; more != 0 {
+			t.Errorf("%d more fetches later", more)
+		}
+	})
 }
 
 func TestCDCSplitsFrames(t *testing.T) {

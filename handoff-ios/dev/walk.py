@@ -643,7 +643,7 @@ def controls(part, sim, launcher, gateway_pid, appearance, paste, variant=None):
                     else:
                         until("The gateway did not stop.", 5,
                               lambda: "T" in output("ps", "-o", "stat=", "-p", str(gateway_pid)))
-                elif part in ("light", "dark", "large", "single") and self.path in ("/hold-forwarding", "/resume-forwarding"):
+                elif part in ("light", "dark", "large", "single", "behaviour") and self.path in ("/hold-forwarding", "/resume-forwarding"):
                     if resume_timer:
                         resume_timer.cancel()
                     if self.path == "/hold-forwarding":

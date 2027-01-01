@@ -396,7 +396,7 @@ nonisolated final class PageWalk: WalkCase {}
             try openRow(row("来电处理"), "call settings")
             try see(button("交给 AI 问清来意"), "the decline choices")
             try capturePage("settings-call-rules")
-            try reveal(row("未知号码", "交给 AI"), "the hidden caller rule")
+            try reveal(row("隐藏号码", "交给 AI"), "the hidden caller rule")
             try openRow(row("139 0000 0003", "送货联系", "只响铃"), "the existing number rule")
             try see(app.navigationBars["编辑规则"], "edit rule")
             let number = try see(app.textFields["rule.number"].firstMatch, "the existing number")
@@ -415,9 +415,9 @@ nonisolated final class PageWalk: WalkCase {}
             try see(app.textFields["rule.number"].firstMatch, "number field")
             XCTAssertFalse(button("保存").isEnabled)
             try capturePage("settings-add-rule")
-            let hidden = app.switches["对方没显示号码"].firstMatch
+            let hidden = app.switches["隐藏号码的来电"].firstMatch
             try reveal(hidden, "hidden caller switch", up: false)
-            try tapSwitch(hidden, "对方没显示号码")
+            try tapSwitch(hidden, "隐藏号码的来电")
             try wait("The new hidden rule still required a number.") {
                 !app.textFields["rule.number"].exists && button("保存").current?.isEnabled == true
             }

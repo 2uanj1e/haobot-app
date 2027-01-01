@@ -104,6 +104,7 @@ struct ThreadView: View {
         .onChange(of: unread) { previous, current in
             if !current.isSubset(of: previous) { Task { await markRead() } }
         }
+        .onChange(of: model.tab) { opened = nil }
         .onChange(of: model.callPage) {
             selecting = nil
             opened = nil

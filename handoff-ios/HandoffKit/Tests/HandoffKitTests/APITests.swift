@@ -146,6 +146,7 @@ private func requestBody(_ request: URLRequest) throws -> Data {
         #expect(APIError.transport(code, bytesSent: 0) == .untrusted)
     }
     #expect(operationErrorText(APIError.untrusted) == "家里的证书过期或不受信任，没有连")
+    #expect(operationErrorText(APIError.rejected("未知号码 已经有规则了")) == "隐藏号码已经有规则了")
 }
 
 private func milliseconds(_ date: Date = .now) -> Int64 { Int64(date.timeIntervalSince1970 * 1000) }

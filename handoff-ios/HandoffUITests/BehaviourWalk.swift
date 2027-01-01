@@ -346,6 +346,70 @@ nonisolated final class BehaviourWalk: WalkCase {
         }
     }
 
+    func test10ExportRecording() throws {
+        app.launchEnvironment["HANDOFF_CALL_WALK"] = "1"
+        try prepare()
+        visit("recording-export") {
+            try tab("通话")
+            try openRow(row("张师傅"), "张师傅's call")
+            let export = button("导出录音")
+            try reveal(export, "the export button")
+            let sheet = app.otherElements["ActivityListView"].firstMatch
+            @MainActor func open() throws {
+                try tap(export, "the export button")
+                try wait("The system's share sheet did not open.", seconds: 15) { visible(sheet) }
+                try see(matches(app.descendants(matching: .any), ["通话录音-张师傅-"]), "the recording's file name")
+            }
+
+            // Leaving the app while the recording downloads must not lose the export.
+            try control("hold-forwarding")
+            try tap(export, "the export button")
+            try see(button("正在导出录音"), "the progress of the download")
+            XCUIDevice.shared.press(.home)
+            try wait("The app stayed in front.") { app.state != .runningForeground }
+            app.activate()
+            try see(button("正在导出录音"), "the download after coming back")
+            try control("resume-forwarding")
+            try wait("The export was lost by leaving the app.", seconds: 15) { visible(sheet) }
+            try shot("recording-share")
+            app.swipeDown(velocity: .fast)
+            try wait("The share sheet did not close.") { !sheet.exists }
+            try tap("播放录音")
+            try see(button("暂停录音"), "the pause control after exporting")
+
+            // Opening a notification leads to another tab.
+            try open()
+            XCTAssertFalse(button("暂停录音").exists, "Exporting did not stop the recording.")
+            // XCUIApplication.open would launch the app again, without the sheet.
+            XCUIDevice.shared.system.open(URL(string: "phonehandoff://messages?card=866000000001001&peer=10010")!)
+            try wait("The share sheet covered the messages.", seconds: 10) {
+                !sheet.exists && !export.exists && app.navigationBars.buttons["BackButton"].exists
+            }
+            try shot("recording-share-left")
+            try back() // the tab bar is hidden in a conversation
+            try tab("通话")
+            try wait("The share sheet came back with its tab.") { visible(export) && !sheet.exists }
+
+            // And one for another call, to that call's page in the same tab.
+            try open()
+            XCUIDevice.shared.system.open(URL(string: "phonehandoff://calls?record=7")!)
+            try wait("The share sheet covered the other call.", seconds: 10) {
+                !sheet.exists && !export.exists && visible(label("0755 1234 5678"))
+            }
+            try back()
+            try openRow(row("张师傅"), "张师傅's call")
+            try reveal(export, "the export button")
+
+            // A call takes the sheet's place, and its page opens.
+            try open()
+            try modem("call", ["from": "13900000084"])
+            try see(button("接听"), "the incoming call over the share sheet", seconds: 10)
+            XCTAssertFalse(sheet.exists)
+            try modem("hangup")
+            try wait("The call's page stayed.", seconds: 10) { !button("接听").exists && visible(export) }
+        }
+    }
+
     func test11SettingPersistence() throws {
         try prepare()
         visit("setting-text") {

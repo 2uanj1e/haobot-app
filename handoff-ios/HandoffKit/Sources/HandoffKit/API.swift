@@ -49,6 +49,7 @@ private func appWording(_ refusal: String) -> String {
     case "通话已变化，请刷新后重试": "这通电话刚刚变了，请再试一次"
     case "录音保留期限已变，请刷新后再试": "保留时间刚被改过，请再选一次"
     case "请重新确认要删除的录音": "要删的录音刚变了，请再选一次"
+    case "未知号码 已经有规则了": "隐藏号码已经有规则了"
     default: refusal
     }
 }

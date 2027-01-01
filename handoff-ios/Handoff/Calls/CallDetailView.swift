@@ -7,6 +7,8 @@ struct CallDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var editingNumber: String?
+    private nonisolated struct SharedFile: Identifiable { let id: URL }
+    @State private var shared: SharedFile?
     @AppStorage(CallSound.preference) private var showsSound = false
     private var playback: RecordingPlayback { model.recording }
     let library: Library
@@ -63,7 +65,9 @@ struct CallDetailView: View {
                     SummarySection(summary: summary, name: name, hasLines: call.transcript?.isEmpty == false)
                 }
                 if call.hasRecording, let api = model.session.api {
-                    Section("录音") { RecordingPlayer(playback: playback, api: api, call: call) }
+                    Section("录音") {
+                        RecordingPlayer(playback: playback, api: api, call: call) { export($0, of: call, name: name) }
+                    }
                         .headerProminence(.increased)
                         .disabled(model.voice?.link != nil || model.requestingCall)
                 }
@@ -92,6 +96,13 @@ struct CallDetailView: View {
         .onChange(of: call == nil) {
             if call == nil { dismiss() }
         }
+        .onChange(of: model.callPage) { shared = nil }
+        .onChange(of: model.tab) { shared = nil } // a notification was opened
+        .sheet(item: shownFile) { file in
+            ShareSheet(file: file.id) { shared = nil }
+                .ignoresSafeArea()
+                .presentationDetents([.medium, .large])
+        }
         .task(id: library.persistent ? model.link : nil) { await fetchMissing() }
         .onChange(of: history != nil) { wasInHistory, stillInHistory in
             if wasInHistory && !stillInHistory && callback != nil { dismiss() }
@@ -113,6 +124,18 @@ struct CallDetailView: View {
         }
         .onDisappear { playback.close() }
         .modifier(PageFeedback())
+    }
+
+    /// The call's page can only come up once this is gone, so both change in the same step.
+    private var shownFile: Binding<SharedFile?> {
+        Binding { model.callPage == nil ? shared : nil } set: { shared = $0 }
+    }
+
+    private func export(_ recording: Data, of call: CallRecord, name: String) -> Bool {
+        guard model.callPage == nil,
+              let file = library.recordingFile(recording, of: call, name: name) else { return false }
+        shared = SharedFile(id: file)
+        return true
     }
 
     private var isMissing: Bool {

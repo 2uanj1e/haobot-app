@@ -205,28 +205,6 @@ struct CardSettingsTests {
         #expect(try body(request) == ["enabled": false])
     }
 
-    @Test func ringDelayRollsBack() async throws {
-        defer { server.close() }
-        let store = store
-        await load(store)
-        let patch = server.exchange()
-        let task = Task { await store.setRingDelay(30) }
-        try await waitUntil { server.requests.count == 3 }
-        #expect(store.assistant?.ringDelaySec == 30)
-        #expect(store.assistant?.ownerName == "主人")
-        await store.setRingDelay(5)
-        patch.yield(.failure(.timedOut))
-        patch.finish()
-        await task.value
-        #expect(store.assistant?.ringDelaySec == 17)
-        #expect(store.notice == "网断了，不知道有没有成功")
-        #expect(server.requests.count == 3)
-        let request = try #require(server.requests.last)
-        #expect(request.httpMethod == "PATCH")
-        #expect(request.url?.path == settingsPath)
-        #expect(try body(request) == ["ringDelaySec": 30])
-    }
-
     @Test func staleLoadDoesNotUndoAnEdit() async throws {
         defer { server.close() }
         let store = store
@@ -236,12 +214,9 @@ struct CardSettingsTests {
         try await waitUntil { server.requests.count == 4 }
         server.reply()
         await store.setAssistant(on: false)
-        server.reply(200, #"{"enabled":true,"ringDelaySec":45}"#)
-        await store.setRingDelay(45)
         for read in reads { finish(read, 200, settings) }
         await reload.value
         #expect(store.assistantOn == false)
-        #expect(store.assistant?.ringDelaySec == 45)
     }
 
     @Test func renameTrimsAndRollsBack() async throws {

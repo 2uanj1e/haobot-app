@@ -49,7 +49,8 @@ import Observation
                     throw URLError(.cannotDecodeContentData)
                 }
                 player.numberOfLoops = 0
-                try AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default)
+                // Also heard while the phone is set to silent.
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
                 if player.play() { self.player = player }
                 else { model.showToast("铃声下载失败") }
             } catch {

@@ -21,7 +21,8 @@ struct DialPadView: View {
     @AppStorage("lastDialedNumber") private var lastNumber = ""
     @State private var selection: String?
     @State private var number = ""
-    @State private var invalidPaste = false
+    /// Why the last paste or tap on the green key did nothing. Typing clears it.
+    @State private var problem: String?
     @State private var directory = DialDirectory()
     let library: Library
 
@@ -61,7 +62,7 @@ struct DialPadView: View {
                 }
             }
         }
-        .onChange(of: number) { invalidPaste = false }
+        .onChange(of: number) { problem = nil }
         .task(id: Source(people: model.names.people, calls: library.calls)) {
             directory = await Self.directory(Source(people: model.names.people, calls: library.calls))
         }
@@ -96,7 +97,7 @@ struct DialPadView: View {
                 .accessibilityIdentifier("dial.card")
                 .accessibilityValue(card?.smsLabel ?? "")
             }
-            Text(verbatim: number.isEmpty ? "输入号码" : number.hasPrefix("+") ? number : phoneText(number))
+            Text(verbatim: number.isEmpty ? "输入号码" : groupedNumber)
                 .font(.system(size: min(displaySize, 48)).monospacedDigit())
                 .foregroundStyle(number.isEmpty ? Color.secondary : Color.primary)
                 // On one line, or a long number would push the keys down. As in the
@@ -132,17 +133,25 @@ struct DialPadView: View {
         }
     }
 
+    /// phoneText groups a number but leaves out its +86.
+    private var groupedNumber: String {
+        let grouped = phoneText(number)
+        guard number.hasPrefix("+") else { return grouped }
+        return number.hasPrefix("+86") && number.count > 3 && grouped != number ? "+86 " + grouped : number
+    }
+
+    private var hasSymbols: Bool { number.contains("*") || number.contains("#") }
+
     private var warning: String? {
-        if let issue = callIssue(card) { return issue }
-        if invalidPaste { return "没找到能拨的号码" }
-        if number.contains("*") || number.contains("#") || number.count(where: \.isNumber) > 20 {
-            return "请输入 3 到 20 位数字，国际号码以 + 开头"
-        }
+        if let issue = library.callIssue(cardID: card?.id) { return issue }
+        if let problem { return problem }
+        if hasSymbols { return "带 * 或 # 的号码打不了" }
+        if number.count(where: \.isNumber) > 20 { return "号码太长，最多 20 位" }
         return nil
     }
 
     private var canRedial: Bool {
-        guard model.canDial, callIssue(card) == nil, let to = dialNumber(from: number) else { return false }
+        guard model.canDial, library.callIssue(cardID: card?.id) == nil, let to = dialNumber(from: number) else { return false }
         return to.count(where: \.isNumber) >= 5
     }
 
@@ -162,7 +171,9 @@ struct DialPadView: View {
             .accessibilityLabel("自动重拨")
             .accessibilityHint("立即拨号，未接通时自动再拨，直到接通或手动停止。")
             .disabled(!canRedial)
-            DialButton(title: "拨号", diameter: pad.diameter, enabled: true) { dial() }
+            // With no number a tap only fills in the last one, which needs no card.
+            DialButton(title: "拨号", diameter: pad.diameter,
+                       enabled: number.isEmpty || (model.canDial && library.callIssue(cardID: card?.id) == nil)) { dial() }
                 .font(.system(size: pad.diameter * 0.4))
             DeleteKey(number: $number, diameter: pad.diameter)
         }
@@ -170,10 +181,10 @@ struct DialPadView: View {
 
     private func pasteNumber() {
         guard let text = UIPasteboard.general.string, let pasted = pastedNumber(in: text) else {
-            invalidPaste = true
+            problem = "没找到能拨的号码"
             return
         }
-        invalidPaste = false
+        problem = nil
         number = pasted
     }
 
@@ -182,8 +193,11 @@ struct DialPadView: View {
             number = lastDialedNumber(in: library.calls, fallback: lastNumber) ?? ""
             return
         }
-        guard model.canDial, let card, callIssue(card) == nil,
-              let destination = dialNumber(from: number) else { return }
+        guard model.canDial, let card, library.callIssue(cardID: card.id) == nil else { return }
+        guard let destination = dialNumber(from: number) else {
+            if !hasSymbols, number.count(where: \.isNumber) < 3 { problem = "号码至少 3 位" }
+            return
+        }
         model.dial(destination, cardID: card.id, redial: redial)
     }
 }
@@ -478,9 +492,11 @@ struct PhoneKeys: View {
     }
 }
 
-private func callIssue(_ card: Card?) -> String? {
-    guard let card else { return "没找到 SIM 卡" }
-    return card.state.tone == .good ? nil : card.state.label
+extension Library {
+    func callIssue(cardID: String?) -> String? {
+        guard let card = cards.first(where: { $0.id == cardID }) else { return "没找到 SIM 卡" }
+        return card.callIssue(named: cards.count > 1)
+    }
 }
 
 struct CallbackButton: View {
@@ -490,16 +506,13 @@ struct CallbackButton: View {
 
     var body: some View {
         if let number = dialNumber(from: call.number) {
-            let issue = callIssue(library.cards.first { $0.id == call.deviceId })
-            VStack(spacing: 4) {
-                DialButton(title: "回拨", diameter: 44, enabled: model.canDial && issue == nil) {
-                    model.dial(number, cardID: call.deviceId)
-                }
-                .font(.body)
-                if let issue {
-                    Text(issue).font(.caption).foregroundStyle(.secondary)
-                }
+            let issue = library.callIssue(cardID: call.deviceId)
+            DialButton(title: "回拨", diameter: 44, enabled: model.canDial && issue == nil) {
+                model.dial(number, cardID: call.deviceId)
             }
+            .font(.body)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1) // the circle does not grow
+            .accessibilityHint(issue ?? "")
         }
     }
 }

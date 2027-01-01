@@ -108,6 +108,26 @@ import Testing
     #expect(live.link != firstFailure)
 }
 
+@MainActor @Test func rejectedCertificateIsTold() async throws {
+    let server = StubServer()
+    defer { server.close() }
+    server.fail(.serverCertificateUntrusted)
+    let next = server.exchange()
+    defer { next.finish() }
+    let live = Live(api: server.api, retry: [.milliseconds(2)], paths: stableWiFi) { _ in }
+    defer { live.stop() }
+    #expect(!live.certificateRejected)
+    live.start()
+    try await waitUntil { live.certificateRejected }
+    guard case .offline = live.link else {
+        Issue.record("A rejected certificate left the link \(live.link)")
+        return
+    }
+    next.yield(.headers(200))
+    try await waitUntil { live.link == .online }
+    #expect(!live.certificateRejected)
+}
+
 @MainActor @Test func unauthorizedStopsAndBackoffResets() async throws {
     let server = StubServer()
     defer { server.close() }

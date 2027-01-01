@@ -12,23 +12,14 @@ struct ForwardingSection: View {
 
     var body: some View {
         Section {
-            if store.canAskForwarding {
-                controls
-            } else {
-                Text("这张卡插在家里的模组上，在这里查或设来电转移会用到卡上的流量，所以关掉了。要设转移，请打运营商客服（中国移动 10086）或用运营商的 App 办。")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            controls
         } header: {
-            Text("来电转移")
+            Text("呼叫转移")
         } footer: {
-            if store.canAskForwarding {
-                Text("来电转移由运营商来转。转出去的电话，运营商按呼出收费。")
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, typeSize.isAccessibilitySize ? 16 : 0)
-            }
+            Text("转出去的电话，运营商按呼出收费")
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, typeSize.isAccessibilitySize ? 16 : 0)
         }
-        .headerProminence(.increased)
         .alert("转到哪个号码？", isPresented: Binding(
             get: { editingReason != nil }, set: { if !$0 { editingReason = nil } }
         ), presenting: editingReason) { reason in
@@ -59,7 +50,7 @@ struct ForwardingSection: View {
             .accessibilityElement(children: .combine)
         case .failed(let reason):
             Text(verbatim: reason)
-            Text("有的运营商在 4G 通话（VoLTE）下不接受这样设置，可以打运营商客服或用运营商的 App 来设。")
+            Text("也可以打运营商客服，或用运营商的 App 来设")
                 .font(.subheadline).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Button("再试一次") { Task { await store.askForwarding() } }

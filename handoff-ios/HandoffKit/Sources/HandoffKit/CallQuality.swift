@@ -49,7 +49,7 @@ public struct CallReception: Sendable, Equatable {
         if quality?.gone == true {
             level = nil
             note = switch quality?.side {
-            case .home: "听不到对方了，家里网关信号很差"
+            case .home: "听不到对方了，家里信号很差"
             case .peer: "听不到对方了，对方可能已断线"
             case nil: "听不到对方了，电话可能已断"
             }
@@ -59,7 +59,7 @@ public struct CallReception: Sendable, Equatable {
         var bad: [(who: String, level: CallQuality.Level)] = []
         if let ours, ours < .good { bad.append(("你这边", ours)) }
         if let line = quality?.line, line < .good {
-            bad.append((quality?.side == .home ? "家里网关" : quality?.side == .peer ? "对方" : "线路", line))
+            bad.append((quality?.side == .home ? "家里" : quality?.side == .peer ? "对方" : "线路", line))
         }
         // A good way from the gateway to here says nothing about the rest.
         guard let worst = bad.map(\.level).min() ?? quality?.line else { return nil }

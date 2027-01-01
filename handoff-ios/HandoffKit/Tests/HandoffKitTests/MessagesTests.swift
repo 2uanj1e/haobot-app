@@ -58,12 +58,17 @@ private func body(_ request: URLRequest) throws -> [String: String] {
     }
 }
 
-@MainActor @Test func sendRejectedKeepsText() async throws {
+@MainActor @Test(arguments: [("设备未连接，无法发送", "卡没连上，没发出去"),
+                             ("SIM 卡未就绪，暂时无法发送短信", "卡还没准备好，没发出去"),
+                             ("设备已停用，请先在设备页启用", "这张卡已停用，要在网页的「SIM 卡」里启用"),
+                             ("这张卡已停用，请先在“SIM 卡”页启用", "这张卡已停用，要在网页的「SIM 卡」里启用"),
+                             ("短信内容太长", "短信内容太长")])
+func sendRejectedKeepsText(reason: String, shown: String) async throws {
     try await withComposer { server, composer in
-        server.reply(503, #"{"error":"设备未连接，无法发送"}"#)
+        server.reply(503, #"{"error":"\#(reason)"}"#)
         composer.text = "你好"
         await composer.send(to: "10086", cardID: "first")
-        #expect(composer.state == .failed("设备未连接，无法发送"))
+        #expect(composer.state == .failed(shown))
         #expect(composer.text == "你好")
         #expect(server.requests.compactMap { $0.url?.path } == [sendPath])
     }
@@ -228,6 +233,27 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
                                      ("A", 307, 3), ("字", 135, 3), ("\r\n", 80, 1)] {
         #expect(smsParts(String(repeating: value, count: count)) == expected)
     }
+}
+
+@MainActor @Test func tooLongToSend() async throws {
+    try await withComposer { _, composer in
+        composer.text = String(repeating: "字", count: 670)
+        #expect(smsParts(composer.text) == maxSMSParts && composer.canSend)
+        composer.text += "字"
+        #expect(!composer.canSend)
+    }
+}
+
+@Test func codesGetOld() throws {
+    let now = try #require(goTime("2026-12-11T06:50:15Z"))
+    func code(_ age: Double, _ code: String? = "2345") throws -> String? {
+        var fields: [String: Any] = ["sentAt": now.addingTimeInterval(-age).ISO8601Format()]
+        fields["code"] = code
+        return try message(1, fields: fields).freshCode(now: now)
+    }
+    #expect(try code(0) == "2345" && code(86_400) == "2345" && code(-3600) == "2345")
+    #expect(try code(86_401) == nil && code(-3601) == nil)
+    #expect(try code(0, "") == nil && code(0, nil) == nil)
 }
 
 @Test func messageContentFlags() throws {
@@ -411,7 +437,7 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
         server.fail(.serverCertificateUntrusted)
         composer.text = "你好"
         await composer.send(to: "10086", cardID: "first")
-        #expect(composer.state == .failed("家里的证书没通过检查，没发出去"))
+        #expect(composer.state == .failed("家里的证书过期或不受信任，没发出去"))
         #expect(composer.text == "你好")
     }
 }
@@ -453,13 +479,17 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
 @Test func messageLinksAndLabels() throws {
     let urls = links(in: "https://example.com/a mailto:a@example.com http://example.org/b https://example.com/a")
     #expect(urls.map(\.absoluteString) == ["https://example.com/a", "http://example.org/b"])
-    #expect(try message(1, fields: ["body": "正文"]).displayBody == "正文")
-    #expect(try message(2, fields: ["binary": true]).displayBody == "这条内容显示不了")
+    let text = "👍看 https://example.com/a 再看 https://example.com/a 和 a@example.com"
+    #expect(webLinks(in: text).map { String(text[$0.range]) } == ["https://example.com/a", "https://example.com/a"])
+    let plain = try message(1, fields: ["body": "正文"])
+    #expect(plain.displayBody == "正文" && plain.hasOwnText)
+    let binary = try message(2, fields: ["binary": true])
+    #expect(binary.displayBody == "这条内容显示不了" && !binary.hasOwnText)
     let legacy = try message(3, fields: ["kind": "mms"])
     #expect(legacy.mmsState == nil && legacy.mmsParts.isEmpty)
     #expect(legacy.mmsError == nil && legacy.mmsSize == nil && legacy.mmsExpiry == nil && legacy.mmsClass == nil)
-    #expect(legacy.displayBody == "彩信，点下面的按钮下载" && legacy.canDownloadMMS)
-    #expect(try message(4, fields: ["kind": "mms", "mmsState": "downloading"]).displayBody == "彩信正在下载")
+    #expect(legacy.displayBody == "彩信" && legacy.canDownloadMMS && !legacy.hasOwnText)
+    #expect(try message(4, fields: ["kind": "mms", "mmsState": "downloading"]).displayBody == "彩信")
     #expect(try message(5, fields: ["kind": "mms", "mmsState": "downloaded"]).displayBody == "彩信内容为空")
     let status: Status = try API.decode(Data(#"{"devices":[{"id":"a"},{"id":"b","name":"主号"}]}"#.utf8))
     #expect(status.devices.map(\.smsLabel) == ["SIM 卡", "主号"])
@@ -472,14 +502,17 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
         "mmsExpiry": expiry.ISO8601Format(), "mmsClass": "advertisement", "category": "营销推广"
     ])
     let now = try #require(goTime("2026-12-12T02:00:00Z"))
-    #expect(pending.canDownloadMMS && pending.displayBody == "彩信，点下面的按钮下载")
+    #expect(pending.canDownloadMMS && pending.displayBody == "彩信：本周优惠" && !pending.hasOwnText)
     #expect(pending.category == "营销推广")
-    #expect(pending.mmsInfo(now: now) == "主题：本周优惠 · 35 KB · 12月20日前可下载 · 运营商标为广告")
+    #expect(pending.mmsInfo(now: now) == "35 KB · 12月20日前可下载")
     #expect(pending.mmsExpiry == expiry)
     #expect(pending.mmsInfo(now: expiry).contains("已过期，可能下载不到"))
     let failed = try message(2, fields: ["kind": "mms", "mmsState": "failed", "mmsError": "彩信中心没有响应"])
     #expect(failed.canDownloadMMS && failed.displayBody == "彩信下载失败：彩信中心没有响应")
     #expect(failed.mmsInfo(now: now).isEmpty)
+    // The bubble gives the reason then, so the subject goes below it.
+    let titled = try message(3, fields: ["kind": "mms", "mmsState": "failed", "body": "本周优惠", "mmsSize": 35 * 1024])
+    #expect(titled.displayBody == "彩信下载失败" && titled.mmsInfo(now: now) == "主题：本周优惠 · 35 KB")
 }
 
 @MainActor @Test func downloadMMS() async throws {
@@ -594,6 +627,48 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
     #expect(!folder.exists)
 }
 
+@MainActor @Test func mmsFiles() async throws {
+    let server = StubServer()
+    let folder = try TestFolder()
+    defer { server.close(); folder.remove() }
+    let library = Library(api: server.api, folder: folder.url)
+    let mms = try message(1, fields: ["kind": "mms", "mmsState": "downloaded", "mmsParts": [
+        ["id": 2, "contentType": "application/pdf", "size": 12 * 1024, "url": "/api/messages/1/mms/2"],
+        ["id": 3, "contentType": "image/png", "name": "../../半价.png", "size": 4096, "url": "/api/messages/1/mms/3"],
+        ["id": 4, "contentType": "image/png", "name": " 半价 ", "size": 0, "url": "/api/messages/1/mms/4"],
+        ["id": 5, "contentType": "image/png", "size": 4096, "url": "https://example.com/5"]
+    ]])
+    let parts = mms.mmsParts
+    #expect(parts.map(\.label) == ["附件 · 12 KB", "../../半价.png · 4 KB", "半价", "附件 · 4 KB"])
+    server.fail(.notConnectedToInternet)
+    #expect(await library.mmsFile(parts[0], in: mms) == nil)
+
+    server.reply(200, "文件")
+    let first = try #require(await library.mmsFile(parts[0], in: mms))
+    #expect(first.lastPathComponent == "附件.pdf")
+    #expect(try Data(contentsOf: first) == Data("文件".utf8))
+    server.reply(200, "图片")
+    let second = try #require(await library.mmsFile(parts[1], in: mms))
+    #expect(second.lastPathComponent == "半价.png")
+    #expect(second.deletingLastPathComponent() == first.deletingLastPathComponent())
+    server.reply(200, "图片")
+    #expect(await library.mmsFile(parts[2], in: mms)?.lastPathComponent == "半价.png")
+    #expect(await library.mmsFile(parts[3], in: mms) == nil)
+    #expect(server.requests.count == 4)
+
+    library.removeMMSFiles()
+    #expect(!FileManager.default.fileExists(atPath: first.path))
+    // What was downloaded once comes from the cache.
+    let again = try #require(await library.mmsFile(parts[0], in: mms))
+    #expect(server.requests.count == 4)
+    _ = Library(api: server.api, folder: folder.url) // The app ended with the file open.
+    #expect(!FileManager.default.fileExists(atPath: again.path))
+    #expect(await library.mmsFile(parts[0], in: mms) != nil)
+    library.erase()
+    #expect(!folder.exists)
+    #expect(await library.mmsFile(parts[0], in: mms) == nil)
+}
+
 @MainActor @Test(arguments: [true, false], [true, false]) func draftSurvivesSend(sheet: Bool, lost: Bool) async throws {
     let server = StubServer()
     let folder = try TestFolder()
@@ -622,7 +697,7 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
     exchange.yield(.failure(lost ? .timedOut : .cannotConnectToHost))
     await sending.value
     #expect(reopen().state == (lost ? .unsure : .failed("连不上家里，没发出去")))
-    #expect(feedback == .toast(lost ? "网断了，不确定给 客服 的短信有没有发出去" : "给 客服 的短信没发出去"))
+    #expect(feedback == .toast(lost ? "家里没回应，不确定给 客服 的短信有没有发出去" : "给 客服 的短信没发出去"))
     #expect(reopen().text == "正文")
     #expect(drafts.recipient == "10086" && drafts.cardID == "second")
     #expect(drafts.thread(.init(cardID: "other", peer: id.peer)).text.isEmpty)
@@ -657,4 +732,22 @@ func sendKeepsPendingEdits(prefix: String, addition: String, expected: String) a
         #expect(drafts.sheet.text.isEmpty && drafts.sheet.state == .idle)
         #expect(drafts.recipient.isEmpty && drafts.cardID == nil)
     }
+}
+
+@MainActor @Test func pickedNameStaysWithItsNumber() throws {
+    let server = StubServer()
+    let folder = try TestFolder()
+    defer { server.close(); folder.remove() }
+    let drafts = MessageDrafts(Library(api: server.api, folder: folder.url))
+    drafts.pick("138 1234 5678", name: "张师傅")
+    #expect(drafts.recipient == "138 1234 5678" && drafts.pickedName == "张师傅")
+    drafts.recipient += "9"
+    #expect(drafts.pickedName == nil)
+    drafts.recipient.removeLast()
+    #expect(drafts.pickedName == "张师傅")
+    drafts.clearSheet()
+    drafts.recipient = "138 1234 5678"
+    #expect(drafts.pickedName == nil)
+    drafts.pick("10086", name: "")
+    #expect(drafts.pickedName == nil)
 }

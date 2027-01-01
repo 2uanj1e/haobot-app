@@ -81,6 +81,7 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         let reply = server.exchange()
         let answer = try #require(center.beginAnswer())
         #expect(center.phase == .connecting(cardID: "sim", number: "13900000002"))
+        #expect(!center.dialing)
         #expect(server.requests.isEmpty)
         try await waitUntil { server.requests.count == 1 }
         center.update([ringing])
@@ -297,8 +298,10 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
             let operation = try #require(server.requests.first?.value(forHTTPHeaderField: "X-Call-Operation"))
             let active = try card("active", incoming: false, operation: operation)
             center.update([try card("alerting", incoming: false, operation: operation)])
+            #expect(center.dialing)
             center.update([active])
             #expect(center.phase == .active(cardID: "sim", call: active.calls[0]))
+            #expect(!center.dialing)
             let web = try card("active", record: 50, incoming: false)
             center.update([web])
             #expect(center.phase == .elsewhere(cardID: "sim", call: web.calls[0]))
@@ -465,7 +468,7 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         await center.beginDial("12368", cardID: "sim", redial: true)?.value
         expectPosts(["redial"])
         #expect(center.phase == .idle)
-        #expect(center.notice?.contains("更新服务端") == true)
+        #expect(center.notice?.contains("版本太旧") == true)
     }
 
     @Test(arguments: [true, false]) func queueWaitsForExplicitTakeover(muted: Bool) async throws {
@@ -571,7 +574,9 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
     @Test func callErrorsUseCardWording() async {
         defer { server.close() }
         let center = center
-        for (problem, expected) in [("设备已停用，请先在设备页启用", "这张卡已停用，请先启用"),
+        for (problem, expected) in [("设备已停用，请先在设备页启用", "这张卡已停用，要在网页的「SIM 卡」里启用"),
+                                    ("通话已变化，请刷新后重试", "这通电话刚刚变了，请再试一次"),
+                                    ("主号打不了电话：模组断开了", "主号打不了电话：模组断开了"),
                                     ("模组忙，请稍后重试", "卡正忙，请稍后重试"),
                                     ("SIM 卡未就绪，暂时无法发送短信", "卡还没准备好，暂时无法通话")] {
             server.reply(422, #"{"error":"\#(problem)"}"#)
@@ -1009,7 +1014,7 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         #expect(await !center.providerReset(UUID()))
         server.reply(422, #"{"error":"未确认"}"#)
         #expect(await !center.providerReset(id))
-        #expect(center.notice == "系统通话已重置，没能确认挂断，请重试")
+        #expect(center.notice == "没能确认挂断，请再挂一次")
         #expect(system.update(center.phase).isEmpty)
         expectPosts(["answer", "hangup"])
     }
@@ -1271,7 +1276,7 @@ private func card(_ state: String, id: String = "sim", record: Int = 31, incomin
         center.update([withWaiting])
         #expect(center.phase == .active(cardID: "sim", call: withWaiting.calls[0]))
         #expect(center.waitingCall?.call.recordId == 2)
-        #expect(center.waitingCall?.aiAt == nil)
+        #expect(center.waitingCall?.aiAt == nil && center.waitingCall?.sharesCard == true)
 
         // Hold & Accept
         server.reply()
@@ -1926,7 +1931,8 @@ extension CallCenterTests {
         let active = try cardWithCalls([leg("active", record: 1)])
         center.update([active])
         center.update([active])
-        try await Task.sleep(for: .milliseconds(100))
+        try await waitUntil { !audio.events.isEmpty }
+        try await Task.sleep(for: .milliseconds(100)) // time for a second start
         #expect(audio.events == [.start("sim", mic: true)])
     }
 
@@ -1960,7 +1966,7 @@ extension CallCenterTests {
         center.update([active])
         await answer.value
         #expect(center.phase == .elsewhere(cardID: "sim", call: active.calls[0]))
-        #expect(center.notice == "网断了，不知道有没有成功")
+        #expect(center.notice == "家里没回应，不知道有没有成功")
         #expect(audio.events.isEmpty)
     }
 }
@@ -2095,7 +2101,7 @@ extension CallCenterTests {
         server.fail(.networkConnectionLost)
         await center.beginAnswerWaiting(holdCurrent: true)?.value
         #expect(paths.last == "sim1/call/hold")
-        #expect(center.notice == "网断了，不知道有没有成功")
+        #expect(center.notice == "家里没回应，不知道有没有成功")
         #expect(resumes == 0)
         if held { server.reply() }
         for _ in 0..<2 { center.update([try first(held ? "held" : "active"), try second("incoming")]) }
@@ -2960,7 +2966,7 @@ extension CallCenterTests {
         server.fail(.cannotConnectToHost)
         await center.beginAnswerWaiting(holdCurrent: true)?.value
         #expect(center.phase == .connecting(cardID: "sim2", number: "13900000002"))
-        #expect(center.notice == "正在确认接听结果，请稍候")
+        #expect(center.notice == "正在确认有没有接上…")
         #expect(resumes == 0)
         #expect(paths.count == 5)
         let answer = server.exchange()
@@ -3010,7 +3016,7 @@ extension CallCenterTests {
             center.update([active])
             try await waitUntil { server.requests.count == 1 + ask && center.notice != nil }
         }
-        #expect(center.notice == "网断了，不知道有没有成功")
+        #expect(center.notice == "家里没回应，不知道有没有成功")
         for _ in 0..<2 { center.update([active]) }
         #expect(center.phase == .elsewhere(cardID: "sim2", call: active.calls[0]))
         try await Task.sleep(for: .milliseconds(30))

@@ -28,7 +28,7 @@ PARTS = {"light": "PageWalk", "dark": "PageWalk", "large": "PageWalk",
 CALL_ROUNDS = ("single-light", "dual-light", "dual-dark", "dual-large")
 HOST_VOICE = os.getenv("HOST_VOICE") in ("1", "evs")
 EVS = os.getenv("HOST_VOICE") == "evs"
-SECONDARY_CASES = {"test18SecondaryCard", "test19SecondaryDelay", "test38LongCardStatus"}
+SECONDARY_CASES = {"test18SecondaryCard", "test38LongCardStatus"}
 
 
 class Problem(Exception):

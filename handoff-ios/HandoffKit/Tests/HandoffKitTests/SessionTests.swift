@@ -25,7 +25,7 @@ private final class MemoryStore: PairingStore {
     let oldAPI = try #require(session.api)
     for status in [403, 500, 503] {
         server.reply(status)
-        await #expect(throws: APIError.rejected("家里的号小助出错了（\(status)）")) {
+        await #expect(throws: APIError.rejected("家里的号码托管出错了（\(status)）")) {
             try await oldAPI.data("/api/status")
         }
         #expect(session.api != nil)
@@ -60,7 +60,7 @@ private final class MemoryStore: PairingStore {
     await #expect(throws: APIError.unpaired) { try await current.data("/api/status") }
     try await waitUntil { session.api == nil }
     #expect(store.load() == nil)
-    #expect(session.notice == "这台手机已被移除，请重新扫码")
+    #expect(session.notice == "这台手机在网页上被移除了，要用请重新扫码")
 
     server.reply(403, #"{"error":"配对码无效，请重新扫码"}"#)
     await #expect(throws: APIError.rejected("配对码无效，请重新扫码")) {
@@ -85,7 +85,7 @@ private final class MemoryStore: PairingStore {
     server.reply(200, #"{"devices":[{"id":"home"}]}"#)
     try await library.sync(.status)
     #expect(folder.exists)
-    #expect(session.serverAddress == "\(server.url.host()!):443")
+    #expect(session.serverAddress == server.url.host()!)
     server.fail(.notConnectedToInternet)
     await session.unpair()
     #expect(session.serverAddress == nil)
@@ -94,7 +94,7 @@ private final class MemoryStore: PairingStore {
     #expect(!folder.exists)
     #expect(session.api == nil)
     #expect(store.load() == nil)
-    #expect(session.notice == "记得在网页上也把这台手机移除")
+    #expect(session.notice == "家里可能还留着这台手机，记得在网页上移除")
     let request = try #require(server.requests.last)
     #expect(request.httpMethod == "POST")
     #expect(request.url?.path == "/api/app/unpair")

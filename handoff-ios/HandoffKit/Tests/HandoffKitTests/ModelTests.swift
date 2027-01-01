@@ -68,11 +68,11 @@ private func object(_ data: Data) throws -> [String: Any] {
 
 @Test func statusOmitsConnectingPorts() throws {
     let status: Status = try API.decode(Data(#"""
-        {"devices":[{"id":"primary","name":"主号","online":false},
+        {"devices":[{"id":"primary","name":"主号","enabled":true,"online":false},
                     {"id":"","name":"正在连接…","enabled":true}]}
         """#.utf8))
     #expect(status.devices.map(\.id) == ["primary"])
-    #expect(homeTitle(status.devices, link: .online) == "主号：离线")
+    #expect(homeTitle(status.devices, link: .online) == "主号：没找到模组")
 
     let renamed: Status = try API.decode(Data(#"""
         {"devices":[{"id":"","name":"另一个端口"},{"id":"known","name":"正在连接…"}]}
@@ -118,6 +118,7 @@ private func object(_ data: Data) throws -> [String: Any] {
         try API.decode(JSONEncoder().encode(["problem": problem]))
     }
     #expect(try settings("请先在“短信分类”里填写百炼的 Base URL（OpenAI 兼容接口），或在这里填写实时接口地址").setupProblem == "AI 代接还缺少服务地址")
+    #expect(try settings("还没有 API Key：在这里填写，或在“短信分类”里配置").setupProblem == "AI 代接还缺少服务密钥")
     #expect(try settings("还没有 API Key：在这里填写，或在“智能分类”里配置").setupProblem == "AI 代接还缺少服务密钥")
     #expect(try settings("服务未响应").setupProblem == "服务未响应")
     #expect(try settings("").setupProblem.isEmpty)
@@ -131,5 +132,5 @@ private func object(_ data: Data) throws -> [String: Any] {
     }
     #expect(try display("【主号】已连接模组（sim sim0），短信功能就绪，存储位置 ME") == "【主号】卡已连接，可以收短信")
     #expect(try display("已连接模组（USB）") == "卡已连接")
-    #expect(try display("号小助已启动") == "号小助已启动")
+    #expect(try display("号码托管已启动") == "号码托管已启动")
 }

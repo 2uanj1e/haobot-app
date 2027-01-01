@@ -39,7 +39,6 @@ public func forwardingNumber(_ text: String) -> String? {
     public private(set) var notice: String?
     public private(set) var pendingName: String?
     public private(set) var savingSwitch = false
-    public private(set) var savingDelay = false
     public private(set) var renaming = false
     public private(set) var switchingLine = false
     // A GET already in flight must not undo a later edit or refresh.
@@ -82,9 +81,9 @@ public func forwardingNumber(_ text: String) -> String? {
         let revision = settingsRevision
         do {
             let reply: AssistantSettings = try await api.get(settingsPath)
-            if revision == settingsRevision, !savingDelay { assistant = reply }
+            if revision == settingsRevision { assistant = reply }
         } catch {
-            guard revision == settingsRevision, !savingDelay, !Task.isCancelled else { return nil }
+            guard revision == settingsRevision, !Task.isCancelled else { return nil }
             return operationErrorText(error)
         }
         return nil
@@ -101,20 +100,6 @@ public func forwardingNumber(_ text: String) -> String? {
             let _: OK = try await api.send("PUT", cardPath + "/assistant", CardAssistant(enabled: on))
         } catch {
             assistantOn = previous
-            notice = operationErrorText(error)
-        }
-    }
-
-    public func setRingDelay(_ seconds: Int) async {
-        guard !savingDelay, let previous = assistant, seconds != previous.ringDelaySec else { return }
-        savingDelay = true
-        defer { savingDelay = false; settingsRevision += 1 }
-        settingsRevision += 1
-        assistant?.ringDelaySec = seconds
-        do {
-            assistant = try await api.send("PATCH", settingsPath, ["ringDelaySec": seconds])
-        } catch {
-            assistant = previous
             notice = operationErrorText(error)
         }
     }
@@ -137,7 +122,7 @@ public func forwardingNumber(_ text: String) -> String? {
     public func rename(_ name: String) async {
         guard !renaming else { return }
         guard let trimmed = trimmedCardName(name) else {
-            notice = "名称不能为空，且不超过 24 个字"
+            notice = "名称要 1 到 24 个字"
             return
         }
         renaming = true
@@ -165,7 +150,7 @@ public func forwardingNumber(_ text: String) -> String? {
     public func setForwarding(_ reason: Int, on: Bool, number: String) async {
         guard canAskForwarding, forward != .asking else { return }
         guard let destination = on ? forwardingNumber(number) : "" else {
-            forward = .failed("号码格式不正确，只能包含数字，国际号码以 + 开头")
+            forward = .failed("请输入 3 到 20 位数字，国际号码以 + 开头")
             return
         }
         forward = .asking

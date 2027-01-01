@@ -9,6 +9,7 @@ import Testing
     #expect(phoneText("13812345678") == "138 1234 5678" && phoneText("+8613812345678") == "138 1234 5678")
     #expect(phoneText("075512345678") == "0755 1234 5678" && phoneText("02012345678") == "020 1234 5678")
     #expect(phoneText("07551234567") == "0755 123 4567")
+    #expect(phoneText("4008001234") == "400 800 1234" && phoneText("4008") == "4008")
     #expect(phoneText("10086") == "10086" && phoneText("") == "未知号码")
 }
 

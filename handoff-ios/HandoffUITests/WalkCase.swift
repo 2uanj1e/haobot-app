@@ -11,8 +11,11 @@ struct WalkIssue: LocalizedError {
 nonisolated class WalkCase: XCTestCase {
     @MainActor lazy var app = XCUIApplication()
     @MainActor lazy var springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-    let pairingTitle = "连上家里的号小助"
+    let pairingTitle = "连上家里的号码托管"
+    /// On home, the lists and their details.
     let bannerText = "连不上家里，下面是手机上存的"
+    /// On the SIM card page and in the settings.
+    let settingsBannerText = "连不上家里，连上才能改"
     let newestBill = "您本月话费账单已出"
     @MainActor var sequence = 0
 
@@ -114,7 +117,7 @@ nonisolated class WalkCase: XCTestCase {
             let dark = name.hasSuffix("-dark") || environment("WALK_PART") == "dark"
             if pixels.isDark() != dark { XCTFail("The actual pixels of \(name) do not match its requested appearance.") }
             if home {
-                let title = try frame(of: app.staticTexts["连不上家里"].firstMatch, named: "the offline home title")
+                let title = try rootTitle("首页")
                 if !pixels.hasTitleInk(in: title) { XCTFail("The offline home title is covered or has insufficient contrast.") }
             }
         }
@@ -144,7 +147,6 @@ nonisolated class WalkCase: XCTestCase {
     var tabs: XCUIElement { app.tabBars.firstMatch }
     var input: XCUIElement { app.descendants(matching: .any)["messageBody"].firstMatch }
     var search: XCUIElement { app.searchFields.firstMatch }
-    var editor: XCUIElement { app.textViews.firstMatch }
     var list: XCUIElement {
         // The Chinese keyboard's row of candidates is a collection as well, and can come first.
         let collection = app.collectionViews.allElementsBoundByIndex.first { ($0.current?.frame.height ?? 0) > 100 }
@@ -152,15 +154,14 @@ nonisolated class WalkCase: XCTestCase {
         return collection.exists ? collection : app.tables.firstMatch
     }
 
-    /// With two cards the list starts with a legend row, which is not a conversation.
-    var conversationRows: Int {
-        let legend = list.cells.containing(.any, identifier: "card.legend").count
-        return list.cells.count - legend
+    /// The list can start with the filter in use and, with two cards, a legend. Neither is a conversation.
+    private var rowsAboveConversations: Int {
+        ["messages.filter", "card.legend"].map { list.cells.containing(.any, identifier: $0).count }.reduce(0, +)
     }
 
-    var firstConversation: XCUIElement {
-        list.cells.element(boundBy: list.cells.containing(.any, identifier: "card.legend").count)
-    }
+    var conversationRows: Int { list.cells.count - rowsAboveConversations }
+
+    var firstConversation: XCUIElement { list.cells.element(boundBy: rowsAboveConversations) }
 
     func onScreen(_ e: XCUIElement) -> Bool {
         guard let frame = e.current?.frame else { return false }
@@ -234,43 +235,34 @@ nonisolated class WalkCase: XCTestCase {
 
     @discardableResult
     func homeHeading(_ status: String) throws -> CGRect {
-        try settlePage()
-        if navigationTitleFrame(status) != nil {
-            let rect = try rootTitle(status)
-            // AX exposes the complete label even when only an ellipsis was drawn.
-            // Estimate the single-line typographic width from the actual title height.
-            let font = UIFont.boldSystemFont(ofSize: 32)
-            let width = (status as NSString).size(withAttributes: [.font: font]).width * rect.height / font.lineHeight
-            if rect.width + 3 < width * 0.90 { throw WalkIssue("The title frame is too narrow for its text: \(rect).") }
-            return rect
-        }
-        let bar = try rootTitle("首页")
-        let full = try frame(of: app.staticTexts[status].firstMatch, named: "the complete wrapping Home status")
-        guard app.frame.contains(full), full.minY >= bar.maxY, full.height > bar.height else {
-            throw WalkIssue("The complete long status should wrap below 首页: \(full).")
-        }
-        return bar
+        let rect = try rootTitle(status)
+        // AX exposes the complete label even when only an ellipsis was drawn.
+        // Estimate the single-line typographic width from the actual title height.
+        let font = UIFont.boldSystemFont(ofSize: 32)
+        let width = (status as NSString).size(withAttributes: [.font: font]).width * rect.height / font.lineHeight
+        if rect.width + 3 < width * 0.90 { throw WalkIssue("The title frame is too narrow for its text: \(rect).") }
+        return rect
     }
 
     func copyFeedback(expected: String) throws {
         // The toast deliberately passes touches through to the page underneath.
-        XCTAssertNoThrow(try wait("The 已复制 confirmation did not appear.") { onScreen(app.staticTexts["已复制"].firstMatch) })
+        XCTAssertNoThrow(try wait("The 已拷贝 confirmation did not appear.") { onScreen(app.staticTexts["已拷贝"].firstMatch) })
         guard try control("pasteboard") == Data(expected.utf8) else {
             throw WalkIssue("The simulator pasteboard did not contain the displayed code.")
         }
     }
 
     // Poll using a monotonic deadline, including the time spent resolving XCUI queries.
-    func eventually(_ message: String, until deadline: TimeInterval, _ condition: () -> Bool) throws {
+    func eventually(_ message: @autoclosure () -> String, until deadline: TimeInterval, _ condition: () -> Bool) throws {
         repeat {
             if condition(), ProcessInfo.processInfo.systemUptime <= deadline { return }
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.10))
         } while ProcessInfo.processInfo.systemUptime < deadline
-        throw WalkIssue(message)
+        throw WalkIssue(message())
     }
 
-    func wait(_ message: String, seconds: TimeInterval = 6, _ condition: () -> Bool) throws {
-        try eventually(message, until: now + seconds, condition)
+    func wait(_ message: @autoclosure () -> String, seconds: TimeInterval = 6, _ condition: () -> Bool) throws {
+        try eventually(message(), until: now + seconds, condition)
     }
 
     var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -289,6 +281,8 @@ nonisolated class WalkCase: XCTestCase {
 
     func tapSwitch(_ element: XCUIElement, _ name: String) throws {
         try see(element, name)
+        // A tall row counts as hittable while its middle, where the thumb is, is still under the navigation bar.
+        for _ in 0..<3 where (element.current?.frame.midY ?? .infinity) < navigationBottom + 20 { swipe(up: false) }
         guard let info = element.current, info.isEnabled, !info.frame.isEmpty else {
             throw WalkIssue("The \(name) switch is unavailable.")
         }
@@ -308,15 +302,27 @@ nonisolated class WalkCase: XCTestCase {
         try tap(tabButton(name), "the \(name) tab")
     }
 
-    func back() throws { try tap(app.navigationBars.buttons.firstMatch, "the back button") }
+    /// The leftmost one, as the title of a thread is a button too.
+    func back() throws {
+        let buttons = app.navigationBars.buttons
+        let left = buttons.allElementsBoundByIndex.filter(visible).min {
+            ($0.current?.frame.minX ?? .infinity) < ($1.current?.frame.minX ?? .infinity)
+        }
+        try tap(left ?? buttons.firstMatch, "the back button")
+    }
+
+    private var navigationBottom: CGFloat {
+        let screen = app.frame
+        return app.navigationBars.allElementsBoundByIndex.compactMap { $0.current?.frame }
+            .filter { screen.intersects($0) && $0.maxY < screen.midY }.map(\.maxY).max() ?? screen.minY
+    }
 
     func swipe(up: Bool) {
         // A departing SwiftUI list can still exist when the destination first appears.
         // Bind gestures to the app window so that transition cannot invalidate a coordinate.
         let screen = app.frame
         let keyboard = app.keyboards.firstMatch.current?.frame
-        let navBottom = app.navigationBars.allElementsBoundByIndex.compactMap { $0.current?.frame }
-            .filter { screen.intersects($0) && $0.maxY < screen.midY }.map(\.maxY).max() ?? screen.minY
+        let navBottom = navigationBottom
         let bottom = min(keyboard.flatMap { screen.intersects($0) ? $0.minY : nil } ?? screen.maxY, tabControlsTop)
         let height = max(1, bottom - navBottom)
         let origin = app.coordinate(withNormalizedOffset: .zero)

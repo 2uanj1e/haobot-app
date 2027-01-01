@@ -13,13 +13,13 @@ import XCTest
         let forever = button("永久保留")
         try openRow(forever, "keep recordings forever")
         try wait("Forever must save without a deletion prompt.") {
-            forever.current?.isSelected == true && forever.isEnabled && !button("删除并切换").exists
+            forever.current?.isSelected == true && forever.isEnabled && !app.alerts.firstMatch.exists
         }
         try control("recordings-unchanged")
         try reveal(button("7 天"), "shorten to seven days", up: false)
         try tap("7 天")
-        try see(button("删除并切换"), "destructive confirmation")
-        let notice = matches(app.staticTexts, ["将删除 7 天前的 1 个录音（共 ", "删除后无法恢复。通话文字记录会保留。"])
+        try see(app.alerts["缩短录音保留期限？"].buttons["删除并更改"].firstMatch, "destructive confirmation")
+        let notice = matches(app.staticTexts, ["将删除 7 天前的 1 个录音（共 ", "删除后找不回来。通话文字记录会保留。"])
         try see(notice, "the server's deletion count and warning")
         try shot("settings-retention-confirm")
     }

@@ -111,6 +111,12 @@ nonisolated final class CallWalk: WalkCase {
         try checkCard("副号", in: app.scrollViews.containing(.staticText, identifier: "call.duration").firstMatch)
     }
 
+    /// The keypad of a call. The calls list has a button of the same name, which may
+    /// stay in the accessibility tree behind the call.
+    private var keypad: XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@", "拨号键盘", "calls.dial")).firstMatch
+    }
+
     // Answering shows 正在接通… and swaps it for the timer as soon as the line
     // connects, which can land between two separate XCUI queries: the vanished
     // text then costs seconds of XCTest retries or a hittability failure. Read
@@ -129,7 +135,7 @@ nonisolated final class CallWalk: WalkCase {
     // before the status changes, which must not flash an audio problem.
     private func endsQuietly(_ what: String) throws {
         let ended = app.staticTexts["通话结束"].firstMatch
-        let problems = ["手机到家里的网络不好，正在重连声音…", "通话已变化，请确认当前通话", "声音断了，电话还没挂",
+        let problems = ["手机到家里的网络不好，正在重连声音…", "这通电话刚刚变了，声音没接上", "声音断了，电话还没挂",
                         "听不到对方了，对方可能已断线", "听不到对方了，电话可能已断"]
         let problem = app.staticTexts.matching(NSPredicate(format: "label IN %@", problems)).firstMatch
         let deadline = Date.now.addingTimeInterval(10)
@@ -143,11 +149,10 @@ nonisolated final class CallWalk: WalkCase {
         try prepare()
         try incoming()
         try shot("incoming-" + variant)
-        try revealIncomingAction("让 AI 现在接")
         try revealIncomingAction("这次不用 AI")
         if variant == "dual-large" { try shot("incoming-actions-" + variant) }
         try tap("这次不用 AI")
-        try wait("The AI countdown did not disappear.") { !label("AI 将在").exists && !button("这次不用 AI").exists }
+        try wait("The AI countdown did not disappear.") { !label("秒后 AI 接").exists && !button("这次不用 AI").exists }
         try tap("接听")
         try wait("Answer did not present the call immediately.", seconds: 2) { presentsCall() }
         try activeCall()
@@ -161,8 +166,9 @@ nonisolated final class CallWalk: WalkCase {
         try wait("Speaker did not disengage.") { !button("免提").isSelected }
         try tap("收起")
         try tap(row("通话中 "), "return to the call")
-        try openRow(button("拨号键盘"), "in-call keypad")
+        try openRow(keypad, "in-call keypad")
         try openRow(button("key.1"), "DTMF 1")
+        try wait("The pressed key is not shown.") { app.staticTexts["call.typed"].firstMatch.current?.label == "1" }
         try control("call-dtmf")
         try modem("hangup", card: modemName)
         try endsQuietly("remote hangup")
@@ -197,7 +203,7 @@ nonisolated final class CallWalk: WalkCase {
     func test03DialAndHangUp() throws {
         try prepare()
         try tab("通话")
-        try tap("拨号盘")
+        try tap("calls.dial")
         try see(button("key.1"), "dial pad")
         if !single {
             try selectSecondary()
@@ -205,7 +211,7 @@ nonisolated final class CallWalk: WalkCase {
             try checkCard("副号", in: app.scrollViews.containing(.button, identifier: "key.1").firstMatch)
         }
         try openRow(button("key.*"), "invalid dial character")
-        let formatWarning = app.staticTexts["请输入 3 到 20 位数字，国际号码以 + 开头"].firstMatch
+        let formatWarning = app.staticTexts["带 * 或 # 的号码打不了"].firstMatch
         try see(formatWarning, "invalid number warning")
         XCTAssertFalse(button("自动重拨").isEnabled)
         try openRow(button("删除"), "delete a digit")
@@ -215,8 +221,6 @@ nonisolated final class CallWalk: WalkCase {
                 XCTAssertFalse(formatWarning.exists)
                 XCTAssertTrue(button("拨号").isEnabled)
                 XCTAssertTrue(button("自动重拨").isEnabled)
-                XCTAssertFalse(app.staticTexts["未接通或识别到语音信箱时继续重拨"].firstMatch.exists)
-                XCTAssertFalse(app.staticTexts["自动重拨会一直拨到接通或手动停止"].firstMatch.exists)
             }
         }
         try reveal(label("139 0000 0000"), "the formatted destination", up: false)
@@ -224,14 +228,14 @@ nonisolated final class CallWalk: WalkCase {
         try control("call-ready")
         try openRow(button("拨号"), "dial the simulator")
         let status = try see(app.staticTexts["call.connecting"].firstMatch, "outgoing call waiting for answer", seconds: 2)
-        XCTAssertEqual(status.label, "正在接通…")
+        XCTAssertEqual(status.label, "正在呼叫…")
         try shot("connecting-" + variant)
         try control("call-dialing")
         try modem("answer", card: modemName)
         try activeCall()
         try openRow(button("挂断"), "end outgoing call")
         try endsQuietly("local hangup")
-        try tap("拨号盘")
+        try tap("calls.dial")
         let number = app.staticTexts["dial.number"].firstMatch
         try wait("The dial pad should start empty.") { number.current?.label == "输入号码" }
         try tap("拨号")
@@ -262,11 +266,11 @@ nonisolated final class CallWalk: WalkCase {
     private func checkDetails(_ number: String, hasSummary: Bool) throws {
         let brief = "快递：问东西能不能放门口"
         try tab("通话")
-        try openRow(row(number, hasSummary ? brief : "聊了"), "the completed call record")
+        try openRow(row(number, hasSummary ? brief : "AI 替你接了"), "the completed call record")
         try see(app.navigationBars["通话详情"], "call details")
         let details = list.descendants(matching: .any)
         try see(matches(details, [number]), "the selected caller in call details")
-        let heading = matches(details, ["AI 问到的"])
+        let heading = matches(details, ["小结"])
         let text = matches(details, [brief])
         if hasSummary {
             try reveal(heading, "the saved summary heading")
@@ -345,7 +349,7 @@ nonisolated final class CallWalk: WalkCase {
         try see(button("写短信"), "Messages while the call is ringing")
         XCTAssertTrue(tabButton("短信").isSelected)
         let banner = try see(button("incoming.banner"), "the ringing banner on Messages")
-        XCTAssertEqual(banner.label, "来电：张师傅")
+        XCTAssertEqual(banner.label, single ? "来电：张师傅" : "副号来电：张师傅")
         try see(button("incoming.banner.answer"), "answer on the banner")
         try see(button("incoming.banner.decline"), "decline on the banner")
         try shot("incoming-hidden-" + variant)
@@ -392,7 +396,7 @@ nonisolated final class CallWalk: WalkCase {
     func test10InternationalPrefix() throws {
         try prepare()
         try tab("通话")
-        try tap("拨号盘")
+        try tap("calls.dial")
         let zero = button("key.0")
         let number = app.staticTexts["dial.number"].firstMatch
         try openRow(zero, "short press zero")
@@ -435,10 +439,7 @@ nonisolated final class CallWalk: WalkCase {
         try control("call-waiting-held")
 
         // Swap back to 张师傅.
-        try tap("call.more")
-        try shot("more-swap-" + variant)
-        // iOS includes the held caller's name in the menu item's label.
-        try openRow(row("切换通话"), "swap from the call menu")
+        try tap("切换")
         try see(label("已保持 · 老王"), "held bar for second call", seconds: 12)
         try see(label("张师傅"), "active first caller")
         try control("call-waiting-swapped")
@@ -458,7 +459,7 @@ nonisolated final class CallWalk: WalkCase {
     func test12RedialAndWaitForHuman() throws {
         try prepareCall(suggest: true)
         try tab("通话")
-        try tap("拨号盘")
+        try tap("calls.dial")
         if !single { try selectSecondary() }
         XCTAssertFalse(button("自动重拨").isEnabled)
         for digit in "13900000000" { try openRow(button("key." + String(digit)), "on-screen digit") }
@@ -471,7 +472,7 @@ nonisolated final class CallWalk: WalkCase {
             try modem("hangup", card: modemName)
             try endsQuietly("remote rejection of an IMS redial")
             try control("call-ready")
-            try tap("拨号盘")
+            try tap("calls.dial")
             try tap("拨号") // recall the previous number
             try openRow(button("自动重拨"), "start again after explicit rejection")
             try control("call-dialing")
@@ -491,7 +492,7 @@ nonisolated final class CallWalk: WalkCase {
         try openRow(button("AI 帮我等"), "wait in the queue")
         try see(button("接手"), "resume talking at any time")
         try shot("queue-running-" + variant)
-        XCTAssertFalse(button("拨号键盘").isEnabled)
+        XCTAssertFalse(keypad.isEnabled)
         try control("call-dtmf")
         try see(label("可能已接通人工客服"), "human detected", seconds: 14)
         try find(label("这里是人工客服"), "the opening transcript")
@@ -499,10 +500,10 @@ nonisolated final class CallWalk: WalkCase {
         try find(button("call.queue.replay"), "local audio replay")
         try shot("queue-" + variant)
         try tap(button("call.queue.replay"), "play opening")
-        try see(label("停止回听"), "start replay playback")
+        try see(label("停止播放"), "start replay playback")
         try scrollCall(to: button("接手"), "take over once the human answers", up: false)
         try tap(button("接手"), "take over once the human answers")
-        try wait("Taking over must restore the keypad.") { button("拨号键盘").isEnabled }
+        try wait("Taking over must restore the keypad.") { keypad.isEnabled }
         try control("call-connected")
         try openRow(button("挂断"), "end an answered redial")
         try endsQuietly("hangup after queue")
@@ -511,7 +512,7 @@ nonisolated final class CallWalk: WalkCase {
     func test13ManualQueueInMore() throws {
         try prepare()
         try tab("通话")
-        try tap("拨号盘")
+        try tap("calls.dial")
         if !single { try selectSecondary() }
         for digit in "13900000000" { try openRow(button("key." + String(digit)), "on-screen digit") }
         try tap("拨号")
@@ -523,12 +524,13 @@ nonisolated final class CallWalk: WalkCase {
         XCTAssertFalse(button("AI 帮我等").exists)
         try shot("ordinary-call-" + variant)
         try tap("call.more")
-        try see(button("AI 帮我等"), "manual fallback")
+        // iOS includes the note about the cost in the menu item's label.
+        try see(row("AI 帮我等"), "manual fallback")
         try shot("more-queue-" + variant)
-        try tap("AI 帮我等")
+        try tap(row("AI 帮我等"), "wait in the queue")
         try see(button("接手"), "manual wait started")
         try tap("接手")
-        try wait("Manual takeover restores the keypad.") { button("拨号键盘").isEnabled }
+        try wait("Manual takeover restores the keypad.") { keypad.isEnabled }
         XCTAssertFalse(button("AI 帮我等").exists)
         try tap("挂断")
         try endsQuietly("manual queue ended")
@@ -537,16 +539,16 @@ nonisolated final class CallWalk: WalkCase {
     func test14QueueSuggestionSettings() throws {
         try prepare()
         try tab("设置")
-        try openRow(row("排队提示"), "local queue settings")
+        try openRow(row("排队和重拨"), "local queue settings")
         let toggle = app.switches["settings.localQueue"].firstMatch
         try see(toggle, "local suggestions switch")
-        let language = row("语音识别语言")
+        let language = app.segmentedControls.buttons["普通话"].firstMatch
         try find(language, "language picker")
         try shot("queue-settings-" + variant)
         try reveal(toggle, "local suggestions switch", up: false)
-        try tapSwitch(toggle, "本机识别排队提示")
+        try tapSwitch(toggle, "local suggestions")
         try wait("Disabling local suggestions hides language setup.") { !language.exists }
-        try tapSwitch(toggle, "本机识别排队提示")
+        try tapSwitch(toggle, "local suggestions")
         try find(language, "language picker after re-enabling")
     }
 
@@ -577,7 +579,7 @@ nonisolated final class CallWalk: WalkCase {
     private func connectRedial(voicemail: Bool) throws {
         try prepareCall(suggest: false, voicemail: voicemail)
         try tab("通话")
-        try tap("拨号盘")
+        try tap("calls.dial")
         if !single { try selectSecondary() }
         for digit in "13900000000" { try openRow(button("key." + String(digit)), "dial redial fixture") }
         try tap("自动重拨")
@@ -605,7 +607,7 @@ nonisolated final class CallWalk: WalkCase {
         try see(label("第 2 次"), "manually restarted call")
         try modem("answer", card: modemName)
         try activeCall()
-        try openRow(button("拨号键盘"), "keypad protects this call")
+        try openRow(keypad, "keypad protects this call")
         try tap("收起键盘")
         try tap("挂断")
         try endsQuietly("End never restarts the call")
@@ -615,16 +617,15 @@ nonisolated final class CallWalk: WalkCase {
     func test17ConfirmQueueKeyAndGreeting() throws {
         try prepareCall(suggest: false, initialKey: true)
         try tab("设置")
-        try openRow(row("排队提示"), "local queue settings")
+        try openRow(row("排队和重拨"), "local queue settings")
         let toggle = app.switches["settings.queueGreeting"].firstMatch
-        try reveal(toggle, "greeting preference")
-        if (toggle.value as? String) != "1" { try tapSwitch(toggle, "接通后请客服稍等") }
+        try setGreeting(toggle, on: true)
         try find(label("我是机主的电话助手"), "fixed greeting")
-        try reveal(label("不会代办业务"), "when the greeting is played")
+        try find(label("听到真人就放一次"), "when the greeting is played")
         try shot("queue-greeting-settings-" + variant)
         try back()
         try tab("通话")
-        try tap("拨号盘")
+        try tap("calls.dial")
         if !single { try selectSecondary() }
         for digit in "13900000000" { try openRow(button("key." + String(digit)), "on-screen digit") }
         try tap("拨号")
@@ -633,9 +634,9 @@ nonisolated final class CallWalk: WalkCase {
         try activeCall()
         try see(button("call.queue.firstKey"), "explicit offer for a single key")
         if variant.hasSuffix("-large") {
-            XCTAssertTrue(button("只等候").exists) // further down, and the offer is short
+            XCTAssertTrue(button("AI 帮我等").exists) // further down, and the offer is short
         } else {
-            try see(button("只等候"), "start without a first key")
+            try see(button("AI 帮我等"), "start without a first key")
         }
         try shot("queue-initial-" + variant)
         try tap("call.queue.firstKey")
@@ -647,13 +648,21 @@ nonisolated final class CallWalk: WalkCase {
         try shot("queue-greeting-" + variant)
         try scrollCall(to: button("接手"), "interrupt greeting", up: false)
         try tap(button("接手"), "interrupt greeting")
-        try wait("The keypad did not return after greeting.") { button("拨号键盘").isEnabled }
+        try wait("The keypad did not return after greeting.") { keypad.isEnabled }
         try tap("挂断")
         try endsQuietly("after interrupting the greeting")
         try tab("设置")
-        try openRow(row("排队提示"), "settings after test")
+        try openRow(row("排队和重拨"), "settings after test")
+        try setGreeting(toggle, on: false)
+    }
+
+    /// A row that only shows above the tab bar would have its tap land on a tab.
+    private func setGreeting(_ toggle: XCUIElement, on: Bool) throws {
         try reveal(toggle, "greeting preference")
-        if (toggle.value as? String) == "1" { try tapSwitch(toggle, "restore greeting off") }
+        for _ in 0..<4 where !fullyAboveTabs(toggle) { swipe(up: true) }
+        let value = on ? "1" : "0"
+        if (toggle.value as? String) != value { try tapSwitch(toggle, "接通后请客服稍等") }
+        try wait("The greeting preference did not change.") { (toggle.value as? String) == value }
     }
 
     func test18LocalMusicOnlyOffersWaiting() throws {
@@ -687,7 +696,7 @@ nonisolated final class CallWalk: WalkCase {
         try activeCall()
         XCTAssertEqual(texts.count, 2)
         try shot("text-active-" + variant)
-        try tap("拨号键盘")
+        try tap(keypad, "the in-call keypad")
         try wait("The texts stayed beside the keypad.") { texts.count == 0 }
         try modem("hangup", card: modemName)
     }
@@ -728,7 +737,7 @@ nonisolated final class CallWalk: WalkCase {
 
         try modem("signal-weak", card: modemName)
         try modem("line-lossy", card: modemName)
-        try says("家里网关信号很差", "通话信号很差")
+        try says("家里信号很差", "通话信号很差")
         try shot("signal-home-" + variant)
         try modem("signal-good", card: modemName)
         try modem("line-good", card: modemName)
@@ -755,7 +764,7 @@ nonisolated final class CallWalk: WalkCase {
         try tap("拷贝号码")
         try copyFeedback(expected: "13900000003")
 
-        try tap("拨号盘")
+        try tap("calls.dial")
         let number = app.staticTexts["dial.number"].firstMatch
         let match = button("dial.match")
         func type(_ digits: String) throws {
@@ -819,7 +828,7 @@ nonisolated final class CallWalk: WalkCase {
         try copyElsewhere("我的电话 138-0013-8000，到了打给我")
         try edit("粘贴")
         // The system's own Paste does not ask whether the app may read it.
-        try wait("The number was not found in the pasted sentence.", seconds: 3) { number.current?.label == "138 0013 8000" }
+        try wait("The number was not found in the pasted sentence, it shows \(number.current?.label ?? "none").", seconds: 3) { number.current?.label == "138 0013 8000" }
         XCTAssertFalse(match.exists)
         try keysStay("under a pasted number")
         try shot("dial-paste-" + variant)
@@ -833,7 +842,7 @@ nonisolated final class CallWalk: WalkCase {
 
         try copyElsewhere("+86 139 0000 0003")
         try edit("粘贴")
-        try wait("The number with its country was not pasted.", seconds: 3) { number.current?.label == "+8613900000003" }
+        try wait("The number with its country was not pasted.", seconds: 3) { number.current?.label == "+86 139 0000 0003" }
         try shows("张师傅，139 0000 0003，号码")
         try keysStay("under a number with its country")
         try shot("dial-country-" + variant)
@@ -847,7 +856,7 @@ nonisolated final class CallWalk: WalkCase {
     private func musicOffer(live: Bool) throws {
         try prepareCall(suggest: false, music: true)
         try tab("通话")
-        try tap("拨号盘")
+        try tap("calls.dial")
         if !single { try selectSecondary() }
         for digit in "13900000000" { try openRow(button("key." + String(digit)), "dial local fixture") }
         try tap("拨号")
@@ -864,7 +873,7 @@ nonisolated final class CallWalk: WalkCase {
         }
         try see(label("听到等候音乐"), "offer after several music windows", seconds: 26)
         try see(button("AI 帮我等"), "local suggestion")
-        XCTAssertTrue(button("拨号键盘").isEnabled)
+        XCTAssertTrue(keypad.isEnabled)
         XCTAssertFalse(button("接手").exists)
         try shot("queue-music-" + variant)
         try tap("挂断")

@@ -30,14 +30,14 @@ import Testing
     }
     hints.start(generation: "a", voicemail: check, transcribe: { _, _ in throw CancellationError() },
                 classify: { _ in false })
-    try await waitUntil { hints.detection == .matchingAudio }
+    try await waitUntil { hints.checkingMailbox }
     hints.receive(Data(repeating: 0, count: 640))
-    try await waitUntil { hints.detection == nil }
+    try await waitUntil { !hints.checkingMailbox }
     #expect(hints.shownFor == nil)
     hints.stop()
 }
 
-@MainActor @Test func protectedMailboxCannotBeRearmedByALateStatus() async throws {
+@MainActor @Test func protectedMailboxIgnoresALaterAnnouncement() async throws {
     let hints = QueueSuggestion()
     var decisions = [VoicemailIntent.Decision]()
     let check = VoicemailCheck(deadline: .now + VoicemailCheck.window, locale: Locale(identifier: "zh-CN")) { decisions.append($0) }
@@ -46,8 +46,7 @@ import Testing
         await emit("通话移转至语音留言。")
     }, classify: { _ in false })
     try await waitUntil { !decisions.isEmpty }
-    hints.speechAvailable(true, for: "a")
-    #expect(hints.detection == nil)
+    #expect(!hints.checkingMailbox)
     #expect(decisions == [.protect])
     hints.stop()
 }

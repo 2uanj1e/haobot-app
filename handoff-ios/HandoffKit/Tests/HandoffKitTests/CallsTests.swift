@@ -41,6 +41,11 @@ private func call(_ fields: [String: Any]) throws -> CallRecord {
     for (direction, expected) in [("in", "接听 2 分 13 秒"), ("out", "呼出 2 分 13 秒")] {
         #expect(try call(callFields(4, "completed", direction: direction, extra: ["durationSec": 133])).line == expected)
     }
+    // Under a second.
+    #expect(try call(callFields(5, "completed", extra: ["handledBy": "assistant"])).line == "AI 替你接了")
+    #expect(try call(callFields(5, "missed", extra: ["endedAt": "2026-12-11T06:00:00Z"])).line == "未接")
+    #expect(try call(callFields(5, "completed")).line == "接听")
+    #expect(try call(callFields(5, "completed", direction: "out")).line == "呼出")
 }
 
 @Test func outcomes() throws {
@@ -61,6 +66,15 @@ private func call(_ fields: [String: Any]) throws -> CallRecord {
     #expect(missed.line == missed.outcome)
 }
 
+@Test func whetherToCallBack() throws {
+    for text in ["今天回个电话", "不急，有空再回", "不用太急，明天回也行"] {
+        #expect(try call(callFields(1, "completed", extra: ["summary": ["callback": text]])).summary?.callbackText == text)
+    }
+    for text in ["", " ", "不需要", "不用回电。", "无需回复", "无", "小结没生成，建议看一下通话记录"] {
+        #expect(try call(callFields(1, "completed", extra: ["summary": ["callback": text]])).summary?.callbackText == nil)
+    }
+}
+
 @Test func whatACallsVoiceCameIn() throws {
     for (fields, expected) in [(["codec": "EVS", "rate": 32000], "EVS · 32 kHz"), (["codec": "AMR-WB", "rate": 16000], "AMR-WB · 16 kHz"),
                                (["rate": 8000], "8 kHz"), (["codec": "EVS"], "EVS"), (["codec": "", "rate": 0], nil),
@@ -73,7 +87,7 @@ private func call(_ fields: [String: Any]) throws -> CallRecord {
 }
 
 @Test func durations() {
-    for (seconds, expected) in [(0, "0 秒"), (8, "8 秒"), (59, "59 秒"), (120, "2 分"),
+    for (seconds, expected) in [(0, "0 秒"), (8, "8 秒"), (59, "59 秒"), (120, "2 分钟"),
                                 (133, "2 分 13 秒"), (3_599, "59 分 59 秒"), (3_901, "1 小时 5 分")] {
         #expect(durationText(seconds) == expected)
     }

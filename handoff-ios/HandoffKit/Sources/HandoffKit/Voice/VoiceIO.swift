@@ -77,7 +77,7 @@ import Observation
                 if attempt(processing: processing) || (processing && attempt(processing: false)) { return }
             }
             guard !Task.isCancelled, let self, active else { return }
-            failure = "手机声音没能打开，请检查麦克风和耳机"
+            failure = "声音没能打开，请检查麦克风和耳机"
         }
     }
 

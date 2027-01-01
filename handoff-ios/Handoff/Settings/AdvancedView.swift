@@ -11,18 +11,16 @@ struct AdvancedView: View {
                 Toggle("显示通话编码", isOn: $showsCallSound)
                     .accessibilityIdentifier("settings.callSound")
             } footer: {
-                Text("在通话页面和通话记录里标出对方声音的编码和采样率，例如 EVS · 32 kHz")
+                Text("例如 EVS · 32 kHz")
             }
             Section {
                 NavigationLink("日志", value: SettingsPage.log)
-            } footer: {
-                Text("家里的号小助最近做了什么、出过什么问题")
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("高级")
         .navigationBarTitleDisplayMode(.inline)
-        .modifier(PageFeedback())
+        .modifier(PageFeedback(offline: nil))
     }
 }
 
@@ -45,8 +43,9 @@ struct LogView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("日志")
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { if !model.isOffline { await store.load() } }
-        .modifier(PageFeedback())
+        .task(id: model.link) { if !model.isOffline { await store.loadEvents() } }
+        .refreshable { if !model.isOffline { await store.loadEvents() } }
+        .modifier(PageFeedback(offline: "连不上家里"))
     }
 
     private func row(_ event: LogEvent) -> some View {
@@ -59,7 +58,7 @@ struct LogView: View {
                     .accessibilityLabel("错误")
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(event.at.formatted(date: .abbreviated, time: .shortened))
+                Text(threadTimeText(event.at, now: .now))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Text(verbatim: event.displayText)

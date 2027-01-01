@@ -14,6 +14,6 @@ struct SignalBars: View {
 
     private var color: Color {
         if case .offline = link { return .secondary }
-        return .green
+        return bars <= 1 ? .warningOrange : .green
     }
 }

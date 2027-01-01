@@ -5,6 +5,7 @@ struct IncomingCallView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var sending = false
+    @State private var decliningOther = false
     let center: CallCenter
     let cardID: String
     let call: LiveCall
@@ -14,7 +15,7 @@ struct IncomingCallView: View {
     var body: some View {
         let large = typeSize.isAccessibilitySize
         VStack(spacing: 0) {
-            CallMinimizeButton(title: "隐藏") {
+            CallMinimizeButton(title: "收起") {
                 if center.isRinging(cardID, call) { model.callPage = nil }
             }
             .accessibilityIdentifier("incoming.hide")
@@ -22,12 +23,14 @@ struct IncomingCallView: View {
             // Keep the scroll viewport and action hit targets disjoint.
             ScrollView {
                 VStack(spacing: large ? 12 : 24) {
-                    if silent {
+                    // A call that the AI takes at once does not ring either.
+                    if silent, model.callRules?.rules?.isQuiet(.now) == true {
                         Label("免打扰中，没有响铃", systemImage: "moon.fill")
                             .font(.subheadline)
                     }
                     CallIdentity(cardID: cardID, number: call.number, call: call, incoming: true)
                     CallTexts(call: call)
+                    if let waiting = center.waitingCall { otherCaller(waiting) }
                     if let aiAt { assistantControls(aiAt).disabled(actionsDisabled) }
                     if !silent {
                         Button(center.ringerSilenced ? "恢复铃声" : "静音铃声",
@@ -49,30 +52,22 @@ struct IncomingCallView: View {
             .frame(maxHeight: .infinity)
             .clipped()
             HStack(alignment: .top, spacing: 16) {
-                CallButton(title: "拒接", icon: "phone.down.fill", color: .red,
-                           detail: model.callRules?.rules?.decline == "assistant" ? "交给 AI" : nil) {
+                PhoneControlButton(title: "拒接", icon: "phone.down.fill", color: Color(.systemRed),
+                                   detail: model.declineGoesToAssistant ? "交给 AI" : nil) {
                     send { await center.decline() }
                 }
-                CallButton(title: "接听", icon: "phone.fill", color: .green) {
+                PhoneControlButton(title: "接听", icon: "phone.fill", color: Color(.systemGreen)) {
                     if isCurrent { model.answer(center) }
                 }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, large ? 8 : 24)
             .fixedSize(horizontal: false, vertical: true)
-            .background(.thickMaterial, ignoresSafeAreaEdges: .bottom)
             .disabled(actionsDisabled)
         }
         .scrollBounceBehavior(.basedOnSize)
         .multilineTextAlignment(.center)
-        .background {
-            ZStack {
-                LinearGradient(colors: [.indigo, .black, .teal], startPoint: .topLeading, endPoint: .bottomTrailing)
-                Rectangle().fill(.thickMaterial)
-            }
-            .ignoresSafeArea()
-        }
-        .environment(\.colorScheme, .dark)
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
     }
 
     private var actionsDisabled: Bool { !model.freshStatus || model.isOffline || model.requestingCall || sending }
@@ -89,24 +84,55 @@ struct IncomingCallView: View {
         }
     }
 
+    /// Somebody else rings, too. The page is of the first call; the other one is
+    /// asked about once that is answered.
+    private func otherCaller(_ waiting: CallCenter.WaitingCall) -> some View {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 12))
+        let name = model.names.name(waiting.call.number, server: waiting.call.name)
+        let card = model.callCardName(waiting.cardID).map { " · " + $0 } ?? ""
+        return layout {
+            Text(verbatim: "还有一通来电 · " + name + card)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("incoming.other")
+            Button(model.declineGoesToAssistant(waiting) ? "拒接，交给 AI" : "拒接") {
+                decliningOther = true
+                Task {
+                    await model.declineWaiting(center)
+                    decliningOther = false
+                }
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .tint(.red)
+            .accessibilityLabel(Text(verbatim: "拒接 " + name))
+            .accessibilityHint(model.declineGoesToAssistant(waiting) ? "交给 AI" : "")
+            .disabled(actionsDisabled || decliningOther)
+        }
+        .font(.subheadline)
+    }
+
     private func assistantControls(_ date: Date) -> some View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
         return VStack(spacing: 10) {
             TimelineView(.periodic(from: .now, by: 1)) { clock in
                 let left = max(0, Int(ceil(date.timeIntervalSince(clock.date))))
-                Text("AI 将在 \(left) 秒后接")
+                Text(left == 0 ? "AI 正在接…" : "\(left) 秒后 AI 接")
                     .font(typeSize.isAccessibilitySize ? .footnote : .body)
                     .monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
             }
             layout {
-                Button("让 AI 现在接") { send { await center.assistantNow() } }
+                // Declining does the same then.
+                if !model.declineGoesToAssistant {
+                    Button("让 AI 现在接") { send { await center.assistantNow() } }
+                }
                 Button("这次不用 AI") { send { await center.skipAssistant() } }
             }
             .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
+            .controlSize(.large)
             .font(typeSize.isAccessibilitySize ? .caption : .subheadline)
         }
     }
@@ -151,40 +177,5 @@ struct CallIdentity: View {
         }
         .multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-struct CallButton: View {
-    @Environment(\.dynamicTypeSize) private var typeSize
-    let title: String
-    let icon: String
-    var color: Color?
-    var selected = false
-    var detail: String?
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 8) {
-                Image(systemName: icon)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 30, height: 30)
-                    .foregroundStyle(color != nil || selected ? Color.white : .primary)
-                    .frame(minWidth: 68, minHeight: 68)
-                    .background(color ?? (selected ? .accentColor : Color(uiColor: .tertiarySystemFill)), in: Circle())
-                Text(title).font(typeSize.isAccessibilitySize ? .caption.weight(.medium) : .subheadline.weight(.medium))
-                    .lineLimit(nil)
-                if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
-            }
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityHint(detail ?? "")
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

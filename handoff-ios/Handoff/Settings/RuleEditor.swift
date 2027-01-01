@@ -4,17 +4,17 @@ import SwiftUI
 extension CallRules.Action {
     var title: String {
         switch self {
-        case .ring: "始终响铃"
+        case .ring: "只响铃"
         case .assistant: "交给 AI"
         case .hangup: "直接挂断"
         }
     }
 
-    var explanation: String {
+    var explanation: String? {
         switch self {
-        case .ring: "AI 不会自动接这个号码的来电。免打扰时仍然静音。"
-        case .assistant: "AI 能接时就直接接听，不等响铃。"
-        case .hangup: "这个号码来电时直接挂断，通话记录里会写明原因。"
+        case .ring: "AI 不自动接。免打扰时也不会响"
+        case .assistant: "来电不响，AI 直接接；接不了算未接"
+        case .hangup: nil
         }
     }
 }
@@ -42,15 +42,22 @@ struct RuleEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     let store: CallRulesStore
+    private let startsBlank: Bool
+    private let assistant: AssistantSettings?
     @State private var original: CallRules.Rule?
     @State private var draft: CallRules.Rule
     @State private var hidden: Bool
     @State private var saving = false
+    @State private var failure = "没能保存"
     @State private var error: String?
+    @FocusState private var editsNumber: Bool
 
     // nil starts a blank rule. An empty incoming number means a hidden caller.
-    init(store: CallRulesStore, number: String?) {
+    // Without the assistant's settings nothing is said about whether it can answer.
+    init(store: CallRulesStore, number: String?, assistant: AssistantSettings? = nil) {
         self.store = store
+        self.assistant = assistant
+        startsBlank = number == nil
         let key = number.map(CallRules.ruleNumber)
         let existing = key.flatMap { store.rules?.rule(for: $0) }
         _original = State(initialValue: existing)
@@ -73,23 +80,16 @@ struct RuleEditor: View {
     var body: some View {
         List {
             Section {
-                let layout = typeSize.isAccessibilitySize
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-                    : AnyLayout(HStackLayout(spacing: 12))
-                layout {
-                    if !hidden {
-                        TextField("号码", text: $draft.number)
-                            .keyboardType(.phonePad)
-                            .textContentType(.telephoneNumber)
-                            .accessibilityIdentifier("rule.number")
-                    }
-                    Toggle("隐藏号码", isOn: $hidden)
-                        .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+                if !hidden {
+                    TextField("号码", text: $draft.number)
+                        .keyboardType(.phonePad)
+                        .textContentType(.telephoneNumber)
+                        .focused($editsNumber)
+                        .accessibilityIdentifier("rule.number")
                 }
-                .disabled(model.isOffline || saving)
-            } footer: {
-                OfflineEditFooter()
+                Toggle("对方没显示号码", isOn: $hidden)
             }
+            .disabled(model.isOffline || saving)
             Section {
                 if typeSize.isAccessibilitySize {
                     actions.pickerStyle(.inline)
@@ -99,15 +99,24 @@ struct RuleEditor: View {
             } header: {
                 Text("来电时")
             } footer: {
-                Text(draft.action.explanation)
+                if draft.action == .assistant, let obstacle = assistant?.obstacle {
+                    Text("\(obstacle)，这个号码打来不响，算未接").foregroundStyle(Color.warningOrange)
+                } else if let explanation = draft.action.explanation {
+                    Text(explanation)
+                }
             }
             .disabled(model.isOffline || saving)
             Section {
                 TextField("备注", text: $draft.note, axis: .vertical)
                     .disabled(model.isOffline || saving)
             } footer: {
-                Text("最多 40 个字")
-                    .foregroundStyle(rule.note.unicodeScalars.count > 40 ? Color.red : .secondary)
+                if rule.note.unicodeScalars.count > 40 { Text("最多 40 个字").foregroundStyle(.red) }
+            }
+            if original != nil {
+                Section {
+                    Button("删除规则", role: .destructive, action: remove)
+                        .disabled(model.isOffline || saving)
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -123,14 +132,15 @@ struct RuleEditor: View {
                 Button("保存", action: save).disabled(!canSave)
             }
         }
-        .alert("没能保存", isPresented: Binding(
+        .onAppear { if startsBlank && !model.isOffline { editsNumber = true } }
+        .alert(failure, isPresented: Binding(
             get: { error != nil }, set: { if !$0 { error = nil } }
         ), presenting: error) { _ in
             Button("知道了") { error = nil }
         } message: { text in
             Text(verbatim: text)
         }
-        .modifier(PageFeedback())
+        .modifier(PageFeedback.settings)
     }
 
     private var actions: some View {
@@ -143,15 +153,34 @@ struct RuleEditor: View {
     }
 
     private func save() {
-        guard canSave, var next = store.rules else { return }
-        if let original {
-            guard let index = next.rules.firstIndex(of: original) else {
-                error = "这条规则已经改过，请重新打开"
-                return
+        guard canSave else { return }
+        failure = "没能保存"
+        commit { rules in
+            if let original {
+                guard let index = rules.firstIndex(of: original) else { return false }
+                rules[index] = rule
+            } else {
+                rules.append(rule)
             }
-            next.rules[index] = rule
-        } else {
-            next.rules.append(rule)
+            return true
+        }
+    }
+
+    private func remove() {
+        failure = "没能删除"
+        commit { rules in
+            guard let original, let index = rules.firstIndex(of: original) else { return false }
+            rules.remove(at: index)
+            return true
+        }
+    }
+
+    /// The change says whether it found the rule as it was when this page opened.
+    private func commit(_ change: (inout [CallRules.Rule]) -> Bool) {
+        guard !saving, !model.isOffline, var next = store.rules else { return }
+        guard change(&next.rules) else {
+            error = "这条规则已经改过，请重新打开"
+            return
         }
         saving = true
         Task {

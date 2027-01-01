@@ -12,7 +12,8 @@ public struct ExpiredPairingCode: Error {
 
     public var serverAddress: String? {
         guard let url = pairing?.server, let host = url.host() else { return nil }
-        return "\(host):\(url.port ?? (url.scheme == "https" ? 443 : 80))"
+        guard let port = url.port, port != (url.scheme == "https" ? 443 : 80) else { return host }
+        return "\(host):\(port)"
     }
 
     private let store: any PairingStore
@@ -50,7 +51,7 @@ public struct ExpiredPairingCode: Error {
             Task { @MainActor in
                 guard let self, self.pairing == pairing else { return }
                 try? self.clear()
-                self.notice = "这台手机已被移除，请重新扫码"
+                self.notice = "这台手机在网页上被移除了，要用请重新扫码"
             }
         }
         self.api = api
@@ -76,7 +77,7 @@ public struct ExpiredPairingCode: Error {
         } catch APIError.unpaired {
             return
         } catch {
-            if api == nil { notice = "记得在网页上也把这台手机移除" }
+            if api == nil { notice = "家里可能还留着这台手机，记得在网页上移除" }
         }
     }
 }

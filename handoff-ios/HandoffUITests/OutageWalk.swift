@@ -8,12 +8,8 @@ nonisolated final class OutageWalk: WalkCase {
             try connected()
             try openRecordingConfirmation()
             try control("offline")
-            try wait("The offline preview still allowed deletion.", seconds: 15) {
-                button("删除并切换").current?.isEnabled == false
-            }
-            try shot("offline-retention-confirm")
-            try tap("取消")
-            try see(label("连上家里才能改"), "the offline recording settings footer")
+            try wait("The offline preview still allowed deletion.", seconds: 15) { !app.alerts.firstMatch.exists }
+            try see(label(settingsBannerText), "the offline banner of the recording settings")
             XCTAssertFalse(button("7 天").isEnabled)
             try see(label("录音共 2 个，占用"), "the last known storage total")
             try shot("offline-retention")
@@ -22,13 +18,16 @@ nonisolated final class OutageWalk: WalkCase {
             try shot("offline-recordings")
             try back()
             try openRow(row("来电处理"), "loaded call settings after disconnect")
-            let quiet = app.switches["免打扰"].firstMatch
+            let quiet = app.switches["每天定时"].firstMatch
             try see(quiet, "loaded quiet hours")
-            try see(label("连上家里才能改"), "the offline call settings footer", seconds: 15)
-            for control in [quiet, button("直接挂断"), button("交给 AI 问清来意"), button("添加")] {
+            try see(label(settingsBannerText), "the offline banner of the call settings", seconds: 15)
+            for control in [quiet, button("直接挂断"), button("交给 AI 问清来意")] {
                 XCTAssertEqual(control.current?.isEnabled, false)
             }
             try shot("offline-call-settings")
+            let add = button("添加号码规则")
+            try reveal(add, "the button that adds a rule")
+            XCTAssertEqual(add.current?.isEnabled, false)
             app.launch()
             try see(label(bannerText), "the offline banner on cold launch", seconds: 15)
         }) else { return }
@@ -39,7 +38,7 @@ nonisolated final class OutageWalk: WalkCase {
             try see(label(bannerText), "the offline banner after the appearance change", seconds: 15)
             visit("offline-home-" + name) {
                 try tab("首页")
-                let title = try homeHeading("连不上家里")
+                let title = try homeHeading("首页")
                 let banner = app.staticTexts[bannerText].firstMatch
                 try see(banner, "the banner under the title")
                 try topShot("offline-home-" + name)
@@ -65,7 +64,7 @@ nonisolated final class OutageWalk: WalkCase {
         visit("offline-copy") {
             try tab("短信")
             try see(row("384921"), "the cached bank code")
-            try tap("复制")
+            try tap("拷贝")
             try copyFeedback(expected: "384921")
             try see(search, "the SMS list after copying")
         }
@@ -73,7 +72,7 @@ nonisolated final class OutageWalk: WalkCase {
             try tab("短信")
             try tap("写短信")
             try see(app.textFields["收件人"], "the offline composer")
-            try topShot("offline-compose-top")
+            try topShot("offline-compose-top", banner: "连不上家里，现在发不了")
             try tap("取消")
         }
         visit("offline-search-thread-send") {
@@ -111,19 +110,17 @@ nonisolated final class OutageWalk: WalkCase {
             try tab("SIM 卡")
             let rename = row("名称")
             try wait("The cached card name did not appear.") { rename.exists }
-            try topShot("offline-card")
+            try topShot("offline-card", banner: settingsBannerText)
             guard rename.current?.isEnabled == false else { throw WalkIssue("The SIM card could still be renamed offline.") }
-            try reveal(label("连上家里才能改"), "the card editing explanation")
+            swipe(up: true) // the list only makes the rows near the screen
             guard !button("查一下现在的设置").exists, !row("响多久后接").exists else {
                 throw WalkIssue("Online-only carrier controls remained available offline.")
             }
         }
         visit("offline-settings") {
             try tab("设置")
-            try see(label("连上家里才能改"), "the offline settings explanation")
-            try topShot("offline-settings")
+            try topShot("offline-settings", banner: settingsBannerText)
             for title in ["AI 代接", "来电处理", "通话录音", "通知"] {
-                // Not the header 通知和显示.
                 let entry = list.cells.containing(NSPredicate(format: "label == %@ OR label BEGINSWITH %@", title, title + "、")).firstMatch
                 guard entry.exists else { throw WalkIssue("The offline settings row for \(title) was missing.") }
                 let actions = entry.buttons.allElementsBoundByIndex.compactMap { $0.current }
@@ -136,22 +133,25 @@ nonisolated final class OutageWalk: WalkCase {
             try tab("设置")
             try openRow(row("连接", "断了"), "the connection")
             try see(app.navigationBars["连接"], "the connection's title")
-            try topShot("offline-connection-top")
+            XCTAssertFalse(app.staticTexts["offline.banner"].exists) // the page itself says 断了
+            try shot("offline-connection-top")
         }
         visit("offline-accessibility-title") {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
             app.launch()
             try see(label(bannerText), "the offline banner at accessibility size", seconds: 15)
-            try homeHeading("连不上家里")
+            try homeHeading("首页")
             try topShot("offline-home-large")
         }
     }
 
     // Record a resting viewport before scrolling for later controls. The recording
     // screenshot, in contrast, deliberately shows the bottom of a scrolled detail list.
-    @MainActor private func topShot(_ name: String, first: XCUIElement? = nil) throws {
+    @MainActor private func topShot(_ name: String, banner text: String? = nil, first: XCUIElement? = nil) throws {
+        let line = app.staticTexts[text ?? bannerText].firstMatch
+        try see(line, "the offline banner on " + name)
         try shot(name)
-        let banner = try frame(of: app.staticTexts[bannerText].firstMatch, named: "the offline banner")
+        let banner = try frame(of: line, named: "the offline banner")
         let content = try frame(of: first ?? list.cells.firstMatch, named: "the first content on " + name)
         let gap = content.minY - banner.maxY
         print("WALK-BANNER \(name) banner=\(banner) first=\(content) gap=\(gap) pt")
@@ -168,7 +168,7 @@ nonisolated final class OutageWalk: WalkCase {
             app.launch()
             try eventually("Cold launch did not display the offline banner within 10 s of launching against the frozen gateway.",
                            until: deadline) { visible(app.staticTexts[bannerText].firstMatch) }
-            try homeHeading("连不上家里")
+            try homeHeading("首页")
             try topShot("frozen-banner")
         }
     }

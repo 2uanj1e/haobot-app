@@ -19,10 +19,10 @@ private func live(_ quality: String?) throws -> LiveCall {
         (#"{"line":"good","phone":"poor"}"#, .fair, .poor, "你这边信号很差"),
         (#"{"line":"fair","side":"peer"}"#, .good, .fair, "对方信号不稳"),
         (#"{"line":"poor","side":"peer"}"#, .good, .poor, "对方信号很差"),
-        (#"{"line":"poor","side":"home"}"#, nil, .poor, "家里网关信号很差"),
+        (#"{"line":"poor","side":"home"}"#, nil, .poor, "家里信号很差"),
         (#"{"line":"fair"}"#, .good, .fair, "线路信号不稳"),
         (#"{"line":"fair","side":"peer"}"#, .poor, .poor, "你这边和对方信号都不好"),
-        (#"{"line":"poor","side":"home","phone":"fair"}"#, nil, .poor, "你这边和家里网关信号都不好"),
+        (#"{"line":"poor","side":"home","phone":"fair"}"#, nil, .poor, "你这边和家里信号都不好"),
         // Words of a later gateway.
         (#"{"line":"splendid","side":"moon"}"#, nil, nil, nil),
         (#"{"line":"poor","side":"moon"}"#, nil, .poor, "线路信号很差"),
@@ -33,7 +33,7 @@ private func live(_ quality: String?) throws -> LiveCall {
         #expect(reception?.level == level && reception?.note == note && reception?.isGone != true,
                 "\(quality ?? "nothing"), \(String(describing: link))")
     }
-    for (side, note) in [(#""side":"peer","#, "听不到对方了，对方可能已断线"), (#""side":"home","#, "听不到对方了，家里网关信号很差"),
+    for (side, note) in [(#""side":"peer","#, "听不到对方了，对方可能已断线"), (#""side":"home","#, "听不到对方了，家里信号很差"),
                          ("", "听不到对方了，电话可能已断")] {
         let gone = CallReception(try live("{\"line\":\"good\",\(side)\"gone\":true}").quality, link: .poor)
         #expect(gone?.isGone == true && gone?.note == note)

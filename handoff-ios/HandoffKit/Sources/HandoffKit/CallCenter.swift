@@ -42,11 +42,14 @@ func callPath(_ cardID: String) -> String {
         public let call: LiveCall
         public let aiAt: Date?
         public let silent: Bool
-        public init(cardID: String, call: LiveCall, aiAt: Date?, silent: Bool) {
+        /// Its card has another call too.
+        public let sharesCard: Bool
+        public init(cardID: String, call: LiveCall, aiAt: Date?, silent: Bool, sharesCard: Bool = false) {
             self.cardID = cardID
             self.call = call
             self.aiAt = aiAt
             self.silent = silent
+            self.sharesCard = sharesCard
         }
     }
 
@@ -158,6 +161,11 @@ func callPath(_ cardID: String) -> String {
     }
     @ObservationIgnored private var redialOrigin: RedialOrigin?
     @ObservationIgnored private var pendingRedial: (token: UUID, id: CallID)?
+    /// Who is called again next, between the ended call and the new one.
+    public var continuedRedial: (cardID: String, number: String)? {
+        guard continuingRedial, let origin = redialOrigin else { return nil }
+        return (origin.card, origin.number)
+    }
     private var protectedVoicemail: Set<String> = []
     /// Until when each answered redial may be taken for a mailbox.
     @ObservationIgnored private var voicemailDeadlines: [String: ContinuousClock.Instant?] = [:]
@@ -181,6 +189,12 @@ func callPath(_ cardID: String) -> String {
     public var answering: Bool {
         if case .connecting = phase { return local?.action == .answer }
         return false
+    }
+    /// We call somebody who has not picked up yet, unlike one being answered or taken over.
+    public var dialing: Bool {
+        guard case .connecting = phase else { return false }
+        if let local { return local.action == .dial }
+        return focus.flatMap(live)?.call.incoming == false
     }
     public private(set) var heldCall: HeldCall?
     public private(set) var waitingCall: WaitingCall?
@@ -269,7 +283,8 @@ func callPath(_ cardID: String) -> String {
         let ringingOf: (Card, LiveCall, Bool) -> WaitingCall = { card, call, sameCard in
             let immediate = call.startedAt.flatMap { start in card.assistant.answerAt.map { $0.timeIntervalSince(start) <= 3 } } ?? false
             let aiAt = sameCard ? nil : card.assistant.answerAt
-            return WaitingCall(cardID: card.id, call: call, aiAt: aiAt, silent: (call.silent ?? quiet) || immediate)
+            return WaitingCall(cardID: card.id, call: call, aiAt: aiAt, silent: (call.silent ?? quiet) || immediate,
+                               sharesCard: card.calls.count > 1)
         }
         if let local, local.action == .dial, local.call == nil,
            !calls.contains(where: { $0.0.id == local.card }) {
@@ -799,11 +814,11 @@ func callPath(_ cardID: String) -> String {
         default: return nil
         }
         guard let to = dialNumber(from: number) else {
-            notice = "请输入 3 到 20 位数字，国际号码以 + 开头"
+            notice = "号码要 3 到 20 位"
             return nil
         }
         guard !redial || to.count(where: \.isNumber) >= 5 else {
-            notice = "自动重拨仅支持 5 位及以上号码"
+            notice = "号码至少 5 位才能自动重拨"
             return nil
         }
         previousAttempts = 0
@@ -818,9 +833,10 @@ func callPath(_ cardID: String) -> String {
     private func callError(_ error: any Error) -> String? {
         guard let text = operationErrorText(error) else { return nil }
         switch text {
-        case "设备已停用，请先在设备页启用": return "这张卡已停用，请先启用"
         case "SIM 卡未就绪，暂时无法发送短信": return "卡还没准备好，暂时无法通话"
         case "模组忙，请稍后重试": return "卡正忙，请稍后重试"
+        // The app's own Card.callIssue, where the module is meant.
+        case let issue where issue.contains("打不了电话"): return issue
         default: return text.replacingOccurrences(of: "设备", with: "卡").replacingOccurrences(of: "模组", with: "卡")
         }
     }
@@ -982,7 +998,7 @@ func callPath(_ cardID: String) -> String {
             if ending != nil || local?.leaving == true || Task.isCancelled && local?.submitted == true { return }
             if control.action == .dial, local?.submitted == true,
                error as? APIError == .lost || error as? APIError == .badData {
-                notice = "正在确认拨号结果，请勿重拨"
+                notice = "不确定有没有拨出去，先别重拨"
                 local?.uncertain = true
                 update(cards)
                 reconcileDial(control)
@@ -990,7 +1006,7 @@ func callPath(_ cardID: String) -> String {
             }
             if let uncertain, error as? APIError == uncertain, control.asks < 3 {
                 // The call may be ours. The next status that shows it asks again.
-                notice = "正在确认接听结果，请稍候"
+                notice = "正在确认有没有接上…"
                 local?.uncertain = true
                 return
             }
@@ -1164,7 +1180,7 @@ func callPath(_ cardID: String) -> String {
     public func rejectSystemMute() {
         requestedMute = true
         applyMute(true)
-        notice = "系统静音设置失败，麦克风已关闭"
+        notice = "静音没切换成，麦克风现在是关的"
     }
 
     @discardableResult private func post(_ action: String, cardID: String, identity: CallScope,
@@ -1350,7 +1366,7 @@ func callPath(_ cardID: String) -> String {
         cancelContinuedRedial()
         guard systemCalls.invalidate(id) else { return false }
         let success = await hangup()
-        if !success { notice = "系统通话已重置，没能确认挂断，请重试" }
+        if !success { notice = "没能确认挂断，请再挂一次" }
         return success
     }
 
@@ -1486,8 +1502,8 @@ func callPath(_ cardID: String) -> String {
 
     private func assistanceError(_ error: any Error) -> String? {
         switch error as? APIError {
-        case .rejected("家里的号小助出错了（404）"), .rejected("家里的号小助出错了（405）"):
-            return "家里的号小助还不支持此功能，请先更新服务端"
+        case .rejected("家里的号码托管出错了（404）"), .rejected("家里的号码托管出错了（405）"):
+            return "家里的号码托管版本太旧，更新后才能用"
         default: return callError(error)
         }
     }

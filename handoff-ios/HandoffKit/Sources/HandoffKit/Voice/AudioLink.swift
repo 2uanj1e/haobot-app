@@ -1,24 +1,31 @@
 import Foundation
 import Observation
+import os
 
-// Never present a raw upgrade error, URL or server-supplied text.
+private let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "app.phonehandoff.ios", category: "audio")
+
+// Never present a raw upgrade error, URL or server-supplied text. What the
+// caller cannot act on goes to the log: the code, if it looks like one, and the status.
 func audioRejection(_ code: String?, status: Int? = nil) -> APIError? {
+    let known = code.map { $0.count <= 20 && $0.allSatisfy { $0.isASCII && $0.isLetter } ? $0 : "other" } ?? "none"
+    log.notice("audio refused code=\(known, privacy: .public) status=\(status ?? 0)")
+    let refused = APIError.rejected("声音没接上，电话还没挂")
+    let unpaired = APIError.rejected("声音没接上，这台手机可能要重新扫码配对")
+    let proxy = APIError.rejected("声音没接上，请检查家里的反向代理")
     switch code {
-    case "generation", "operation": return .rejected("通话已变化，请确认当前通话")
+    case "generation", "operation": return .rejected("这通电话刚刚变了，声音没接上")
     case "owner": return .rejected("这通电话已在别处接听")
-    case "stream": return .rejected("当前声音连接与接听时不一致")
     case "assistant": return .rejected("这通电话还在由 AI 接听")
-    case "scope": return .rejected("声音连接缺少通话信息")
-    case "revoked", "auth": return .rejected("声音连接未通过验证，请检查配对")
-    case "upgrade": return .rejected("家里没能建立声音通道，请检查反向代理")
+    case "stream", "scope": return refused
+    case "revoked", "auth": return unpaired
+    case "upgrade": return proxy
     case "pending", "paused": return .lost
     default: break
     }
     switch status {
-    case 401, 403: return .rejected("声音连接未通过验证，请检查配对")
-    case 400, 426: return .rejected("家里没能建立声音通道，请检查反向代理")
-    case 404: return .rejected("没有找到这张卡的声音通道")
-    case 422: return .rejected("家里拒绝了声音连接")
+    case 401, 403: return unpaired
+    case 400, 426: return proxy
+    case 404, 422: return refused
     default: return nil
     }
 }

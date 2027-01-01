@@ -10,6 +10,6 @@ struct AboutView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("关于")
         .navigationBarTitleDisplayMode(.inline)
-        .modifier(PageFeedback())
+        .modifier(PageFeedback(offline: nil))
     }
 }

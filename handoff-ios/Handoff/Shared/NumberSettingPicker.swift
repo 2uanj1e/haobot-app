@@ -6,37 +6,36 @@ struct NumberSettingPicker: View {
     let choices: [Int]
     let current: Int
     let label: (Int) -> String
-    var footer: String?
     let select: (Int) async -> Void
 
-    static func ringDelay(_ current: Int, hasMultipleCards: Bool, select: @escaping (Int) async -> Void) -> Self {
+    static func ringDelay(_ current: Int, select: @escaping (Int) async -> Void) -> Self {
         Self(title: "响多久后接", choices: [5, 10, 15, 20, 30, 45, 60], current: current,
-             label: { "\($0) 秒" }, footer: hasMultipleCards ? "所有的卡一样" : nil, select: select)
+             label: ringDelayLabel, select: select)
+    }
+
+    static func ringDelayLabel(_ seconds: Int) -> String {
+        seconds == 0 ? "马上接" : "\(seconds) 秒"
     }
 
     var body: some View {
         List {
-            Section {
-                ForEach(Set(choices + [current]).sorted(), id: \.self) { value in
-                    Button {
-                        if value != current { Task { await select(value) } }
-                    } label: {
-                        HStack {
-                            Text(verbatim: label(value)).foregroundStyle(Color.primary)
-                            Spacer()
-                            if value == current { Image(systemName: "checkmark").accessibilityHidden(true) }
-                        }
-                        .contentShape(Rectangle())
+            ForEach(Set(choices + [current]).sorted(), id: \.self) { value in
+                Button {
+                    if value != current { Task { await select(value) } }
+                } label: {
+                    HStack {
+                        Text(verbatim: label(value)).foregroundStyle(Color.primary)
+                        Spacer()
+                        if value == current { Image(systemName: "checkmark").accessibilityHidden(true) }
                     }
-                    .accessibilityAddTraits(value == current ? .isSelected : [])
-                    .disabled(model.isOffline)
+                    .contentShape(Rectangle())
                 }
-            } footer: {
-                OfflineEditFooter(text: footer)
+                .accessibilityAddTraits(value == current ? .isSelected : [])
+                .disabled(model.isOffline)
             }
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .modifier(PageFeedback())
+        .modifier(PageFeedback.settings)
     }
 }

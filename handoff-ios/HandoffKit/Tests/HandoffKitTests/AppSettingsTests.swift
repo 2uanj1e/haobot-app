@@ -23,6 +23,17 @@ struct AppSettingsTests {
         """#
     private let eventList = #"[{"id":7,"at":"2026-12-11T12:00:00Z","level":"warn","text":"记录"}]"#
 
+    @Test func tellsWhetherSMSGetAKind() async {
+        let store = SettingsStore(api: server.api)
+        server.reply(403, #"{"error":"手机 App 不能做这个操作"}"#)
+        await store.loadClassifier()
+        #expect(store.classifiesSMS == nil && store.notice == nil)
+        server.reply(200, #"{"devices":[],"classifier":{"enabled":false,"ready":false,"lastError":""}}"#)
+        await store.loadClassifier()
+        #expect(store.classifiesSMS == false)
+        #expect(server.requests.allSatisfy { $0.url?.path == "/api/status" })
+    }
+
     private func load(_ store: SettingsStore, failures: [String: String] = [:],
                       whilePending: () async throws -> Void = {}) async throws {
         let start = server.requests.count
@@ -85,6 +96,7 @@ struct AppSettingsTests {
         let store = SettingsStore(api: server.api)
         try await load(store)
         #expect(store.rules == ["sms": true, "maskCodes": true])
+        #expect(store.skippedCategories == ["广告"] && store.skippedCallCategories.isEmpty)
         let put = server.exchange()
         let first = Task { await store.setRule("sms", false) }
         try await waitUntil { server.requests.count == 4 }
@@ -228,6 +240,23 @@ struct AppSettingsTests {
         }
         #expect(store.assistant?.greeting == "保存后的话")
         #expect(store.rules?["sms"] == false)
+    }
+
+    @Test func eventsAloneLeaveAFullLoadRunning() async throws {
+        defer { server.close() }
+        let store = SettingsStore(api: server.api)
+        try await load(store) {
+            server.reply(200, #"[{"id":8,"at":"2026-12-11T12:01:00Z","level":"","text":"新的"}]"#)
+            await store.loadEvents()
+            #expect(store.events.map(\.id) == [8])
+        }
+        #expect(store.hasLoaded)
+        #expect(store.assistant?.greeting == "原来的话")
+        #expect(store.events.map(\.id) == [7])
+        server.fail(.cannotConnectToHost)
+        await store.loadEvents()
+        #expect(store.events.map(\.id) == [7])
+        #expect(store.notice == "连不上家里")
     }
 }
 

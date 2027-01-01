@@ -5,7 +5,7 @@ import XCTest
     func checkSingleCardLabels() throws {
         let traffic = tabButton("短信").current?.isSelected == true || tabButton("通话").current?.isSelected == true
             || input.exists || app.navigationBars["通话详情"].exists
-        let forbidden = ["副号", "两张卡", "所有的卡"] + (traffic ? ["主号", "SIM 卡"] : [])
+        let forbidden = ["副号", "两张卡", "所有的卡", "每张卡"] + (traffic ? ["主号", "SIM 卡"] : [])
         let screen = try app.snapshot()
         func check(_ node: any XCUIElementSnapshot) throws {
             if [.tabBar, .keyboard, .statusBar].contains(node.elementType) { return }
@@ -57,13 +57,13 @@ nonisolated final class SingleWalk: WalkCase {
         try control("card-pickers")
         visit("single-ai") {
             try tab("SIM 卡")
-            let toggle = app.switches["AI 替我接听"].firstMatch
-            try reveal(toggle, "AI 替我接听")
+            let toggle = app.switches["AI 代接"].firstMatch
+            try reveal(toggle, "AI 代接")
             guard let original = toggle.stringValue, ["0", "1"].contains(original) else {
                 throw WalkIssue("The only card did not expose its AI switch.")
             }
             for wanted in [original == "1" ? "0" : "1", original] {
-                try tapSwitch(toggle, "AI 替我接听")
+                try tapSwitch(toggle, "AI 代接")
                 try wait("The AI setting was not saved.") { toggle.stringValue == wanted && toggle.isEnabled }
                 app.launch()
                 try tab("SIM 卡")
@@ -74,9 +74,9 @@ nonisolated final class SingleWalk: WalkCase {
         }
         visit("single-ring-delay") {
             app.launch()
-            try tab("SIM 卡")
-            let delay = row("响多久后接")
-            try openRow(delay, "the card's delay")
+            try tab("设置")
+            try openRow(row("AI 代接"), "AI settings")
+            try openRow(row("响多久后接"), "the ring delay")
             try see(button("5 秒"), "ring delay choices")
             guard let initial = app.buttons.allElementsBoundByIndex.first(where: {
                 $0.label.hasSuffix(" 秒") && $0.isSelected
@@ -87,8 +87,9 @@ nonisolated final class SingleWalk: WalkCase {
                     button(choice).current?.isSelected == true && button(choice).current?.isEnabled == true
                 }
                 app.launch()
-                try tab("SIM 卡")
-                try openRow(row("响多久后接", choice), "the reloaded card delay")
+                try tab("设置")
+                try openRow(row("AI 代接"), "AI settings after relaunch")
+                try openRow(row("响多久后接", choice), "the reloaded ring delay")
                 try wait("The picker did not retain the delay.") { button(choice).current?.isSelected == true }
                 try checkSingleCardLabels()
             }

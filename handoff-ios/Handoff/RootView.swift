@@ -43,11 +43,13 @@ private struct AppShell: View {
     var body: some View {
         Group {
             if let library = model.session.library {
-                tabs(library)
-                    .safeAreaInset(edge: .top, spacing: 0) {
-                        if model.callPage == nil, let center = model.callCenter { CallBanner(center: center) }
-                    }
-                    .accessibilityHidden(model.callPage != nil)
+                // Above the tabs, not over their navigation bars. The stack stays when
+                // the banner goes: another container would rebuild the tabs.
+                VStack(spacing: 0) {
+                    if model.callPage == nil, let center = model.callCenter { CallBanner(center: center) }
+                    tabs(library)
+                }
+                .accessibilityHidden(model.callPage != nil)
             } else {
                 NavigationStack { PairingView() }
             }
@@ -59,7 +61,7 @@ private struct AppShell: View {
             model.updateLive(scenePhase: scenePhase)
         }
         .onChange(of: model.callCenter?.notice) {
-            if let text = model.callCenter?.notice { model.showToast(text) }
+            if let text = model.callCenter?.notice { model.report(text) }
         }
         .fullScreenCover(isPresented: Binding(
             get: { model.callPage != nil && !model.showsComposer && !model.showsPairing },
@@ -67,22 +69,22 @@ private struct AppShell: View {
         )) {
             if let library = model.session.library, let center = model.callCenter, let voice = model.voice {
                 CallCover(library: library, center: center, voice: voice)
-                    .safeAreaInset(edge: .top, spacing: 0) { CallBanner(center: center, insideCall: true) }
-                    .modifier(PageFeedback())
                     .interactiveDismissDisabled()
+                    .modifier(MicrophoneAlert(insideCall: true))
             }
         }
+        .modifier(MicrophoneAlert(insideCall: false))
         .task(id: scenePhase) {
             if scenePhase == .active { await model.run { try await model.contacts.refresh() } }
         }
-        .alert("换成连接 \(model.replacement?.server.host() ?? "")？", isPresented: Binding(
+        .alert("改连 \(model.replacement?.server.host() ?? "")？", isPresented: Binding(
             get: { model.replacement != nil },
             set: { if !$0 { model.replacement = nil } }
         ), presenting: model.replacement) { replacement in
-            Button("换", role: .destructive) { model.pair(replacement) }
+            Button("改连", role: .destructive) { model.pair(replacement) }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text("手机上存的短信和通话记录会先删掉")
+            Text("手机上存的短信和通话记录会删掉，原来家里的还在")
         }
         .sheet(isPresented: $model.showsPairing) {
             NavigationStack {
@@ -101,11 +103,58 @@ private struct AppShell: View {
     // from the keypad to connecting does not change the cover's Boolean binding.
     private struct CallCover: View {
         @Environment(AppModel.self) private var model
+        @Environment(\.dynamicTypeSize) private var typeSize
         let library: Library
         let center: CallCenter
         let voice: VoiceEngine
 
         var body: some View {
+            page
+                .safeAreaInset(edge: .top, spacing: 0) { CallBanner(center: center, insideCall: true) }
+                .modifier(PageFeedback(offline: offlineText))
+                // A call that ends empties the page before the cover is gone.
+                .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        }
+
+        /// Why the call's buttons are grey.
+        private var offlineText: String? {
+            switch center.phase {
+            case .ringing: return "连不上家里，现在接不了"
+            case .connecting, .active:
+                // These can still be given up.
+                let pending = center.redialing || center.answering || center.continuingRedial
+                return pending ? "连不上家里，正在重连" : "连不上家里，暂时挂不了"
+            case .assistant: return "连不上家里，现在接不过来，也挂不了"
+            default:
+                if case .dial = model.callPage { return "连不上家里，现在打不了电话" }
+                return nil
+            }
+        }
+
+        /// Between two attempts, laid out like the call before and after it.
+        private var redialPage: some View {
+            VStack(spacing: 0) {
+                CallScroll(alignment: .top, bounces: false) {
+                    VStack(spacing: 20) {
+                        if let next = center.continuedRedial {
+                            CallIdentity(cardID: next.cardID, number: next.number, call: nil)
+                        }
+                        ProgressView("正在重拨…")
+                    }
+                    .padding(.top, 52) // as far down as below the call page's chevron
+                }
+                PhoneControlButton(title: "停止重拨", icon: "phone.down.fill", color: Color(.systemRed)) {
+                    center.cancelContinuedRedial()
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 12)
+                .padding(.bottom, typeSize.isAccessibilitySize ? 12 : 34)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        }
+
+        @ViewBuilder private var page: some View {
             switch center.phase {
             case let .ringing(cardID, call, date, silent):
                 IncomingCallView(center: center, cardID: cardID, call: call, aiAt: date, silent: silent)
@@ -117,13 +166,7 @@ private struct AppShell: View {
                 AssistantCallView(center: center, voice: voice, cardID: cardID, call: call, ai: ai)
                     .id(call.recordId)
             case .ended where center.continuingRedial, .idle where center.continuingRedial:
-                VStack(spacing: 18) {
-                    ProgressView("正在确认上一通已挂断…")
-                    Button("停止重拨", role: .destructive) { center.cancelContinuedRedial() }
-                        .buttonStyle(.bordered)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+                redialPage
             case let .ended(message) where model.callPage == .assistant:
                 Text(model.endMessage(message))
                     .font(.title2.weight(.semibold))
@@ -138,25 +181,38 @@ private struct AppShell: View {
                 if case let .dial(number, cardID) = model.callPage {
                     DialPadView(library: library, number: number, cardID: cardID)
                         .id(model.dialPadID)
+                } else {
+                    Color.clear // or the background above has no size
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func threadPage(_ route: MessageRoute, _ library: Library) -> some View {
+        if let drafts = model.drafts {
+            ThreadView(composer: drafts.thread(route.conversation), library: library, route: route)
+                .id(route)
         }
     }
 
     private func tabs(_ library: Library) -> some View {
         TabView(selection: $model.tab) {
             Tab("首页", systemImage: "house.fill", value: .home) {
-                NavigationStack { HomeView(library: library).modifier(PageFeedback()) }
+                NavigationStack(path: $model.homePath) {
+                    HomeView(library: library)
+                        .navigationDestination(for: HomeRoute.self) { route in
+                            switch route {
+                            case .thread(let route): threadPage(route, library)
+                            case .call(let id): CallDetailView(library: library, id: id).id(id)
+                            }
+                        }
+                }
+                .id(ObjectIdentifier(library))
             }
             Tab("短信", systemImage: "message.fill", value: .messages) {
                 NavigationStack(path: $model.messagesPath) {
                     MessagesView(library: library)
-                        .navigationDestination(for: MessageRoute.self) { route in
-                            if let drafts = model.drafts {
-                                ThreadView(composer: drafts.thread(route.conversation), library: library, route: route)
-                                    .id(route)
-                            }
-                        }
+                        .navigationDestination(for: MessageRoute.self) { threadPage($0, library) }
                 }
                 .id(ObjectIdentifier(library))
             }
@@ -180,10 +236,30 @@ private struct AppShell: View {
             }
             Tab("设置", systemImage: "gearshape.fill", value: .settings) {
                 if let api = model.session.api {
-                    SettingsView(api: api, library: library)
+                    SettingsView(api: api)
                         .id(ObjectIdentifier(library))
                 }
             }
+        }
+    }
+}
+
+/// Without the microphone no call works. Whichever is in front shows the way
+/// out: the call's page or the tabs.
+private struct MicrophoneAlert: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
+    let insideCall: Bool
+
+    func body(content: Content) -> some View {
+        content.alert("打电话要用麦克风", isPresented: Binding(
+            get: { model.asksForMicrophone && insideCall == (model.callPage != nil) },
+            set: { if !$0 { model.asksForMicrophone = false } }
+        )) {
+            Button("打开设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            }
+            Button("取消", role: .cancel) {}
         }
     }
 }

@@ -3,34 +3,33 @@ import SwiftUI
 
 struct HomeView: View {
     @Environment(AppModel.self) private var model
-    @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 34
-    @State private var availableWidth: CGFloat = 0
     let library: Library
 
-    private var waiting: Bool {
-        !model.firstSyncFinished && !library.hasStatus && library.messages.isEmpty &&
-            library.calls.isEmpty && library.callbacks.isEmpty
+    private var noRecords: Bool {
+        library.messages.isEmpty && library.calls.isEmpty && library.callbacks.isEmpty
     }
 
+    private var waiting: Bool { model.waitingForFirstSync && !library.hasStatus && noRecords }
+
+    /// Offline before anything was ever stored here.
+    private var nothingStored: Bool { model.isOffline && library.cards.isEmpty && noRecords }
+
     var body: some View {
-        let status = title
-        // This root has no leading/back or trailing actions. Keep the full status inline
-        // whenever it fits the native title margins; give longer statuses an unbounded row.
-        let font = UIFont.systemFont(ofSize: titleSize, weight: .bold)
-        let wraps = availableWidth > 0 && (status as NSString).size(withAttributes: [.font: font]).width > availableWidth
-        return TimelineView(.everyMinute) { clock in
+        TimelineView(.everyMinute) { clock in
             List {
-                if wraps {
-                    HomeStatusHeading(title: status)
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                }
                 if waiting {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                         .listRowBackground(Color.clear)
+                } else if nothingStored {
+                    ContentUnavailableView("手机上还没有内容", systemImage: "wifi.slash", description: Text("连上家里后会自动出现"))
+                        .listRowBackground(Color.clear)
                 } else {
-                    if !library.cards.isEmpty {
+                    if library.cards.isEmpty {
+                        if library.hasStatus && !model.isOffline {
+                            Text(noCardsAdvice).foregroundStyle(.secondary)
+                        }
+                    } else {
                         Section {
                             ForEach(Array(library.cards.enumerated()), id: \.element.id) { index, card in
                                 Button { model.openCards(card.id) } label: {
@@ -44,20 +43,21 @@ struct HomeView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .refreshable { await model.run { try await library.sync(nil) } }
+            .refreshable { await model.refresh { try await library.sync(nil) } }
         }
-        .onGeometryChange(for: CGFloat.self) { geometry in
-            max(0, geometry.size.width - geometry.safeAreaInsets.leading - geometry.safeAreaInsets.trailing - 32)
-        } action: { availableWidth = $0 }
-        .navigationTitle(wraps ? "首页" : status)
+        .navigationTitle(title)
         .toolbarTitleDisplayMode(.inlineLarge)
+        .modifier(nothingStored ? PageFeedback(offline: nil) : PageFeedback())
     }
 
     private var title: String {
-        if case .offline = model.link { return homeTitle(library.cards, link: model.link) }
+        if nothingStored { return "连不上家里" }
         return waiting ? "首页" : homeTitle(library.cards, link: model.link)
     }
 }
+
+/// For when the gateway sees no module at all.
+let noCardsAdvice = "检查家里模组的 USB 线和供电，插好会自动连上"
 
 private struct CardRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -93,22 +93,13 @@ private struct CardRow: View {
                 } else {
                     Text(card.state.label)
                         .font(.subheadline)
-                        .foregroundStyle(stateColor)
+                        .foregroundStyle(card.state.tone.color)
                 }
             }
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .transaction { $0.animation = nil }
-    }
-
-    private var stateColor: Color {
-        switch card.state.tone {
-        case .warning: .warningOrange
-        case .bad: .red
-        case .off: .secondary
-        case .good: .green
-        }
     }
 }
 
@@ -120,20 +111,22 @@ private struct ActivitySections: View {
     var body: some View {
         // Messages can arrive between timeline ticks.
         let now = max(minute, Date.now)
-        let items = recent(library.messages, library.calls, now: now)
+        let waiting = Set(library.callbacks.map(\.id))
+        let items = recent(library.messages, library.calls.filter { !waiting.contains($0.id) }, now: now)
         if !library.callbacks.isEmpty {
             Section("待回电") {
                 ForEach(library.callbacks) { call in
                     HStack(spacing: 12) {
-                        Button { model.openCalls(call.id) } label: {
+                        Button { model.homePath.append(.call(call.id)) } label: {
                             CallRow(name: model.names.name(call.number, server: call.name),
-                                    time: timeText(call.startedAt, now: now), detail: call.displayReason, lineLimit: 2)
+                                    time: timeText(call.startedAt, now: now), card: library.cardTag(for: call.deviceId),
+                                    detail: call.displayReason, lineLimit: 2)
                         }
                         .buttonStyle(.plain)
                         CallbackButton(call: call.call, library: library)
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button("已处理") {
+                        Button("不用回了") {
                             Task { await model.run { try await library.callbackDone(call.id) } }
                         }
                         .disabled(model.isOffline)
@@ -149,13 +142,14 @@ private struct ActivitySections: View {
                     switch item {
                     case .code(let message):
                         CodeRow(title: model.names.name(message.peer, server: message.name) + "的验证码",
-                                code: message.code ?? "", open: { model.openMessages(message.conversationID) }) {
+                                time: timeText(message.sentAt, now: now), code: message.code ?? "",
+                                open: { model.homePath.append(.thread(MessageRoute(conversation: message.conversationID))) }) {
                             Task { await model.copy(message) }
                         }
                     case .assistant(let call):
-                        Button { model.openCalls(call.id) } label: {
+                        Button { model.homePath.append(.call(call.id)) } label: {
                             CallRow(name: model.names.name(call.number, server: call.name),
-                                    time: timeText(call.startedAt, now: now),
+                                    time: timeText(call.startedAt, now: now), card: library.cardTag(for: call.deviceId),
                                     detail: call.line)
                         }
                         .buttonStyle(.plain)
@@ -164,8 +158,8 @@ private struct ActivitySections: View {
             }
             .headerProminence(.increased)
         }
-        if items.isEmpty && library.callbacks.isEmpty {
-            Text("没有新消息")
+        if items.isEmpty && library.callbacks.isEmpty && !library.cards.isEmpty {
+            Text("没有要回的电话，也没有新验证码")
                 .font(.body)
                 .foregroundStyle(.secondary)
         }
@@ -176,13 +170,14 @@ private struct CallRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     let name: String
     let time: String
+    let card: CardTag?
     let detail: String
     var lineLimit: Int?
 
     var body: some View {
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
-            : AnyLayout(HStackLayout(alignment: .firstTextBaseline))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
         VStack(alignment: .leading, spacing: 2) {
             layout {
                 Text(name)
@@ -194,13 +189,15 @@ private struct CallRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: true, vertical: false)
             }
-            Text(detail)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .lineLimit(typeSize.isAccessibilitySize ? nil : lineLimit)
+            layout {
+                if let card { CardName(tag: card) }
+                Text(detail).lineLimit(typeSize.isAccessibilitySize ? nil : lineLimit)
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(Text(verbatim: [name, detail, time].filter { !$0.isEmpty }.joined(separator: "，")))
+        .accessibilityLabel(Text(verbatim: [name, card?.spoken ?? "", detail, time].filter { !$0.isEmpty }.joined(separator: "，")))
     }
 }

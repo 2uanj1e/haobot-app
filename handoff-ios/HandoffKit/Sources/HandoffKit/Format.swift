@@ -19,6 +19,8 @@ public func phoneText(_ number: String) -> String {
     let prefixLength: Int
     if digits.first == "1" && digits.count == 11 {
         prefixLength = 3
+    } else if digits.count == 10 && (digits.hasPrefix("400") || digits.hasPrefix("800")) {
+        prefixLength = 3
     } else if digits.first == "0" {
         prefixLength = digits.hasPrefix("010") || digits.hasPrefix("02") ? 3 : 4
         guard (7...8).contains(digits.count - prefixLength) else { return number }

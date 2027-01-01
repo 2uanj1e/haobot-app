@@ -4,6 +4,8 @@ import Observation
 @MainActor @Observable public final class Live {
     public enum Link: Equatable, Sendable { case connecting, online, offline(since: Date) }
     public private(set) var link: Link = .connecting
+    /// The last attempt found a certificate that iOS doesn't accept.
+    public private(set) var certificateRejected = false
 
     private let api: API
     private let patience: Duration
@@ -71,6 +73,7 @@ import Observation
         streamTask?.cancel()
         debounceTask?.cancel()
         cancelRefreshes()
+        certificateRejected = false
         beginPatience()
         guard path.isAvailable else { return }
         debounceTask = Task { [weak self, debounce] in
@@ -109,6 +112,7 @@ import Observation
                             delay = 0
                             // The old transport can fail just before the path monitor reports the switch.
                             allowGrace = true
+                            certificateRejected = false
                             link = .online
                             refresh(nil)
                         case .changed(let topic):
@@ -118,6 +122,7 @@ import Observation
                 } catch {
                     guard !Task.isCancelled, let self else { return }
                     cancelRefreshes()
+                    certificateRejected = error as? APIError == .untrusted
                     if error as? APIError == .unpaired {
                         markOffline()
                         stop()

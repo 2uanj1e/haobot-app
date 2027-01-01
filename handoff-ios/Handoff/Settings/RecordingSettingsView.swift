@@ -31,14 +31,10 @@ struct RecordingSettingsView: View {
                         FieldRow(label: "录音保留几天", value: RecordingRetention.label(settings.keepDays))
                     }
                 } footer: {
-                    OfflineEditFooter(text: store.recordingUsage?.label)
+                    if let usage = store.recordingUsage { Text(verbatim: usage.label) }
                 }
             } else {
-                Section {
-                    MissingSetting(store: store)
-                } footer: {
-                    OfflineEditFooter()
-                }
+                Section { MissingSetting(store: store) }
             }
         }
         .listStyle(.insetGrouped)
@@ -47,6 +43,6 @@ struct RecordingSettingsView: View {
         .task(id: model.link) {
             if !model.isOffline { await store.loadRecordingUsage() }
         }
-        .modifier(PageFeedback())
+        .modifier(PageFeedback.settings)
     }
 }

@@ -161,3 +161,28 @@ private func call(_ fields: [String: Any]) throws -> CallRecord {
     #expect(Set(requests.dropFirst().compactMap { $0.url?.path }) == ["/api/app/calls", "/api/calls/callbacks"])
     #expect(library.calls.isEmpty)
 }
+
+@MainActor @Test func recordingFiles() async throws {
+    let server = StubServer()
+    let folder = try TestFolder()
+    defer { server.close(); folder.remove() }
+    let library = Library(api: server.api, folder: folder.url)
+    let call = try call(callFields(7, "completed"))
+    let time = DateFormatter()
+    time.locale = Locale(identifier: "en_US_POSIX")
+    time.dateFormat = "yyyyMMdd-HHmmss"
+    let suffix = time.string(from: call.startedAt) + ".wav"
+
+    let first = try #require(library.recordingFile(Data("一".utf8), of: call, name: "张师傅"))
+    #expect(first.lastPathComponent == "通话录音-张师傅-" + suffix)
+    #expect(try Data(contentsOf: first) == Data("一".utf8))
+    // A name cannot lead out of the folder, and only the last file stays.
+    let second = try #require(library.recordingFile(Data("二".utf8), of: call, name: "../../半/价:\n"))
+    #expect(second.lastPathComponent == "通话录音-....半价-" + suffix)
+    #expect(second.deletingLastPathComponent() == first.deletingLastPathComponent())
+    #expect(!FileManager.default.fileExists(atPath: first.path))
+    _ = Library(api: server.api, folder: folder.url) // The next launch.
+    #expect(!FileManager.default.fileExists(atPath: second.path))
+    library.erase()
+    #expect(library.recordingFile(Data(), of: call, name: "张师傅") == nil)
+}

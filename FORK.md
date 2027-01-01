@@ -110,6 +110,7 @@
 - 手机分段读取短信和通话的接口及测试在 `internal/agent/web/app_copy.go`、`internal/agent/web/app_copy_test.go`。
 - 文件证书的变更检查、热加载和握手测试在 `internal/agent/web/certreload.go`、`internal/agent/web/certreload_test.go`。
 - 可信代理配置和请求来源地址解析在 `internal/agent/web/clientip.go`，测试在 `internal/agent/web/clientip_test.go`。
+- 导出通话录音：录音栏右边的按钮打开系统分享页。下载、播放和导出共用 `handoff-ios/Handoff/Calls/RecordingPlayer.swift`，分享页在 `handoff-ios/Handoff/Shared/ShareSheet.swift`，文件由 `handoff-ios/HandoffKit/Sources/HandoffKit/Library.swift` 的 `recordingFile` 写出，留到下次导出、下次启动或移除手机时删除；测试是 `CallsTests.swift` 的 `recordingFiles` 和 `BehaviourWalk` 的 `test10ExportRecording`。
 
 ## 合并时留意
 

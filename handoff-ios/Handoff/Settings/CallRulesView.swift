@@ -188,8 +188,8 @@ struct CallRulesView: View {
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             : AnyLayout(HStackLayout(spacing: 12))
-        let number = phoneText(rule.number)
-        let name = model.names.name(rule.number, server: nil)
+        let number = rule.number.isEmpty ? "隐藏号码" : phoneText(rule.number)
+        let name = rule.number.isEmpty ? number : model.names.name(rule.number, server: nil)
         let details = [name == number ? "" : number, rule.note].filter { !$0.isEmpty }.joined(separator: " · ")
         return HStack(spacing: 12) {
             layout {

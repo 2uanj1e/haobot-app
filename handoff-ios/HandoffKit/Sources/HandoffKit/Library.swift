@@ -187,6 +187,7 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
         cards = status?.devices ?? []
         callbacks = storedCallbacks?.items.filter { $0.handledBy != "rule" } ?? []
         removeMMSFiles() // left by an app that ended with one open
+        removeSharedRecording()
     }
 
     public func sync(_ topic: Topic?) async throws {
@@ -329,6 +330,25 @@ extension Library {
     }
 
     public func removeMMSFiles() { try? Self.removeFolder(openedMMS.url) }
+
+    private var sharedRecording: CacheFolder { CacheFolder(url: folder.url.appending(path: "Shared")) }
+
+    /// A call's recording as a file for the share sheet. It stays until the next one
+    /// or the next launch: whoever gets it may still read it after the sheet has closed.
+    public func recordingFile(_ data: Data, of call: CallRecord, name: String) -> URL? {
+        guard !erased else { return nil }
+        removeSharedRecording()
+        let unsafe = CharacterSet(charactersIn: "/\\:").union(.controlCharacters)
+        let title = name.components(separatedBy: unsafe).joined().prefix(40)
+        let time = DateFormatter()
+        time.locale = Locale(identifier: "en_US_POSIX")
+        time.dateFormat = "yyyyMMdd-HHmmss"
+        let file = "通话录音-\(title)-\(time.string(from: call.startedAt)).wav"
+        guard sharedRecording.write(data, named: file) else { return nil }
+        return sharedRecording.url.appendingPathComponent(file)
+    }
+
+    private func removeSharedRecording() { try? Self.removeFolder(sharedRecording.url) }
 
     public func mmsImage(_ part: MMSPart, in message: Message) async -> CGImage? {
         guard part.isImage, let name = cacheName(part, in: message) else { return nil }

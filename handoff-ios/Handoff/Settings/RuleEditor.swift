@@ -87,7 +87,7 @@ struct RuleEditor: View {
                         .focused($editsNumber)
                         .accessibilityIdentifier("rule.number")
                 }
-                Toggle("对方没显示号码", isOn: $hidden)
+                Toggle("隐藏号码的来电", isOn: $hidden)
             }
             .disabled(model.isOffline || saving)
             Section {

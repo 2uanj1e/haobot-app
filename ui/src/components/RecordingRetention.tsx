@@ -36,16 +36,16 @@ export function RecordingRetention({ days, onChange }: { days: number; onChange:
   const { data } = useQuery({ queryKey: recordingQuery, queryFn: () => api.get<Usage>("/api/settings/recordings"), retry: false });
   const [finite, setFinite] = useState(days > 0 ? days : 90);
   const keep = days === forever;
-  const usage = data ? `录音共 ${data.count} 个，占用 ${size(data.bytes)}。` : "";
+  const usage = data ? `现在有 ${data.count} 个录音，占 ${size(data.bytes)}。` : "";
   return (
-    <Field label="录音保留天数" htmlFor="recording-days" hint={usage + (keep ? "录音不会自动删除。" : "超过天数的录音自动删除，通话文字记录保留。")}>
+    <Field label="录音保留天数" htmlFor="recording-days" hint={usage + (keep ? "" : "到期自动删除，找不回来；文字记录会留着。")}>
       <div className="flex flex-wrap items-center gap-3">
         <Input id="recording-days" className="min-w-24 flex-1" type="number" min={1} max={3650}
           disabled={keep} value={keep ? "" : days || ""}
           onChange={(e) => onChange(Math.max(0, Number(e.target.value) || 0))} />
         <div className="flex items-center gap-2 text-sm">
-          永久保留
-          <Switch label="永久保留" checked={keep} onChange={(on) => {
+          一直留着
+          <Switch label="一直留着" checked={keep} onChange={(on) => {
             if (on && days > 0) setFinite(days);
             onChange(on ? forever : finite);
           }} />

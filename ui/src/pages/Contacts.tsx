@@ -1,13 +1,14 @@
 import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { BookOpen, BookUser, Download, MessageSquare, Pencil, Phone, Plus, RotateCcw, Search, Trash2, Upload, X } from "lucide-react";
+import { BookUser, MessageSquare, Pencil, Phone, Plus, RotateCcw, Search, Trash2, UserPlus, X } from "lucide-react";
 import { api, type Contact, type ImportResult, type YellowOrg, type YellowPages } from "../lib/api";
 import { useStatus } from "../lib/hooks";
 import { knownDevices, sendState } from "../lib/devices";
-import { Badge, Button, Card, CardBody, ConfirmModal, Empty, IconButton, Input, Modal, PeerAvatar, Segmented, Spinner, Switch, useToast } from "../components/ui";
+import { Button, Card, ConfirmModal, Empty, IconButton, Input, Modal, PeerAvatar, Segmented, Spinner, Switch, useToast } from "../components/ui";
 import { ContactModal, type ContactDraft } from "../components/ContactModal";
 import { OrgModal } from "../components/OrgModal";
+import { MoreMenu } from "../components/Popover";
 
 type Tab = "mine" | "yellow";
 
@@ -22,50 +23,39 @@ export function Contacts() {
   const categories = useMemo(() => [...new Set(yellow.data?.orgs.map((o) => o.category))], [yellow.data]);
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">通讯录</h1>
-          <p className="mt-0.5 text-sm text-muted">短信和来电会显示联系人的名字；不在通讯录里的号码会去内置黄页里查</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button icon={Upload} onClick={() => picker.current?.click()}>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+        <h1 className="mr-auto text-[28px] font-semibold tracking-tight">通讯录</h1>
+        <div className="flex">
+          <Button variant="ghost" className="px-3" onClick={() => picker.current?.click()}>
             导入
           </Button>
           {/* The server answers with a file to save, so the page stays. */}
-          <Button icon={Download} onClick={() => (window.location.href = tab === "mine" ? "/api/contacts/export" : "/api/yellowpages/export")}>
+          <Button variant="ghost" className="px-3" onClick={() => (window.location.href = tab === "mine" ? "/api/contacts/export" : "/api/yellowpages/export")}>
             导出
           </Button>
-          {tab === "mine" ? (
-            <Button variant="primary" icon={Plus} onClick={() => setEditing({ name: "", number: "", note: "" })}>
-              新建联系人
-            </Button>
-          ) : (
-            <Button variant="primary" icon={Plus} onClick={() => setEditingOrg({ name: "", category: "", numbers: [] })}>
-              新建机构
-            </Button>
-          )}
+        </div>
+        <Button variant="primary" icon={Plus} onClick={() => (tab === "mine" ? setEditing({ name: "", number: "", note: "" }) : setEditingOrg({ name: "", category: "", numbers: [] }))}>
+          {tab === "mine" ? "联系人" : "机构"}
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <Segmented
+          label="通讯录"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: "mine", label: "我的" },
+            { value: "yellow", label: "黄页" },
+          ]}
+        />
+        <div className="relative min-w-48 flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-subtle" />
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索" aria-label={tab === "mine" ? "搜索名字、号码或备注" : "搜索机构、分类或号码"} className="h-9! pl-9" />
+          {q && <IconButton icon={X} label="清除" onClick={() => setQ("")} className="absolute top-0 right-0" />}
         </div>
       </div>
-      <Card className="min-h-96">
-        <div className="flex flex-wrap items-center gap-3 border-b border-line px-4 py-3">
-          <Segmented
-            size="sm"
-            value={tab}
-            onChange={setTab}
-            options={[
-              { value: "mine", label: "我的联系人", icon: BookUser },
-              { value: "yellow", label: "黄页", icon: BookOpen },
-            ]}
-          />
-          <div className="relative min-w-48 flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-subtle" />
-            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={tab === "mine" ? "搜索名字、号码或备注" : "搜索机构、分类或号码"} className="pl-9" />
-            {q && <IconButton icon={X} label="清除" onClick={() => setQ("")} className="absolute top-1/2 right-1 -translate-y-1/2" />}
-          </div>
-        </div>
-        <CardBody className="pt-2">{tab === "mine" ? <MyContacts q={q} onEdit={setEditing} /> : <Yellow q={q} pages={yellow} onSave={setEditing} onEdit={setEditingOrg} />}</CardBody>
-      </Card>
+      {tab === "mine" ? <MyContacts q={q} onEdit={setEditing} /> : <Yellow q={q} pages={yellow} onSave={setEditing} onEdit={setEditingOrg} />}
       {editing && <ContactModal initial={editing} onClose={() => setEditing(null)} />}
       {editingOrg && <OrgModal initial={editingOrg} categories={categories} onClose={() => setEditingOrg(null)} />}
       {importing !== null && <ImportModal kind={tab} text={importing} onClose={() => setImporting(null)} />}
@@ -110,37 +100,45 @@ function MyContacts({ q, onEdit }: { q: string; onEdit: (c: ContactDraft) => voi
   if (list.isPending) return <Spinner />;
   if (!list.data?.items.length)
     return (
-      <Empty icon={BookUser} title="通讯录还是空的">
-        点右上角新建联系人，或在短信、通话记录里把号码加入通讯录。
+      <Empty icon={BookUser} title="还没有联系人">
+        存了名字，来电和短信就会显示是谁
       </Empty>
     );
   if (!items.length) return <Empty icon={Search} title="没有找到联系人" />;
   return (
-    <div className="-mx-2">
-      {items.map((c) => (
-        <div key={c.id} className="group flex items-center gap-3 rounded-2xl px-3 py-2.5 transition hover:bg-panel-2">
-          {c.avatar ? <PeerAvatar src={c.avatar} /> : <div className="bg-gradient-accent flex size-10 shrink-0 items-center justify-center rounded-2xl text-[15px] font-semibold text-white">{[...c.name][0]}</div>}
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-medium">{c.name}</p>
-            <p className="truncate text-xs text-muted">
-              <span className="font-mono">{c.number}</span>
-              {c.note && <span className="text-subtle"> · {c.note}</span>}
-            </p>
-          </div>
-          <div className="flex items-center gap-0.5 opacity-70 transition group-hover:opacity-100">
-            <IconButton icon={Phone} label="打电话" onClick={() => actions.call(c.number)} />
-            {actions.message && <IconButton icon={MessageSquare} label="发短信" onClick={() => actions.message!(c.number)} />}
-            <IconButton icon={Pencil} label="编辑" onClick={() => onEdit(c)} />
-            <IconButton icon={Trash2} label="删除" onClick={() => setConfirm(c)} className="hover:text-bad" />
-          </div>
-        </div>
-      ))}
+    <>
+      <Card>
+        <ul>
+          {items.map((c) => (
+            <li key={c.id} className="group flex items-center gap-3 pl-4">
+              {c.avatar ? <PeerAvatar src={c.avatar} /> : <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-line text-base font-medium text-muted">{[...c.name][0]}</span>}
+              <div className="flex min-w-0 flex-1 items-center gap-1 border-line py-2.5 pr-2 group-not-last:border-b">
+                <div className="min-w-0 flex-1">
+                  <p className="flex items-baseline gap-2">
+                    <span className="truncate text-[15px] font-medium">{c.name}</span>
+                    {c.note && <span className="truncate text-[13px] text-subtle">{c.note}</span>}
+                  </p>
+                  <p className="truncate text-[13px] text-muted tabular-nums">{c.number}</p>
+                </div>
+                {actions.message && <IconButton icon={MessageSquare} label="发短信" onClick={() => actions.message!(c.number)} accent />}
+                <IconButton icon={Phone} label="打电话" onClick={() => actions.call(c.number)} accent />
+                <MoreMenu
+                  items={[
+                    { icon: Pencil, label: "编辑", run: () => onEdit(c) },
+                    { icon: Trash2, label: "删除", danger: true, run: () => setConfirm(c) },
+                  ]}
+                />
+              </div>
+            </li>
+          ))}
+        </ul>
+      </Card>
       <ConfirmModal
         open={!!confirm}
         onClose={() => setConfirm(null)}
         danger
         title={`删除联系人「${confirm?.name}」？`}
-        description="短信和通话记录不会删除，只是不再显示这个名字。"
+        description="短信和通话记录还在，只是不再显示这个名字。"
         confirmLabel="删除"
         onConfirm={async () => {
           try {
@@ -152,7 +150,7 @@ function MyContacts({ q, onEdit }: { q: string; onEdit: (c: ContactDraft) => voi
           setConfirm(null);
         }}
       />
-    </div>
+    </>
   );
 }
 
@@ -187,57 +185,66 @@ function Yellow({ q, pages, onSave, onEdit }: { q: string; pages: UseQueryResult
       {groups.length === 0 && <Empty icon={Search} title="黄页里没有找到" />}
       {groups.map(([category, orgs]) => (
         <section key={category}>
-          <h3 className="mb-1 px-1 text-xs font-medium text-subtle">
-            {category} · {orgs.length}
-          </h3>
-          <div className="-mx-2">
-            {orgs.map((o) => (
-              <div key={o.builtin ?? `own-${o.id}`} className="group flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-2xl px-3 py-2 transition hover:bg-panel-2">
-                <span className="flex min-w-36 flex-1 items-center gap-3">
-                  {o.logo ? <PeerAvatar src={o.logo} size="sm" /> : <span className="size-8 shrink-0 rounded-xl bg-panel-2 ring-1 ring-line" />}
-                  <span className="truncate text-sm font-medium">{o.name}</span>
-                  {o.edited && <Badge>已修改</Badge>}
-                  {!o.builtin && <Badge tone="info">自建</Badge>}
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {o.numbers.map((n) => (
-                    <span key={n.number} className="group/n inline-flex items-center rounded-lg bg-panel-2 text-xs ring-1 ring-line">
-                      <button type="button" title="打电话" onClick={() => actions.call(n.number)} className="px-2 py-1 font-mono hover:text-accent">
-                        {n.number}
-                        {n.label && <span className="ml-1 font-sans text-subtle">{n.label}</span>}
-                      </button>
-                      <button type="button" title="加入我的联系人，可以改名字" onClick={() => onSave({ name: n.label ? `${o.name} ${n.label}` : o.name, number: n.number, note: "", avatar: o.logo })} className="border-l border-line px-1.5 py-1 text-subtle hover:text-accent">
-                        <Plus className="size-3" />
-                      </button>
+          <h3 className="mb-2 text-[13px] font-medium text-muted">{category}</h3>
+          <Card>
+            <ul>
+              {orgs.map((o) => (
+                <li key={o.builtin ?? `own-${o.id}`} className="group flex items-center gap-3 pl-4">
+                  {o.logo ? <PeerAvatar src={o.logo} size="sm" /> : <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-line text-[13px] font-medium text-muted">{[...o.name][0]}</span>}
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 border-line py-2 pr-2 group-not-last:border-b">
+                    <span className="flex min-w-32 flex-1 items-baseline gap-2">
+                      <span className="truncate text-[15px]">{o.name}</span>
+                      {(o.edited || !o.builtin) && <span className="shrink-0 text-xs text-subtle">{o.builtin ? "改过" : "自己加的"}</span>}
                     </span>
-                  ))}
-                </div>
-                <div className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
-                  <IconButton icon={Pencil} label="编辑" onClick={() => onEdit(o)} />
-                  {o.edited && <IconButton icon={RotateCcw} label="恢复内置" onClick={() => setConfirm({ org: o, restore: true })} />}
-                  <IconButton icon={Trash2} label="删除" onClick={() => setConfirm({ org: o, restore: false })} className="hover:text-bad" />
-                </div>
-              </div>
-            ))}
-          </div>
+                    <span className="flex flex-wrap justify-end gap-x-3">
+                      {o.numbers.map((n) => (
+                        <span key={n.number} className="group/n inline-flex items-center text-[13px] tabular-nums">
+                          <button type="button" title="打电话" onClick={() => actions.call(n.number)} className="py-1 text-accent hover:underline">
+                            {n.number}
+                          </button>
+                          {n.label && <span className="ml-1 text-subtle">{n.label}</span>}
+                          <button
+                            type="button"
+                            title="存成我的联系人"
+                            aria-label={`把 ${n.number} 存成我的联系人`}
+                            onClick={() => onSave({ name: n.label ? `${o.name} ${n.label}` : o.name, number: n.number, note: "", avatar: o.logo })}
+                            className="p-1.5 text-subtle transition group-hover/n:opacity-100 hover:text-accent focus-visible:opacity-100 hoverable:opacity-0"
+                          >
+                            <UserPlus className="size-3.5" />
+                          </button>
+                        </span>
+                      ))}
+                    </span>
+                    <MoreMenu
+                      items={[
+                        { icon: Pencil, label: "编辑", run: () => onEdit(o) },
+                        ...(o.edited ? [{ icon: RotateCcw, label: "恢复内置", run: () => setConfirm({ org: o, restore: true }) }] : []),
+                        { icon: Trash2, label: "删除", danger: true, run: () => setConfirm({ org: o, restore: false }) },
+                      ]}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </Card>
         </section>
       ))}
       {pages.data && (
-        <p className="px-1 text-[11px] text-subtle">
+        <p className="text-xs text-subtle">
           {hidden > 0 && (
             <>
-              已删除 {hidden} 个内置机构，
-              <button type="button" className="underline hover:text-muted" onClick={() => run(api.post("/api/yellowpages/unhide"), "已恢复")}>
+              删掉了 {hidden} 个内置机构，
+              <button type="button" className="text-accent hover:underline" onClick={() => run(api.post("/api/yellowpages/unhide"), "已恢复")}>
                 全部恢复
               </button>
               。{" "}
             </>
           )}
-          黄页数据来自{" "}
-          <a href={pages.data.source.split("@")[0]} target="_blank" rel="noreferrer" className="underline hover:text-muted">
+          数据来自{" "}
+          <a href={pages.data.source.split("@")[0]} target="_blank" rel="noreferrer" className="hover:underline">
             metowolf/vCards
           </a>
-          （MIT 许可），随号小助版本更新；你的修改单独保存，不会被更新覆盖。
+          （MIT 许可）
         </p>
       )}
       <ConfirmModal
@@ -297,8 +304,8 @@ function ImportModal({ kind, text, onClose }: { kind: Tab; text: string; onClose
       title={kind === "mine" ? "导入联系人" : "导入黄页"}
       description={
         kind === "mine"
-          ? "支持 iPhone、安卓和 Google 通讯录导出的 vCard（.vcf）文件。一个人有多个号码时，会按号码分成多个联系人。"
-          : "导入号小助导出的黄页文件：文件里的机构会改成文件里的样子，文件里没有的机构保持不变。"
+          ? "一个人有几个号码，就存成几个联系人。"
+          : "同名机构会改成文件里的样子，其他的不动。"
       }
       footer={
         <>
@@ -311,8 +318,13 @@ function ImportModal({ kind, text, onClose }: { kind: Tab; text: string; onClose
         </>
       }
     >
-      <p className="text-sm">{count ? `文件里有 ${count} 个${kind === "mine" ? "联系人" : "机构"}。` : kind === "mine" ? "文件里没有找到联系人，请选择 .vcf 文件。" : "这不是号小助导出的黄页文件。"}</p>
-      {kind === "mine" && count > 0 && <Switch checked={overwrite} onChange={setOverwrite} label="号码已在通讯录里时，用文件里的名字、备注和头像覆盖" />}
+      <p className="text-sm">{count ? `文件里有 ${count} 个${kind === "mine" ? "联系人" : "机构"}。` : kind === "mine" ? "文件里没有联系人。请选 iPhone、安卓或 Google 通讯录导出的 .vcf 文件。" : "这不是号小助导出的黄页文件。"}</p>
+      {kind === "mine" && count > 0 && (
+        <div className="flex items-center justify-between gap-4 text-sm">
+          已有的号码，用文件里的名字、备注和头像覆盖
+          <Switch checked={overwrite} onChange={setOverwrite} label="已有的号码，用文件里的名字、备注和头像覆盖" />
+        </div>
+      )}
       {error && <p className="text-sm text-bad">{error}</p>}
     </Modal>
   );

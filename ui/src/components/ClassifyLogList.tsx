@@ -1,11 +1,11 @@
+import clsx from "clsx";
 import { useMemo, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { ScrollText } from "lucide-react";
 import { api, type ClassifyLog, type Page } from "../lib/api";
 import { shortTime } from "../lib/format";
 import { Button, Empty, Modal, Segmented, Spinner } from "./ui";
-import { CategoryChip } from "./MessageParts";
-import { ClassifyLogDetail, SourceBadge } from "./ClassifyLog";
+import { ClassifyLogDetail, sourceText } from "./ClassifyLog";
 
 type Filter = "all" | "llm" | "manual" | "failed";
 
@@ -35,6 +35,7 @@ export function ClassifyLogList() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Segmented
           size="sm"
+          label="哪些记录"
           value={filter}
           onChange={setFilter}
           options={[
@@ -44,31 +45,31 @@ export function ClassifyLogList() {
             { value: "failed", label: "失败" },
           ]}
         />
-        <span className="text-[11px] text-subtle">共 {total} 条</span>
+        <span className="text-[13px] text-muted tabular-nums">{total} 条</span>
       </div>
       <div>
         {list.isPending ? (
           <Spinner />
         ) : items.length === 0 ? (
-          <Empty icon={ScrollText} title="还没有记录">
-            新短信分类后，这里会显示发给大模型的内容和它的回复。
-          </Empty>
+          <Empty icon={ScrollText} title="还没有记录" />
         ) : (
-          <div className="scroll-thin -mx-2 max-h-[28rem] overflow-y-auto">
-            {items.map((l) => (
-              <button key={l.id} type="button" onClick={() => setOpen(l)} className="flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left transition hover:bg-panel-2">
-                <span className="w-14 shrink-0 text-[11px] text-subtle tabular-nums">{shortTime(l.at)}</span>
-                <SourceBadge l={l} />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-[13px]">
-                    <span className="font-medium">{l.sender || `#${l.messageId}`}</span>
-                    <span className="text-muted"> {l.body ? l.body.replace(/\s+/g, " ") : "（短信已删除）"}</span>
-                  </p>
-                  <p className="truncate text-[11px] text-subtle">{l.error || l.rule || (l.model ? `${l.model} · ${l.latencyMs} ms · 置信度 ${Math.round(l.confidence * 100)}%` : "")}</p>
-                </div>
-                {l.category && <CategoryChip name={l.category} className="hidden shrink-0 sm:inline-flex" />}
-              </button>
-            ))}
+          <div className="scroll-thin max-h-[28rem] overflow-y-auto">
+            <ul className="divide-y divide-line">
+              {items.map((l) => (
+                <li key={l.id}>
+                  <button type="button" onClick={() => setOpen(l)} className="flex w-full items-baseline gap-3 py-2 text-left text-[13px] hover:text-accent">
+                    <span className="w-14 shrink-0 text-subtle tabular-nums">{shortTime(l.at)}</span>
+                    <span className="min-w-0 flex-1 truncate">
+                      <span className="font-medium">{l.sender || `#${l.messageId}`}</span>
+                      <span className="text-muted"> {l.body ? l.body.replace(/\s+/g, " ") : "（短信已删除）"}</span>
+                    </span>
+                    <span className={clsx("shrink-0", l.error && "text-bad")} title={l.error || l.rule || sourceText(l)}>
+                      {l.error ? "没分成" : l.category}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
             {list.hasNextPage && (
               <div className="pt-2 text-center">
                 <Button size="sm" variant="ghost" loading={list.isFetchingNextPage} onClick={() => list.fetchNextPage()}>
@@ -87,7 +88,7 @@ export function ClassifyLogList() {
           title="分类记录"
           description={open.body ? `${open.sender}：${open.body}` : "对应的短信已删除"}
           footer={
-            <Button variant="primary" onClick={() => setOpen(null)} data-autofocus>
+            <Button onClick={() => setOpen(null)} data-autofocus>
               关闭
             </Button>
           }

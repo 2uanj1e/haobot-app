@@ -434,7 +434,7 @@ func fallbackSummary(lines []service.TranscriptLine, why string) Summary {
 // maxFallbackBrief caps the caller's words quoted in a fallback note.
 const maxFallbackBrief = 120
 
-var errNoKey = fmt.Errorf("还没有 API Key：在这里填写，或在“智能分类”里配置")
+var errNoKey = fmt.Errorf("还没有 API Key：在这里填写，或在“短信分类”里配置")
 
 // Test checks the realtime endpoint with cfg's key, or the classifier's, for
 // calls of rates.

@@ -86,6 +86,24 @@ export function generation(tech: string): string {
   return tech || "—";
 }
 
+const operators: [RegExp, string][] = [
+  [/CHINA MOBILE|CMCC/i, "中国移动"],
+  [/UNICOM/i, "中国联通"],
+  [/CHINA TELECOM|CHN-CT/i, "中国电信"],
+  [/BROADNET|CHN-CBN/i, "中国广电"],
+];
+
+// operatorName is a network's name as its customers know it.
+export function operatorName(raw: string): string {
+  return operators.find(([re]) => re.test(raw))?.[1] ?? raw;
+}
+
+// phoneNumber spaces a mainland mobile number the way it is read aloud.
+export function phoneNumber(raw: string): string {
+  const m = raw.match(/^(?:\+?86)?(1\d{2})(\d{4})(\d{4})$/);
+  return m ? `${m[1]} ${m[2]} ${m[3]}` : raw;
+}
+
 export function bytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;

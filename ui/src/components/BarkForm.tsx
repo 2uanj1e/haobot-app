@@ -1,9 +1,8 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Play, Save, Send } from "lucide-react";
 import { api, putBark, testBark, type BarkConfig, type BarkSettings, type NotifySettings } from "../lib/api";
-import { EnableRow, Result, SecretInput } from "./NotifySettings";
-import { Button, CopyButton, Field, Input, Select, Switch } from "./ui";
+import { EnableRow, SecretInput } from "./NotifySettings";
+import { Button, CopyButton, Field, Input, Outcome, Select, SwitchRow } from "./ui";
 
 const soundFields = [
   { field: "callSound", label: "来电铃声" },
@@ -64,12 +63,12 @@ export function BarkForm({ data }: { data: BarkSettings }) {
         setKey(null);
         setSecret(null);
         setGenerated(false);
-        setResult({ ok: true, text: "Bark 设置已保存" });
+        setResult({ ok: true, text: "已保存" });
       } else {
         const preview = what === "test" ? undefined : { sound: form[what], call: what === "callSound" };
-        const { latencyMs } = await testBark(preview);
+        await testBark(preview);
         const message = preview ? `铃声试听（${preview.sound || "Bark 默认"}）` : "测试消息";
-        setResult({ ok: true, text: `${message}已发送，耗时 ${latencyMs} ms，请在 Bark App 里查看` });
+        setResult({ ok: true, text: `${message}发出去了，去手机上看看` });
       }
     } catch (e) {
       setResult({ ok: false, text: (e as Error).message });
@@ -81,17 +80,17 @@ export function BarkForm({ data }: { data: BarkSettings }) {
   return (
     <fieldset disabled={busy !== null} className="min-w-0 space-y-4">
       <EnableRow checked={enabled} onChange={(v) => edit({ enabled: v })}
-        warn={enabled && !hasSecret ? "没有填加密密钥，短信内容会以明文经过 Bark 的服务器" : !enabled && hasKey} />
+        warn={enabled && !hasSecret ? "没填加密密钥，短信会以明文经过 Bark 的服务器" : !enabled && hasKey} />
       <div className="grid gap-4 lg:grid-cols-2">
         <Field label="设备码">
           <SecretInput value={key} onChange={(v) => { setKey(v); setResult(null); }} stored={data.hasKey}
-            hint={data.keyHint ? `已保存 · ${data.keyHint}` : "已保存"} placeholder="从 Bark App 首页复制，整条推送地址粘进来也行" removable />
+            hint={data.keyHint ? data.keyHint : "已保存"} placeholder="从 Bark 首页复制，整条地址也行" removable />
         </Field>
-        <Field label="推送加密密钥（建议填）" hint="在 Bark App 的「推送加密」里选 AES128、CBC、pkcs7，Key 填同一串，IV 任填 16 位">
+        <Field label="加密密钥" hint="在 Bark 的“推送加密”里选 AES128、CBC、pkcs7，Key 填同一串，IV 随便填 16 位">
           <div className="flex gap-2">
             <div className="min-w-0 flex-1">
               <SecretInput value={secret} onChange={editSecret} stored={data.hasSecret}
-                hint="已保存" placeholder="推送加密密钥" removable visible={generated} />
+                hint="••••••••" placeholder="16 位" removable visible={generated} />
             </div>
             <Button onClick={() => editSecret(generateSecret(), true)}>生成一个</Button>
           </div>
@@ -101,23 +100,17 @@ export function BarkForm({ data }: { data: BarkSettings }) {
                 <code className="min-w-0 max-w-full font-mono text-sm break-all select-all">{secret}</code>
                 <CopyButton text={secret} />
               </div>
-              <p className="text-xs text-muted">保存后不再显示，请先复制到 Bark App 的「推送加密」里</p>
+              <p className="text-xs text-muted">保存后不再显示，先复制到 Bark 里</p>
             </div>
           )}
         </Field>
       </div>
-      <div className="flex items-center justify-between gap-3 rounded-xl bg-panel-2 px-3 py-2.5 ring-1 ring-line">
-        <div>
-          <div className="text-sm font-medium">点通知打开手机 App</div>
-          <div className="text-[11px] text-muted">手机装好『号码托管』以后再开</div>
-        </div>
-        <Switch checked={openApp} onChange={(v) => edit({ openApp: v })} label="点通知打开手机 App" />
-      </div>
+      <SwitchRow label="点通知打开手机 App" hint="装好“号码托管”以后再开" checked={openApp} onChange={(v) => edit({ openApp: v })} />
       <div className="grid gap-4 lg:grid-cols-2">
-        <Field label="点通知时打开" hint="填这个管理页的外网地址。留空则点通知只打开 Bark" htmlFor="bark-link">
+        <Field label="点通知时打开" hint="这个网页的外网地址，留空就只打开 Bark" htmlFor="bark-link">
           <Input id="bark-link" disabled={openApp} value={link} onChange={(e) => edit({ link: e.target.value })} placeholder="https://你的域名:端口" className="font-mono" />
         </Field>
-        <Field label="服务器" hint="自己搭了 Bark 服务器才需要改" htmlFor="bark-server">
+        <Field label="服务器" hint="自己搭了 Bark 服务器才改" htmlFor="bark-server">
           <Input id="bark-server" value={server} onChange={(e) => edit({ server: e.target.value })} placeholder="https://api.day.app" className="font-mono" />
         </Field>
       </div>
@@ -130,7 +123,7 @@ export function BarkForm({ data }: { data: BarkSettings }) {
                   {field === "smsSound" && <option value="">Bark 默认</option>}
                   {data.sounds.map((sound) => <option key={sound} value={sound}>{sound}</option>)}
                 </Select>
-                <Button icon={Play} aria-label={`试听${label}`} loading={busy === field} disabled={!canPreview} onClick={() => run(field)}>
+                <Button aria-label={`试听${label}`} loading={busy === field} disabled={!canPreview} onClick={() => run(field)}>
                   试听
                 </Button>
               </div>
@@ -138,15 +131,15 @@ export function BarkForm({ data }: { data: BarkSettings }) {
           ))}
         </div>
         <p className="text-xs text-muted">
-          {canPreview ? "试听会向已保存的设备发送推送，来电试听会连续响铃。" : "请先保存设备码和推送设置，再试听铃声。"}
+          {canPreview ? "试听会真的推到手机上，来电铃声会连续响" : "保存之后才能试听"}
         </p>
       </div>
-      <Result result={result} />
+      <Outcome result={result} />
       <div className="flex flex-wrap justify-end gap-2">
-        <Button icon={Send} loading={busy === "test"} disabled={dirty || !data.hasKey} title={dirty ? "请先保存修改再发送测试" : undefined} onClick={() => run("test")}>
-          发送测试
+        <Button variant="ghost" loading={busy === "test"} disabled={dirty || !data.hasKey} title={dirty ? "先保存" : undefined} onClick={() => run("test")}>
+          发一条试试
         </Button>
-        <Button variant="primary" icon={Save} loading={busy === "save"} disabled={!dirty} onClick={() => run("save")}>
+        <Button variant="primary" loading={busy === "save"} disabled={!dirty} onClick={() => run("save")}>
           保存
         </Button>
       </div>

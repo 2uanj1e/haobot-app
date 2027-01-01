@@ -78,6 +78,8 @@
 | `internal/agent/web/dist/assets/index-*.js` | 重建通话控制与语音连接脚本。 | 第 3 阶段独立审查修复 |
 | `internal/agent/web/server.go` | 仅为通话声音路由记录鉴权、通话标识和升级失败的原因。 | 第 3 阶段真机声音修复 1 |
 | `internal/agent/web/api_calls.go` | 声音连接沿用原归属校验，记录连接和首个上行包，向支持的手机返回拒绝原因。 | 第 3 阶段真机声音修复 1 |
+| `ui/src/index.css`、`ui/src/components/*`、`ui/src/pages/*`、`ui/src/lib/categories.ts`、`devices.ts`、`format.ts`、`ui/public/favicon.svg`、`internal/agent/web/dist/*` | 网页界面整体重做：纯色、少说明、正常状态不贴标签，选择做成直接点的格子和分段，SIM 卡画成卡的样子。这些文件和上游差别很大，合并时以本分支的界面为准，再把上游新加的功能补进来。 | 界面重做 |
+| `internal/agent/assistant/agent.go`、`internal/agent/web/api_assistant.go` | 缺 API Key 的提示改指「短信分类」，跟设置页的新名字一致。 | 界面重做 |
 
 合并上游时，在 `handoff` 分支运行 `git fetch upstream && git merge upstream/main`。预计上表所列的接缝文件会发生冲突。
 

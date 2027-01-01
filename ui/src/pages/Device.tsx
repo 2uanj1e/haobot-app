@@ -2,28 +2,28 @@ import { useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import clsx from "clsx";
 import { useQueryClient } from "@tanstack/react-query";
-import { Activity, AlertTriangle, Antenna, Cpu, CreditCard, Inbox, KeyRound, Loader2, Lock, Pencil, PhoneForwarded, Plane, Power, RefreshCw, RotateCcw, SignalHigh, Terminal, Trash2, Unlock, Usb, Wifi, Wrench, type LucideIcon } from "lucide-react";
+import { Loader2, Pencil, Usb } from "lucide-react";
 import { api, type DeviceStatus } from "../lib/api";
-import { deviceColor, deviceHealth } from "../lib/devices";
+import { cardMark } from "../lib/devices";
 import { useStatus } from "../lib/hooks";
-import { ago, generation, radioLabel, signal, simLabel } from "../lib/format";
+import { ago, generation, operatorName, phoneNumber, radioLabel, signal, simLabel, type Tone } from "../lib/format";
 import { usePrefs } from "../lib/prefs";
-import { Alert, Badge, Button, Card, CardBody, CardHeader, ConfirmModal, Dot, Empty, IconButton, Input, KV, ProBadge, Select, Spinner, Switch, useToast } from "../components/ui";
-import { SignalBars } from "../components/Visuals";
+import { Alert, Button, Card, CardBody, CardHeader, ConfirmModal, Dot, Empty, IconButton, Input, KV, Segmented, Spinner, Switch, toneText, useToast } from "../components/ui";
+import { Meter, Scale, SignalBars } from "../components/Visuals";
 import { SimDialogs, type SimDialog } from "../components/SimDialogs";
 import { HealthCard } from "../components/HealthCard";
 import { ForwardingCard } from "../components/ForwardingCard";
 import { VoiceLineCard } from "../components/VoiceLineCard";
-import { DeviceAvatar, DeviceIdentity } from "../components/DeviceIdentity";
-import { AutoUnlock, PinProtectionNote } from "../components/AutoUnlock";
+import { CardDot, HealthText } from "../components/DeviceIdentity";
+import { AutoUnlock, PinFlagsNote } from "../components/AutoUnlock";
 
 type DeviceTab = "status" | "sim" | "calls" | "maintain";
 
-const deviceTabs: { id: DeviceTab; label: string; icon: LucideIcon }[] = [
-  { id: "status", label: "状态", icon: Activity },
-  { id: "sim", label: "SIM 卡", icon: CreditCard },
-  { id: "calls", label: "通话", icon: PhoneForwarded },
-  { id: "maintain", label: "维护", icon: Wrench },
+const deviceTabs: { id: DeviceTab; label: string }[] = [
+  { id: "status", label: "状态" },
+  { id: "sim", label: "SIM 卡" },
+  { id: "calls", label: "通话" },
+  { id: "maintain", label: "维护" },
 ];
 
 export function Device() {
@@ -46,55 +46,38 @@ export function Device() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">设备</h1>
-          <p className="mt-0.5 text-sm text-muted">{devices.length > 1 ? `共 ${devices.length} 台，选择一台查看和设置，插入新模组会自动识别` : "插入新模组会自动识别"}</p>
-        </div>
-        {d && <RefreshButton d={d} />}
-      </div>
+      <h1 className="text-[28px] font-semibold tracking-tight">设备</h1>
       {!d ? (
-        <>
-          {pending.length > 0 && (
-            <Alert tone="info" icon={Loader2} title="正在连接新发现的模组">
-              {pending.map((x) => x.endpoint).join("、")}
-            </Alert>
-          )}
-          <Card>
-            <Empty icon={Usb} title="还没有找到模组">
-              用 USB 连接模组后会自动出现在这里。macOS 通过 libusb 直接访问，Linux 使用内核驱动生成的 /dev/ttyUSB*。
-            </Empty>
-          </Card>
-        </>
+        <Card>
+          <Empty icon={Usb} title={pending.length > 0 ? "正在连接新模组…" : "还没有找到模组"}>
+            {pending.length > 0 ? <span className="font-mono text-xs">{pending.map((x) => x.endpoint).join("、")}</span> : "用 USB 插上模组，几秒后会出现在这里"}
+          </Empty>
+        </Card>
       ) : (
-        <div className={clsx("grid gap-5", multi && "lg:grid-cols-[248px_minmax(0,1fr)] lg:items-start")}>
-          {multi && <DeviceRail devices={devices} pending={pending} selected={d.id} onSelect={(id) => select(id)} />}
-          <div key={d.id} className="animate-in min-w-0 space-y-5">
+        <>
+          {multi && <DevicePicker devices={devices} pending={pending} selected={d.id} onSelect={(id) => select(id)} />}
+          <div key={d.id} className="min-w-0 space-y-5">
             <DeviceHeader d={d} />
             {status.orphans > 0 && <OrphansAlert d={d} count={status.orphans} />}
             {!d.online && (
-              <Alert tone="muted" icon={AlertTriangle} title="设备离线">
-                最后在线 {ago(d.lastSeen)}。插回模组后会自动重新连接，下面显示的是历史信息。
+              <Alert tone="muted" title={`离线，最后在线 ${ago(d.lastSeen)}`}>
+                插回模组会自动连上。下面是离线前的信息。
               </Alert>
             )}
             {d.online && !d.connected && (
-              <Alert tone="bad" icon={AlertTriangle} title="模组连接中断">
-                以下信息可能已过期，程序会自动重连。{d.lastError && `（${d.lastError}）`}
+              <Alert tone="bad" title="模组连接中断，正在重连">
+                下面的信息可能过期了。{d.lastError && `（${d.lastError}）`}
               </Alert>
             )}
-            <nav aria-label="设备设置" className="flex gap-1 border-b border-line">
+            <nav aria-label="设备设置" className="flex gap-6 border-b border-line">
               {deviceTabs.map((t) => (
                 <button
                   key={t.id}
                   type="button"
                   aria-current={tab === t.id ? "page" : undefined}
                   onClick={() => select(d.id, t.id)}
-                  className={clsx(
-                    "-mb-px flex items-center gap-1.5 border-b-2 px-3 py-2 text-sm transition",
-                    tab === t.id ? "border-accent font-medium text-fg" : "border-transparent text-muted hover:text-fg",
-                  )}
+                  className={clsx("-mb-px flex items-center gap-1.5 border-b-2 pb-2 text-[15px] transition", tab === t.id ? "border-fg font-medium text-fg" : "border-transparent text-muted hover:text-fg")}
                 >
-                  <t.icon className={clsx("size-4", tab === t.id && "text-accent")} />
                   {t.label}
                   {t.id === "sim" && d.modem.sim !== "READY" && d.online && <Dot tone={simLabel(d.modem.sim).tone} />}
                 </button>
@@ -103,21 +86,18 @@ export function Device() {
             {tab === "status" && (
               <>
                 {d.online && <HealthCard d={d} status={status} />}
-                <div className="grid gap-5 lg:grid-cols-2">
-                  <NetworkCard d={d} />
-                  <InfoCard d={d} />
-                  {pro && <LteCard d={d} />}
-                </div>
+                <InfoCard d={d} />
+                {pro && <LteCard d={d} />}
               </>
             )}
             {tab === "sim" && (
-              <div className="grid gap-5 lg:grid-cols-2">
+              <div className="grid gap-5 lg:grid-cols-2 lg:items-start">
                 <SimCard d={d} />
                 <Card>
-                  <CardHeader icon={KeyRound} title="开机自动解锁" subtitle={`只对“${d.name}”这张 SIM 卡生效`} />
-                  <CardBody className="space-y-4 pt-3">
+                  <CardHeader title="开机自动解锁" />
+                  <CardBody className="pt-2">
                     <AutoUnlock d={d} />
-                    <PinProtectionNote />
+                    <PinFlagsNote />
                   </CardBody>
                 </Card>
               </div>
@@ -129,33 +109,28 @@ export function Device() {
                   <ForwardingCard d={d} />
                 </div>
               ) : (
-                <Card>
-                  <Empty icon={PhoneForwarded} title="设备离线">
-                    通话线路和呼叫转移都在模组上设置，设备连接后再来。
-                  </Empty>
-                </Card>
+                <Empty icon={Usb} title="插回模组才能改通话设置" />
               ))}
             {tab === "maintain" && (
               <>
-                <div className="grid gap-5 lg:grid-cols-2">
-                  <PowerCard d={d} />
-                  {pro && <ScanModeCard d={d} scanModes={status.scanModes} />}
-                </div>
-                {pro ? <ConsoleCard d={d} /> : <p className="text-xs text-subtle">切换到专业模式后，这里还有网络制式锁定、服务小区参数和 AT 控制台。</p>}
+                <PowerCard d={d} />
+                {pro && <ScanModeCard d={d} scanModes={status.scanModes} />}
+                {pro && <ConsoleCard d={d} />}
               </>
             )}
           </div>
-        </div>
+        </>
       )}
     </div>
   );
 }
 
-// DeviceRail lists the devices to pick from: a column beside the details on
-// wide screens, a scrolling row on phones.
-function DeviceRail({ devices, pending, selected, onSelect }: { devices: DeviceStatus[]; pending: DeviceStatus[]; selected: string; onSelect: (id: string) => void }) {
+// DevicePicker lays the SIM cards out to pick one, in a row that scrolls on
+// phones.
+function DevicePicker({ devices, pending, selected, onSelect }: { devices: DeviceStatus[]; pending: DeviceStatus[]; selected: string; onSelect: (id: string) => void }) {
+  const { data: status } = useStatus();
   return (
-    <nav aria-label="选择设备" className="scroll-thin -mx-4 flex gap-2 overflow-x-auto px-4 pb-1 lg:sticky lg:top-6 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
+    <nav aria-label="选择设备" className="scroll-thin -mx-4 flex gap-3 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0">
       {devices.map((x) => {
         const active = x.id === selected;
         const sig = signal(x.modem);
@@ -166,26 +141,25 @@ function DeviceRail({ devices, pending, selected, onSelect }: { devices: DeviceS
             type="button"
             aria-current={active ? "true" : undefined}
             onClick={() => onSelect(x.id)}
-            className={clsx(
-              "flex w-60 shrink-0 items-center gap-2 rounded-2xl p-2.5 text-left ring-1 transition lg:w-auto",
-              active ? clsx("bg-panel-solid shadow-sm", deviceColor(x.id).ring) : "bg-panel-2/60 ring-line hover:ring-line-strong",
-            )}
+            className={clsx("sim w-56 shrink-0 px-3.5 pt-3 pb-2.5 text-left outline-none [--cut:1.375rem] hover:bg-panel-2 focus-visible:bg-panel-2", active && clsx("[--edge:2px]", cardMark(status, x.id)?.color.line))}
           >
-            <div className="min-w-0 flex-1">
-              <DeviceIdentity d={x} size="sm" />
-            </div>
-            <div className="flex shrink-0 flex-col items-end gap-1">
-              <SignalBars bars={live ? sig.bars : 0} tone={live ? sig.tone : "muted"} className="h-3.5" />
-              {x.unread > 0 && <span className="font-mono text-[10px] text-accent">{x.unread} 未读</span>}
-            </div>
+            <span className="flex items-center gap-2 pr-5">
+              <CardDot id={x.id} />
+              <span className="truncate text-[15px] font-semibold">{x.name}</span>
+              <HealthText d={x} className="text-xs" />
+            </span>
+            <span className="mt-2 flex items-center justify-between gap-2 text-[13px] text-muted tabular-nums">
+              {phoneNumber(x.identity.number) || operatorName(x.modem.operator) || "—"}
+              {live && <SignalBars bars={sig.bars} tone={sig.tone} label={`信号${sig.label}`} className="h-3" />}
+            </span>
           </button>
         );
       })}
       {pending.map((x) => (
-        <div key={x.endpoint} className="flex w-60 shrink-0 items-center gap-2.5 rounded-2xl bg-panel-2/40 p-2.5 text-[12px] text-muted border border-dashed border-line-strong lg:w-auto">
+        <div key={x.endpoint} className="flex w-56 shrink-0 items-center gap-2.5 px-3.5 text-[13px] text-muted">
           <Loader2 className="size-4 shrink-0 animate-spin" />
           <div className="min-w-0">
-            <div className="font-medium">正在连接…</div>
+            正在连接…
             <div className="truncate font-mono text-[11px] text-subtle">{x.endpoint}</div>
           </div>
         </div>
@@ -203,8 +177,7 @@ function OrphansAlert({ d, count }: { d: DeviceStatus; count: number }) {
   return (
     <Alert
       tone="info"
-      icon={Inbox}
-      title={`有 ${count} 条升级前的短信还没有归属设备`}
+      title={`${count} 条旧短信不知道是哪张卡收的`}
       action={
         <Button
           size="sm"
@@ -223,11 +196,11 @@ function OrphansAlert({ d, count }: { d: DeviceStatus; count: number }) {
             }
           }}
         >
-          归属到“{d.name}”
+          是“{d.name}”收的
         </Button>
       }
     >
-      它们是只支持单台设备时收到的。同时接了多台模组，程序无法判断来自哪一台，请确认后归属，之后才能在会话里回复。
+      认领之后才能在会话里回复。
     </Alert>
   );
 }
@@ -238,7 +211,6 @@ function DeviceHeader({ d }: { d: DeviceStatus }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(d.name);
   const [confirm, setConfirm] = useState<"disable" | "forget" | null>(null);
-  const health = deviceHealth(d);
   const patch = async (body: { name?: string; enabled?: boolean }, done: string) => {
     try {
       await api.patch(`/api/devices/${encodeURIComponent(d.id)}`, body);
@@ -250,9 +222,8 @@ function DeviceHeader({ d }: { d: DeviceStatus }) {
     }
   };
   return (
-    <Card>
-      <div className="flex flex-wrap items-center gap-4 p-5">
-        <DeviceAvatar d={d} size="lg" />
+    <>
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
         <div className="min-w-0 flex-1">
           {editing ? (
             <form
@@ -262,7 +233,7 @@ function DeviceHeader({ d }: { d: DeviceStatus }) {
                 patch({ name }, "已重命名");
               }}
             >
-              <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={24} autoFocus className="max-w-xs" />
+              <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={24} autoFocus aria-label="名字" className="max-w-xs" />
               <Button type="submit" variant="primary" disabled={!name.trim()}>
                 保存
               </Button>
@@ -271,34 +242,31 @@ function DeviceHeader({ d }: { d: DeviceStatus }) {
               </Button>
             </form>
           ) : (
-            <div className="flex items-center gap-2">
-              <h2 className="truncate text-lg font-semibold tracking-tight">{d.name}</h2>
+            <div className="flex items-center gap-1">
+              <h2 className="truncate text-xl font-semibold tracking-tight">{d.name}</h2>
               <IconButton icon={Pencil} label="重命名" onClick={() => setEditing(true)} className="size-8" />
-              <Badge tone={health.tone}>{health.label}</Badge>
+              <HealthText d={d} />
             </div>
           )}
-          <p className="mt-0.5 truncate font-mono text-[11px] text-muted">
-            {d.identity.number && `本机 ${d.identity.number} · `}
-            {d.model || "未知型号"} · IMEI {d.imei || "未知"} · {d.endpoint}
-          </p>
         </div>
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 text-[13px]">
-            <span className="text-muted">启用</span>
-            <Switch checked={d.enabled} label="启用设备" onChange={(v) => (v ? patch({ enabled: true }, "设备已启用") : setConfirm("disable"))} />
-          </div>
+        <div className="flex items-center gap-4">
           {!d.online && (
-            <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setConfirm("forget")}>
+            <Button size="sm" variant="danger" onClick={() => setConfirm("forget")}>
               移除
             </Button>
           )}
+          <RefreshButton d={d} />
+          <div className="flex items-center gap-2 text-sm">
+            启用
+            <Switch checked={d.enabled} label="启用设备" onChange={(v) => (v ? patch({ enabled: true }, "设备已启用") : setConfirm("disable"))} />
+          </div>
         </div>
       </div>
       <ConfirmModal
         open={confirm === "disable"}
         onClose={() => setConfirm(null)}
-        title="停用这台设备？"
-        description="停用后保持连接、继续显示状态，但不再读取和保存新短信，也不能发短信。随时可以重新启用。"
+        title={`停用“${d.name}”？`}
+        description="这张卡不再收新短信，也不能发。随时可以重新启用。"
         confirmLabel="停用"
         onConfirm={async () => {
           await patch({ enabled: false }, "设备已停用");
@@ -309,8 +277,8 @@ function DeviceHeader({ d }: { d: DeviceStatus }) {
         open={confirm === "forget"}
         onClose={() => setConfirm(null)}
         danger
-        title="从列表中移除？"
-        description="只移除设备记录，它的短信会保留。模组再次插入时会重新出现（使用默认名称）。"
+        title={`移除“${d.name}”？`}
+        description="短信会留着。模组再插上时会重新出现，名字要重新起。"
         confirmLabel="移除"
         onConfirm={async () => {
           try {
@@ -323,7 +291,7 @@ function DeviceHeader({ d }: { d: DeviceStatus }) {
           setConfirm(null);
         }}
       />
-    </Card>
+    </>
   );
 }
 
@@ -351,42 +319,9 @@ function useDeviceAction(d: DeviceStatus) {
 function RefreshButton({ d }: { d: DeviceStatus }) {
   const { busy, run } = useDeviceAction(d);
   return (
-    <Button size="sm" icon={RefreshCw} loading={busy === "refresh"} disabled={!d.connected} onClick={() => run("refresh", "/refresh", {}, "已刷新")}>
-      立即刷新
+    <Button size="sm" variant="ghost" loading={busy === "refresh"} disabled={!d.connected} onClick={() => run("refresh", "/refresh", {}, "已刷新")}>
+      刷新
     </Button>
-  );
-}
-
-function NetworkCard({ d }: { d: DeviceStatus }) {
-  const m = d.modem;
-  const sig = signal(m);
-  return (
-    <Card>
-      <CardHeader icon={Antenna} title="网络" subtitle="运营商、制式与数据连接" />
-      <CardBody className="pt-3">
-        <div className="mb-3 flex items-center gap-4 rounded-2xl bg-panel-2 px-4 py-3.5 ring-1 ring-line">
-          <SignalBars bars={sig.bars} tone={sig.tone} className="h-7" />
-          <div className="min-w-0 flex-1">
-            <div className="text-sm font-semibold">
-              {m.operator || "未注册"} <span className="font-normal text-muted">· {generation(m.accessTech)}</span>
-            </div>
-            <div className="text-xs text-muted">
-              信号{sig.label}
-              {sig.dbm !== null && ` · ${sig.dbm} dBm`}
-            </div>
-          </div>
-          <Badge tone={m.registered ? "ok" : "warn"}>{m.registered ? "已注册" : m.registration || "未注册"}</Badge>
-        </div>
-        <dl className="divide-y divide-line">
-          <KV label="接入技术" value={m.accessTech} />
-          <KV label="频段" value={m.band} />
-          <KV label="数据网络" value={m.attached === 1 ? <Badge tone="ok" icon={Wifi}>已附着</Badge> : m.attached === 0 ? <Badge>未附着</Badge> : ""} />
-          <KV label="APN" value={m.apn} mono />
-          <KV label="IP 地址" value={m.ip} mono />
-          <KV label="射频" value={radioLabel(m.functionality)} />
-        </dl>
-      </CardBody>
-    </Card>
   );
 }
 
@@ -398,48 +333,43 @@ function SimCard({ d }: { d: DeviceStatus }) {
   const ready = m.sim === "READY";
   return (
     <Card>
-      <CardHeader icon={CreditCard} title="SIM 卡" subtitle="PIN 码与卡片信息" action={<Badge tone={sim.tone}>{sim.label}</Badge>} />
-      <CardBody className="pt-3">
+      <CardHeader title="SIM 卡" action={!ready && <span className={clsx("text-sm font-medium", toneText[sim.tone])}>{sim.label}</span>} />
+      <CardBody className="pt-2">
         <dl className="divide-y divide-line">
-          <KV label="PIN 锁" value={m.pinLock === 1 ? <Badge tone="info" icon={Lock}>已开启</Badge> : m.pinLock === 0 ? <Badge icon={Unlock}>未开启</Badge> : ""} />
-          <KV label="剩余尝试次数" value={m.pinRetries >= 0 ? `PIN ${m.pinRetries} 次 · PUK ${m.pukRetries} 次` : ""} />
-          <KV label="本机号码" value={d.identity.number} hint={!d.identity.number && ready ? "很多 SIM 卡不保存本机号码，这是正常的" : undefined} />
+          {(m.pinLock === 0 || m.pinLock === 1) && (
+            <KV
+              label="PIN 锁"
+              value={<Switch checked={m.pinLock === 1} disabled={!ready} label="PIN 锁" onChange={(on) => setDialog(on ? "lock-on" : "lock-off")} />}
+            />
+          )}
+          <KV label="还能试几次" value={m.pinRetries >= 0 ? `PIN ${m.pinRetries} 次，PUK ${m.pukRetries} 次` : ""} />
+          <KV label="本机号码" value={d.identity.number} hint={!d.identity.number && ready ? "很多卡不存自己的号码，不影响使用" : undefined} />
           <KV label="ICCID" value={d.identity.iccid} mono />
           {pro && <KV label="IMSI" value={d.identity.imsi} mono />}
           {pro && <KV label="短信中心" value={d.identity.smsc} mono />}
         </dl>
         {d.pinBlocked && (
           <div className="mt-3">
-            <Alert tone="warn" icon={AlertTriangle} title="自动解锁已暂停">
-              为防止锁卡，上次自动输入 PIN 失败（或剩余次数不足）后不再自动尝试。手动解锁或在设置里更新 PIN 后会恢复。
+            <Alert tone="warn" title="自动解锁停了">
+              上次自动输 PIN 没成功，怕锁卡所以不再试。手动解锁或换一个保存的 PIN 就会恢复。
             </Alert>
           </div>
         )}
-        <div className="mt-4 flex flex-wrap gap-2">
+        <div className="mt-3 flex flex-wrap gap-2 empty:hidden">
           {m.sim === "SIM PIN" && (
-            <Button size="sm" variant="primary" icon={KeyRound} onClick={() => setDialog("pin")}>
-              输入 PIN 解锁
+            <Button variant="primary" onClick={() => setDialog("pin")}>
+              输入 PIN
             </Button>
           )}
           {m.sim === "SIM PUK" && (
-            <Button size="sm" variant="danger" icon={KeyRound} onClick={() => setDialog("puk")}>
+            <Button variant="primary" onClick={() => setDialog("puk")}>
               用 PUK 解锁
             </Button>
           )}
-          {ready && m.pinLock === 0 && (
-            <Button size="sm" icon={Lock} onClick={() => setDialog("lock-on")}>
-              开启 PIN 锁
-            </Button>
-          )}
           {ready && m.pinLock === 1 && (
-            <>
-              <Button size="sm" icon={KeyRound} onClick={() => setDialog("change")}>
-                修改 PIN
-              </Button>
-              <Button size="sm" variant="ghost" icon={Unlock} onClick={() => setDialog("lock-off")}>
-                关闭 PIN 锁
-              </Button>
-            </>
+            <Button size="sm" onClick={() => setDialog("change")}>
+              修改 PIN
+            </Button>
           )}
         </div>
       </CardBody>
@@ -454,38 +384,31 @@ function PowerCard({ d }: { d: DeviceStatus }) {
   const airplane = d.modem.functionality === 4;
   return (
     <Card>
-      <CardHeader icon={Power} title="电源与射频" subtitle="重启模组、飞行模式" />
-      <CardBody className="space-y-3 pt-3">
-        <div className="flex items-center justify-between gap-4 rounded-2xl bg-panel-2 px-4 py-3.5 ring-1 ring-line">
-          <div className="flex items-start gap-3">
-            <Plane className="mt-0.5 size-5 text-muted" />
-            <div>
-              <p className="text-sm font-medium">飞行模式</p>
-              <p className="text-xs text-muted">关闭射频，期间收不到短信。可用于强制重新搜网。</p>
-            </div>
+      <div className="divide-y divide-line px-5">
+        <div className="flex items-center justify-between gap-4 py-3.5">
+          <div>
+            <p className="text-[15px] font-medium">飞行模式</p>
+            <p className="text-[13px] text-muted">开着时收不到短信和电话</p>
           </div>
           <Switch checked={airplane} disabled={!d.connected || busy === "radio"} label="飞行模式" onChange={(on) => (on ? setConfirm("airplane") : run("radio", "/radio", { on: true }, "已关闭飞行模式"))} />
         </div>
-        <div className="flex items-center justify-between gap-4 rounded-2xl bg-panel-2 px-4 py-3.5 ring-1 ring-line">
-          <div className="flex items-start gap-3">
-            <RotateCcw className="mt-0.5 size-5 text-muted" />
-            <div>
-              <p className="text-sm font-medium">重启模组</p>
-              <p className="text-xs text-muted">模组卡住、长时间不注册网络时使用。大约 20～40 秒后自动恢复连接。</p>
-            </div>
+        <div className="flex items-center justify-between gap-4 py-3.5">
+          <div>
+            <p className="text-[15px] font-medium">重启模组</p>
+            <p className="text-[13px] text-muted">一直没信号或卡住时用，20～40 秒恢复</p>
           </div>
-          <Button size="sm" variant="danger" loading={busy === "reboot"} disabled={!d.connected} onClick={() => setConfirm("reboot")}>
+          <Button size="sm" loading={busy === "reboot"} disabled={!d.connected} onClick={() => setConfirm("reboot")}>
             重启
           </Button>
         </div>
-      </CardBody>
+      </div>
       <ConfirmModal
         open={confirm === "reboot"}
         onClose={() => setConfirm(null)}
         danger
         loading={busy === "reboot"}
         title="重启模组？"
-        description="重启期间（约 20～40 秒）无法收短信，完成后会自动重新连接。如果 SIM 卡开启了 PIN 锁且未保存 PIN，重启后需要重新解锁。"
+        description="20～40 秒内收不到短信和电话。SIM 卡有 PIN 锁又没保存 PIN 的话，重启后要重新输入。"
         confirmLabel="重启"
         onConfirm={async () => {
           await run("reboot", "/reboot", {}, "模组正在重启");
@@ -497,7 +420,7 @@ function PowerCard({ d }: { d: DeviceStatus }) {
         onClose={() => setConfirm(null)}
         loading={busy === "radio"}
         title="开启飞行模式？"
-        description="射频关闭后收不到短信，直到你关闭飞行模式。"
+        description="关掉之前收不到短信，也打不进电话。"
         confirmLabel="开启"
         onConfirm={async () => {
           await run("radio", "/radio", { on: false }, "已开启飞行模式");
@@ -508,60 +431,81 @@ function PowerCard({ d }: { d: DeviceStatus }) {
   );
 }
 
+// InfoCard is what the module and its network say of themselves.
 function InfoCard({ d }: { d: DeviceStatus }) {
   const { pro } = usePrefs();
+  const m = d.modem;
+  const sig = signal(m);
   return (
-    <Card>
-      <CardHeader icon={Cpu} title="设备信息" />
-      <CardBody className="pt-3">
+    <Card className="grid gap-x-12 px-5 py-4 md:grid-cols-2">
+      <section>
+        <h2 className="text-[17px] font-semibold tracking-tight">网络</h2>
+        <div className="mt-3 flex items-baseline justify-between text-[13px]">
+          <span className={clsx("font-medium", !m.registered && "text-warn")}>{m.registered ? `${operatorName(m.operator)} ${generation(m.accessTech)}` : m.registration || "没有注册到网络"}</span>
+          <span className="text-muted tabular-nums">
+            信号{sig.label}
+            {sig.dbm !== null && `，${sig.dbm} dBm`}
+          </span>
+        </div>
+        {sig.dbm !== null && <Scale value={sig.dbm} min={-125} max={-65} marks={[-115, -105, -95, -85]} tone={sig.tone} />}
         <dl className="divide-y divide-line">
-          <KV label="型号" value={d.modem.model} />
-          <KV label="固件版本" value={d.modem.revision} mono />
-          <KV label="IMEI" value={d.identity.imei} mono />
-          <KV label="连接方式" value={d.endpoint} mono />
-          <KV label="短信功能" value={d.smsReady ? <Badge tone="ok">就绪</Badge> : <Badge tone="warn">未就绪</Badge>} />
-          <KV label="模组短信存储" value={d.modem.storageTotal > 0 ? `${d.modem.storageUsed} / ${d.modem.storageTotal}` : ""} />
-          {pro && <KV label="最近错误" value={d.lastError} />}
+          <KV label="频段" value={m.band} />
+          <KV label="数据网络" value={m.attached === 1 ? "已连接" : m.attached === 0 ? "没有连接" : ""} />
+          <KV label="APN" value={m.apn} mono />
+          <KV label="IP 地址" value={m.ip} mono />
+          {(pro || m.functionality !== 1) && <KV label="射频" value={radioLabel(m.functionality)} />}
+          {pro && <KV label="接入技术" value={m.accessTech} />}
         </dl>
-      </CardBody>
+      </section>
+      <section className="max-md:mt-5 max-md:border-t max-md:border-line max-md:pt-4">
+        <h2 className="text-[17px] font-semibold tracking-tight">模组</h2>
+        <dl className="mt-1 divide-y divide-line">
+          <KV label="型号" value={m.model || d.model} />
+          <KV label="IMEI" value={d.identity.imei || d.imei} mono />
+          <KV label="固件" value={m.revision} mono />
+          <KV label="接在" value={d.endpoint} mono />
+          {!d.smsReady && <KV label="短信功能" value={<span className="font-medium text-warn">还没准备好</span>} />}
+          {m.storageTotal > 0 && (
+            <div className="flex items-center gap-4 py-2.5 text-[13px]">
+              <dt className="shrink-0 text-muted">短信存储</dt>
+              <dd className="flex flex-1 items-center justify-end gap-3 tabular-nums">
+                <span className="w-24">
+                  <Meter value={Math.max(0, m.storageUsed)} max={m.storageTotal} />
+                </span>
+                {Math.max(0, m.storageUsed)} / {m.storageTotal}
+              </dd>
+            </div>
+          )}
+          {pro && d.lastError && <KV label="最近错误" value={d.lastError} />}
+        </dl>
+      </section>
     </Card>
   );
 }
 
 function ScanModeCard({ d, scanModes }: { d: DeviceStatus; scanModes: Record<string, string> }) {
   const { busy, run } = useDeviceAction(d);
-  const current = d.modem.scanMode;
-  const [mode, setMode] = useState<string>(current >= 0 ? String(current) : "0");
-  const [confirm, setConfirm] = useState(false);
+  const current = String(d.modem.scanMode);
+  const [mode, setMode] = useState<string | null>(null);
   return (
     <Card>
-      <CardHeader icon={SignalHigh} title={<span className="flex items-center gap-2">网络制式 <ProBadge /></span>} subtitle="限制模组只使用某种网络（移远 AT+QCFG）" />
-      <CardBody className="space-y-3 pt-3">
-        <p className="text-[13px] text-muted">当前：{current >= 0 ? scanModes[current] ?? `模式 ${current}` : "未知（模组可能不支持）"}</p>
-        <div className="flex gap-2">
-          <Select value={mode} onChange={(e) => setMode(e.target.value)}>
-            {Object.entries(scanModes).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
-              </option>
-            ))}
-          </Select>
-          <Button disabled={!d.connected || String(current) === mode} onClick={() => setConfirm(true)}>
-            应用
-          </Button>
-        </div>
-        <p className="text-xs text-muted">锁定在当地没有覆盖的制式会导致无法注册网络、收不到短信。国内 2G/3G 正在陆续退网，一般建议“自动”或“仅 4G”。</p>
+      <CardHeader title="网络制式" subtitle="锁在当地没有信号的制式上会断网。国内 2G、3G 在陆续停用，选“自动”最稳。" />
+      <CardBody className="pt-3">
+        <fieldset disabled={!d.connected} className="disabled:opacity-50">
+          <Segmented label="网络制式" value={busy === "scan" && mode ? mode : current} onChange={(v) => v !== current && setMode(v)} options={Object.entries(scanModes).map(([value, label]) => ({ value, label }))} />
+        </fieldset>
+        {!d.connected ? <p className="mt-2 text-[13px] text-muted">模组没连上，现在改不了</p> : d.modem.scanMode < 0 && <p className="mt-2 text-[13px] text-muted">读不到现在的制式，模组可能不支持</p>}
       </CardBody>
       <ConfirmModal
-        open={confirm}
-        onClose={() => setConfirm(false)}
+        open={mode !== null}
+        onClose={() => setMode(null)}
         loading={busy === "scan"}
-        title={`切换到“${scanModes[mode]}”？`}
-        description="模组会立即重新搜网，期间可能短暂断网。"
+        title={`切换到“${scanModes[mode ?? ""]}”？`}
+        description="模组会马上重新找网络，可能断开一会儿。"
         confirmLabel="切换"
         onConfirm={async () => {
           await run("scan", "/scan-mode", { mode: Number(mode) }, "网络制式已切换");
-          setConfirm(false);
+          setMode(null);
         }}
       />
     </Card>
@@ -570,19 +514,20 @@ function ScanModeCard({ d, scanModes }: { d: DeviceStatus; scanModes: Record<str
 
 function LteCard({ d }: { d: DeviceStatus }) {
   const c = d.modem.cell;
+  const tone = (good: boolean): Tone => (good ? "ok" : "warn");
   return (
     <Card>
-      <CardHeader icon={Antenna} title={<span className="flex items-center gap-2">服务小区 <ProBadge /></span>} subtitle="AT+QENG=&quot;servingcell&quot;" />
+      <CardHeader title="服务小区" />
       <CardBody className="pt-3">
         {c.valid ? (
           <>
-            <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <Metric label="RSRP" value={c.rsrp} unit="dBm" good={c.rsrp >= -95} />
-              <Metric label="RSRQ" value={c.rsrq} unit="dB" good={c.rsrq >= -12} />
-              <Metric label="SINR" value={c.sinr} unit="dB" good={c.sinr >= 10} />
-              <Metric label="RSSI" value={c.rssi} unit="dBm" good={c.rssi >= -75} />
+            <div className="mb-3 grid gap-x-12 gap-y-3 sm:grid-cols-2">
+              <Reading label="RSRP" value={c.rsrp} unit="dBm" min={-125} max={-65} mark={-95} tone={tone(c.rsrp >= -95)} />
+              <Reading label="RSRQ" value={c.rsrq} unit="dB" min={-20} max={-3} mark={-12} tone={tone(c.rsrq >= -12)} />
+              <Reading label="SINR" value={c.sinr} unit="dB" min={-10} max={30} mark={10} tone={tone(c.sinr >= 10)} />
+              <Reading label="RSSI" value={c.rssi} unit="dBm" min={-110} max={-50} mark={-75} tone={tone(c.rssi >= -75)} />
             </div>
-            <dl className="grid grid-cols-1 gap-x-6 divide-y divide-line sm:grid-cols-2 sm:divide-y-0">
+            <dl className="grid gap-x-12 border-t border-line pt-1 sm:grid-cols-2">
               <KV label="状态" value={c.state} mono />
               <KV label="Band / EARFCN" value={`B${c.band} / ${c.earfcn}`} mono />
               <KV label="PCI" value={String(c.pci)} mono />
@@ -592,22 +537,24 @@ function LteCard({ d }: { d: DeviceStatus }) {
             </dl>
           </>
         ) : (
-          <p className="text-[13px] text-muted">{c.rat ? `当前制式 ${c.rat}，仅解析 LTE 小区参数。` : "模组没有返回服务小区信息。"}</p>
+          <p className="text-[13px] text-muted">{c.rat ? `现在是 ${c.rat}，只能解析 LTE 小区` : "模组没有返回小区信息"}</p>
         )}
-        {c.raw && <pre className="mt-3 overflow-x-auto rounded-xl bg-panel-2 p-3 font-mono text-[11px] text-muted ring-1 ring-line">{c.raw}</pre>}
+        {c.raw && <pre className="mt-3 overflow-x-auto font-mono text-[11px] text-muted">{c.raw}</pre>}
       </CardBody>
     </Card>
   );
 }
 
-function Metric({ label, value, unit, good }: { label: string; value: number; unit: string; good: boolean }) {
+function Reading({ label, value, unit, min, max, mark, tone }: { label: string; value: number; unit: string; min: number; max: number; mark: number; tone: Tone }) {
   return (
-    <div className="rounded-xl bg-panel-2 px-3 py-2.5 ring-1 ring-line">
-      <div className="text-[11px] text-muted">{label}</div>
-      <div className={good ? "font-mono text-lg font-semibold text-ok" : "font-mono text-lg font-semibold text-warn"}>
-        {value}
-        <span className="ml-1 text-[11px] font-normal text-muted">{unit}</span>
+    <div>
+      <div className="flex items-baseline justify-between text-[13px]">
+        <span className="text-muted">{label}</span>
+        <span className="tabular-nums">
+          <b className="text-base font-semibold">{value}</b> <span className="text-muted">{unit}</span>
+        </span>
       </div>
+      <Scale value={value} min={min} max={max} marks={[mark]} tone={tone} />
     </div>
   );
 }
@@ -622,7 +569,7 @@ const quickCommands = ["ATI", "AT+CSQ", "AT+COPS?", "AT+CPIN?", "AT+CREG?", "AT+
 function ConsoleCard({ d }: { d: DeviceStatus }) {
   const connected = d.connected;
   const [cmd, setCmd] = useState("");
-  const [lines, setLines] = useState<ConsoleLine[]>([{ kind: "out", text: "号小助 AT 控制台。指令与短信同步排队执行，互不干扰。↑/↓ 浏览历史。" }]);
+  const [lines, setLines] = useState<ConsoleLine[]>([]);
   const [history, setHistory] = useState<string[]>([]);
   const [cursor, setCursor] = useState(-1);
   const [busy, setBusy] = useState(false);
@@ -654,25 +601,33 @@ function ConsoleCard({ d }: { d: DeviceStatus }) {
 
   return (
     <Card>
-      <CardHeader icon={Terminal} title={<span className="flex items-center gap-2">AT 控制台 <ProBadge /></span>} subtitle="直接向模组发送 AT 指令" action={<Button size="sm" variant="ghost" onClick={() => setLines([])}>清屏</Button>} />
+      <CardHeader
+        title="AT 控制台"
+        subtitle={<span className="text-warn">发错指令可能锁死 SIM 卡或让模组断网。指令会记进日志，PIN 会隐去。</span>}
+        action={
+          lines.length > 0 && (
+            <Button size="sm" variant="ghost" onClick={() => setLines([])}>
+              清屏
+            </Button>
+          )
+        }
+      />
       <CardBody className="space-y-3 pt-3">
-        <Alert tone="warn" icon={AlertTriangle} title="请谨慎操作">
-          错误的指令可能改变模组配置、锁死 SIM 卡或导致模组无法联网。不确定的指令不要执行。所有指令都会记录到日志（PIN 会被隐去）。
-        </Alert>
-        <div ref={screen} className="scroll-thin h-72 overflow-y-auto rounded-2xl bg-[#05080f] p-4 font-mono text-[12.5px] leading-relaxed text-slate-300 ring-1 ring-line">
+        <div ref={screen} hidden={lines.length === 0 && !busy} className="scroll-thin max-h-96 overflow-y-auto rounded-md bg-[#1c1c1e] p-4 font-mono text-[12.5px] leading-relaxed text-[#d1d1d6]">
           {lines.map((l, i) => (
-            <div key={i} className={l.kind === "cmd" ? "mt-2 text-cyan-300" : l.kind === "err" ? "text-rose-400" : l.text === "OK" ? "text-emerald-400" : ""}>
+            <div key={i} className={l.kind === "cmd" ? "mt-2 text-white first:mt-0" : l.kind === "err" ? "text-[#ff8a80]" : ""}>
               {l.kind === "cmd" ? `> ${l.text}` : l.text}
             </div>
           ))}
-          {busy && <div className="text-slate-500">…</div>}
+          {busy && <div className="text-[#8e8e93]">…</div>}
         </div>
         <form onSubmit={submit} className="flex gap-2">
           <Input
             value={cmd}
             onChange={(e) => setCmd(e.target.value)}
             disabled={!connected}
-            placeholder={connected ? "输入 AT 指令，例如 AT+CSQ" : "模组未连接"}
+            aria-label="AT 指令"
+            placeholder={connected ? "AT+CSQ" : "模组未连接"}
             className="font-mono"
             autoComplete="off"
             spellCheck={false}
@@ -694,9 +649,9 @@ function ConsoleCard({ d }: { d: DeviceStatus }) {
             发送
           </Button>
         </form>
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap gap-x-4 gap-y-1">
           {quickCommands.map((c) => (
-            <button key={c} type="button" disabled={!connected || busy} onClick={() => send(c)} className="rounded-lg bg-panel-2 px-2 py-1 font-mono text-[11px] text-muted ring-1 ring-line transition hover:text-fg disabled:opacity-50">
+            <button key={c} type="button" disabled={!connected || busy} onClick={() => send(c)} className="font-mono text-xs text-accent hover:underline disabled:opacity-50">
               {c}
             </button>
           ))}

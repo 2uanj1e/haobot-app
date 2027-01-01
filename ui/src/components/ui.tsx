@@ -19,7 +19,9 @@ import type { Tone } from "../lib/format";
 
 // ---------- Button ----------
 
-type Variant = "primary" | "secondary" | "ghost" | "danger" | "outline" | "success" | "hangup";
+// At most one filled button (primary, success or hangup) per view; ghost and
+// danger are plain text for everything beside it.
+type Variant = "primary" | "secondary" | "ghost" | "danger" | "success" | "hangup";
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: Variant;
@@ -29,19 +31,18 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 const variants: Record<Variant, string> = {
-  primary: "bg-gradient-accent text-white shadow-lg shadow-cyan-500/20 hover:brightness-110",
-  secondary: "bg-panel-2 text-fg ring-1 ring-line hover:ring-line-strong",
-  outline: "bg-transparent text-fg ring-1 ring-line-strong hover:bg-panel-2",
-  ghost: "bg-transparent text-muted hover:text-fg hover:bg-panel-2",
-  danger: "bg-bad/12 text-bad ring-1 ring-bad/30 hover:bg-bad/20",
-  success: "bg-ok text-white shadow-lg shadow-emerald-500/20 hover:brightness-110",
-  hangup: "bg-bad text-white shadow-lg shadow-rose-500/20 hover:brightness-110",
+  primary: "bg-accent-fill text-white hover:brightness-110",
+  secondary: "bg-panel text-fg ring-1 ring-inset ring-line-strong hover:bg-panel-2",
+  ghost: "text-accent hover:bg-accent/8",
+  danger: "text-bad hover:bg-bad/8",
+  success: "bg-ok-fill text-white hover:brightness-110",
+  hangup: "bg-bad-fill text-white hover:brightness-110",
 };
 
 const sizes = {
-  sm: "h-8 px-3 text-xs gap-1.5 rounded-lg",
-  md: "h-10 px-4 text-sm gap-2 rounded-xl",
-  lg: "h-12 px-5 text-base gap-2 rounded-xl",
+  sm: "h-8 px-3 text-[13px] gap-1.5 rounded-md",
+  md: "h-10 px-4 text-sm gap-2 rounded-md",
+  lg: "h-11 px-5 text-[15px] gap-2 rounded-md",
 };
 
 export function Button({ variant = "secondary", size = "md", icon: Icon, loading, className, children, disabled, ...rest }: ButtonProps) {
@@ -62,7 +63,7 @@ export function Button({ variant = "secondary", size = "md", icon: Icon, loading
   );
 }
 
-export function IconButton({ icon: Icon, label, className, ref, ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { icon: LucideIcon; label: string; ref?: Ref<HTMLButtonElement> }) {
+export function IconButton({ icon: Icon, label, accent, className, ref, ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { icon: LucideIcon; label: string; accent?: boolean; ref?: Ref<HTMLButtonElement> }) {
   return (
     <button
       {...rest}
@@ -70,7 +71,8 @@ export function IconButton({ icon: Icon, label, className, ref, ...rest }: Butto
       aria-label={label}
       title={label}
       className={clsx(
-        "inline-flex size-9 items-center justify-center rounded-xl text-muted transition hover:bg-panel-2 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-40",
+        "inline-flex size-9 items-center justify-center rounded-md transition hover:bg-panel-2 focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-40",
+        accent ? "text-accent" : "text-muted hover:text-fg",
         className,
       )}
     >
@@ -81,28 +83,16 @@ export function IconButton({ icon: Icon, label, className, ref, ...rest }: Butto
 
 // ---------- Card ----------
 
-export function Card({ className, children, glow }: { className?: string; children: ReactNode; glow?: boolean }) {
-  return (
-    <section className={clsx("glass relative overflow-hidden rounded-2xl", glow && "ring-1 ring-accent/20", className)}>
-      {glow && <div className="bg-gradient-accent pointer-events-none absolute -top-24 -right-24 size-48 rounded-full opacity-20 blur-3xl" />}
-      {children}
-    </section>
-  );
+export function Card({ className, children }: { className?: string; children: ReactNode }) {
+  return <section className={clsx("overflow-hidden rounded-lg border border-line bg-panel", className)}>{children}</section>;
 }
 
-export function CardHeader({ title, subtitle, icon: Icon, action }: { title: ReactNode; subtitle?: ReactNode; icon?: LucideIcon; action?: ReactNode }) {
+export function CardHeader({ title, subtitle, action }: { title: ReactNode; subtitle?: ReactNode; action?: ReactNode }) {
   return (
-    <div className="flex items-start justify-between gap-3 px-5 pt-5">
-      <div className="flex min-w-0 items-start gap-3">
-        {Icon && (
-          <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent ring-1 ring-accent/20">
-            <Icon className="size-[18px]" />
-          </div>
-        )}
-        <div className="min-w-0">
-          <h2 className="text-[15px] font-semibold tracking-tight">{title}</h2>
-          {subtitle && <p className="mt-0.5 text-[13px] text-muted">{subtitle}</p>}
-        </div>
+    <div className="flex items-center justify-between gap-3 px-5 pt-4">
+      <div className="min-w-0">
+        <h2 className="text-[17px] font-semibold tracking-tight">{title}</h2>
+        {subtitle && <p className="text-[13px] text-muted">{subtitle}</p>}
       </div>
       {action && <div className="shrink-0">{action}</div>}
     </div>
@@ -113,24 +103,22 @@ export function CardBody({ className, children }: { className?: string; children
   return <div className={clsx("px-5 pt-4 pb-5", className)}>{children}</div>;
 }
 
-// Collapsible is a section that opens on demand, for settings and details
-// that are rarely needed.
-export function Collapsible({ title, subtitle, icon: Icon, badge, defaultOpen, children, className }: { title: ReactNode; subtitle?: ReactNode; icon?: LucideIcon; badge?: ReactNode; defaultOpen?: boolean; children: ReactNode; className?: string }) {
+// Collapsible is a row that opens on demand, for settings and details that are
+// rarely needed. Rows that follow each other share their dividing lines.
+export function Collapsible({ title, subtitle, defaultOpen, children, className }: { title: ReactNode; subtitle?: ReactNode; defaultOpen?: boolean; children: ReactNode; className?: string }) {
   const [open, setOpen] = useState(!!defaultOpen);
   const id = useId();
   return (
-    <div className={clsx("rounded-2xl ring-1 ring-line", open && "bg-panel-2/40", className)}>
-      <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)} className="flex w-full items-center gap-3 rounded-2xl px-4 py-3 text-left transition hover:bg-panel-2">
-        {Icon && <Icon className="size-4 shrink-0 text-muted" />}
+    <div className={clsx("border-t border-line", className)}>
+      <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)} className="group flex w-full items-center gap-3 py-3 text-left">
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-medium">{title}</div>
-          {subtitle && <div className="truncate text-[11px] text-muted">{subtitle}</div>}
+          <div className="text-sm font-medium group-hover:text-accent">{title}</div>
+          {subtitle && <div className="truncate text-xs text-muted">{subtitle}</div>}
         </div>
-        {badge}
-        <ChevronDown className={clsx("size-4 shrink-0 text-muted transition", !open && "-rotate-90")} />
+        <ChevronDown className={clsx("size-4 shrink-0 text-subtle transition", !open && "-rotate-90")} />
       </button>
       {open && (
-        <div id={id} className="space-y-4 px-4 pt-1 pb-4">
+        <div id={id} className="space-y-4 pt-1 pb-5">
           {children}
         </div>
       )}
@@ -141,26 +129,30 @@ export function Collapsible({ title, subtitle, icon: Icon, badge, defaultOpen, c
 // ---------- Badge / status ----------
 
 const toneClass: Record<Tone, string> = {
-  ok: "bg-ok/12 text-ok ring-ok/25",
-  warn: "bg-warn/12 text-warn ring-warn/25",
-  bad: "bg-bad/12 text-bad ring-bad/25",
-  info: "bg-info/12 text-info ring-info/25",
-  muted: "bg-panel-2 text-muted ring-line",
+  ok: "bg-ok/10 text-ok",
+  warn: "bg-warn/10 text-warn",
+  bad: "bg-bad/10 text-bad",
+  info: "bg-info/10 text-info",
+  muted: "bg-line text-muted",
 };
 
-export function Badge({ tone = "muted", children, className, icon: Icon }: { tone?: Tone; children: ReactNode; className?: string; icon?: LucideIcon }) {
-  return (
-    <span className={clsx("inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset", toneClass[tone], className)}>
-      {Icon && <Icon className="size-3" />}
-      {children}
-    </span>
-  );
+// toneText colours a word that says how something is doing.
+export const toneText: Record<Tone, string> = { ok: "text-ok", warn: "text-warn", bad: "text-bad", info: "text-info", muted: "text-subtle" };
+
+// Badge marks what is out of the ordinary. What is normal gets none.
+export function Badge({ tone = "muted", children, className }: { tone?: Tone; children: ReactNode; className?: string }) {
+  return <span className={clsx("inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[11px] leading-4 font-medium", toneClass[tone], className)}>{children}</span>;
 }
 
-const dotTone: Record<Tone, string> = { ok: "bg-ok text-ok", warn: "bg-warn text-warn", bad: "bg-bad text-bad", info: "bg-info text-info", muted: "bg-subtle text-subtle" };
+const dotTone: Record<Tone, string> = { ok: "bg-ok", warn: "bg-warn", bad: "bg-bad", info: "bg-info", muted: "bg-subtle" };
 
-export function Dot({ tone, pulse }: { tone: Tone; pulse?: boolean }) {
-  return <span className={clsx("inline-block size-2 shrink-0 rounded-full", dotTone[tone], pulse && "pulse-dot")} />;
+export function Dot({ tone, className }: { tone: Tone; className?: string }) {
+  return <span className={clsx("inline-block size-2 shrink-0 rounded-full", dotTone[tone], className)} />;
+}
+
+// Count is an unread or missed count.
+export function Count({ n, tone = "info", className }: { n: number; tone?: "info" | "bad"; className?: string }) {
+  return <span className={clsx("min-w-5 shrink-0 rounded-full px-1.5 text-center text-[11px] leading-5 font-semibold text-white tabular-nums", tone === "bad" ? "bg-bad-fill" : "bg-accent-fill", className)}>{n > 99 ? "99+" : n}</span>;
 }
 
 // ---------- Form controls ----------
@@ -178,7 +170,7 @@ export function Field({ label, hint, error, children, htmlFor }: { label: ReactN
 }
 
 const inputClass =
-  "w-full rounded-xl bg-panel-2 px-3.5 text-sm text-fg ring-1 ring-line outline-none placeholder:text-subtle transition focus:ring-2 focus:ring-accent/60 disabled:opacity-60";
+  "w-full rounded-md bg-panel px-3 text-sm text-fg ring-1 ring-inset ring-line-strong outline-none placeholder:text-subtle transition focus:ring-2 focus:ring-accent disabled:bg-panel-2 disabled:opacity-70";
 
 export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
   return <input {...rest} className={clsx(inputClass, "h-10", className)} />;
@@ -190,7 +182,7 @@ export function Textarea({ className, ...rest }: TextareaHTMLAttributes<HTMLText
 
 export function Select({ className, children, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
-    <select {...rest} className={clsx(inputClass, "h-10 appearance-none pr-8", className)}>
+    <select {...rest} className={clsx(inputClass, "select h-10 pr-8", className)}>
       {children}
     </select>
   );
@@ -207,33 +199,115 @@ export function Switch({ checked, onChange, disabled, label }: { checked: boolea
       onClick={() => onChange(!checked)}
       className={clsx(
         "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50",
-        checked ? "bg-gradient-accent" : "bg-line-strong",
+        checked ? "bg-ok-fill" : "bg-line-strong",
       )}
     >
-      <span className={clsx("inline-block size-5 rounded-full bg-white shadow transition", checked ? "translate-x-5" : "translate-x-0.5")} />
+      <span className={clsx("inline-block size-5 rounded-full bg-white transition", checked ? "translate-x-5" : "translate-x-0.5")} />
     </button>
   );
 }
 
-export function Segmented<T extends string>({ value, onChange, options, size = "md" }: { value: T; onChange: (v: T) => void; options: { value: T; label: ReactNode; icon?: LucideIcon }[]; size?: "sm" | "md" }) {
+export function Segmented<T extends string>({ value, onChange, options, size = "md", label, className }: { value: T; onChange: (v: T) => void; options: { value: T; label: ReactNode; title?: string }[]; size?: "sm" | "md"; label?: string; className?: string }) {
   return (
-    <div className="inline-flex max-w-full flex-wrap rounded-xl bg-panel-2 p-1 ring-1 ring-line">
+    <div role="group" aria-label={label} className={clsx("inline-flex max-w-full flex-wrap rounded-md bg-line p-0.5", className)}>
       {options.map((o) => (
         <button
           key={o.value}
           type="button"
+          aria-pressed={value === o.value}
+          aria-label={o.title}
+          title={o.title}
           onClick={() => onChange(o.value)}
           className={clsx(
-            "inline-flex shrink-0 items-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition",
-            size === "sm" ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm",
-            value === o.value ? "bg-panel-solid text-fg shadow-sm ring-1 ring-line" : "text-muted hover:text-fg",
+            "inline-flex shrink-0 grow items-center justify-center gap-1.5 rounded font-medium whitespace-nowrap transition focus-visible:outline-2 focus-visible:outline-accent",
+            size === "sm" ? "h-7 px-2.5 text-[13px]" : "h-8 px-3.5 text-sm",
+            value === o.value ? "bg-raised text-fg" : "text-muted hover:text-fg",
           )}
         >
-          {o.icon && <o.icon className="size-3.5" />}
           {o.label}
         </button>
       ))}
     </div>
+  );
+}
+
+// Radio is the mark in front of one of several choices.
+export function Radio({ on }: { on: boolean }) {
+  return (
+    <span aria-hidden className={clsx("flex size-[18px] shrink-0 items-center justify-center rounded-full ring-inset", on ? "bg-accent-fill" : "ring-[1.5px] ring-line-strong")}>
+      {on && <span className="size-2 rounded-full bg-white" />}
+    </span>
+  );
+}
+
+export interface Choice {
+  value: string;
+  label: string;
+  note?: string;
+}
+
+// Choices lays the options out to press one, where a menu would hide them.
+export function Choices({ label, options, value, onChange, className }: { label: string; options: Choice[]; value: string; onChange: (v: string) => void; className?: string }) {
+  return (
+    <div role="radiogroup" aria-label={label} className={clsx("grid grid-cols-2 gap-2 sm:grid-cols-4", className)}>
+      {options.map((o) => {
+        const on = o.value === value;
+        return (
+          <button
+            key={o.value}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            onClick={() => onChange(o.value)}
+            className={clsx("min-w-0 rounded-md px-3 py-2 text-left ring-inset transition focus-visible:outline-2 focus-visible:outline-accent", on ? "ring-2 ring-accent" : "ring-1 ring-line-strong hover:bg-panel-2")}
+          >
+            <span className={clsx("block truncate text-sm", on && "font-medium")}>{o.label}</span>
+            {o.note && <span className="block truncate text-xs text-muted">{o.note}</span>}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// CheckChip is one of several things that can each be on.
+export function CheckChip({ checked, onChange, icon: Icon, title, children }: { checked: boolean; onChange: () => void; icon?: LucideIcon; title?: string; children: ReactNode }) {
+  const Mark = checked ? Check : Icon;
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      title={title}
+      onClick={onChange}
+      className={clsx("inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-sm ring-inset transition focus-visible:outline-2 focus-visible:outline-accent", checked ? "bg-accent/10 font-medium text-accent" : "text-muted ring-1 ring-line-strong hover:bg-panel-2")}
+    >
+      {Mark && <Mark className="size-4" />}
+      {children}
+    </button>
+  );
+}
+
+// SwitchRow is one setting that is on or off.
+export function SwitchRow({ label, hint, checked, onChange, disabled }: { label: string; hint?: ReactNode; checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+  return (
+    <div className="flex items-center justify-between gap-4 py-3">
+      <div className="min-w-0">
+        <p className="text-sm">{label}</p>
+        {hint && <p className="text-[13px] text-muted">{hint}</p>}
+      </div>
+      <Switch checked={checked} onChange={onChange} disabled={disabled} label={label} />
+    </div>
+  );
+}
+
+// Outcome tells how a test or a save went.
+export function Outcome({ result }: { result: { ok: boolean; text: string } | null }) {
+  if (!result) return null;
+  return (
+    <p role="status" className={clsx("text-[13px]", result.ok ? "text-ok" : "text-bad")}>
+      {result.text}
+    </p>
   );
 }
 
@@ -248,7 +322,7 @@ export function PinInput({ value, onChange, maxLength = 8, ...rest }: Omit<Input
       value={value}
       maxLength={maxLength}
       onChange={(e) => onChange(e.target.value.replace(/\D/g, ""))}
-      className="font-mono tracking-[0.4em]"
+      className="font-mono tracking-[0.4em] placeholder:font-sans placeholder:tracking-normal"
     />
   );
 }
@@ -262,9 +336,7 @@ export function Spinner({ className }: { className?: string }) {
 export function Empty({ icon: Icon, title, children }: { icon: LucideIcon; title: string; children?: ReactNode }) {
   return (
     <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
-      <div className="mb-4 flex size-14 items-center justify-center rounded-2xl bg-panel-2 ring-1 ring-line">
-        <Icon className="size-6 text-subtle" />
-      </div>
+      <Icon className="mb-3 size-7 text-subtle" strokeWidth={1.5} />
       <p className="font-medium">{title}</p>
       {children && <div className="mt-1 max-w-sm text-sm text-muted">{children}</div>}
     </div>
@@ -310,7 +382,7 @@ export function CopyButton({ text, label = "复制", className, size = "sm" }: {
 
 export function Alert({ tone, title, children, action, icon: Icon }: { tone: Tone; title: ReactNode; children?: ReactNode; action?: ReactNode; icon?: LucideIcon }) {
   return (
-    <div className={clsx("flex flex-col gap-3 rounded-2xl px-4 py-3.5 ring-1 ring-inset sm:flex-row sm:items-center", toneClass[tone])}>
+    <div className={clsx("flex flex-col gap-3 rounded-md px-4 py-3 sm:flex-row sm:items-center", toneClass[tone])}>
       <div className="flex min-w-0 flex-1 items-start gap-3">
         {Icon && <Icon className="mt-0.5 size-5 shrink-0" />}
         <div className="min-w-0">
@@ -325,7 +397,7 @@ export function Alert({ tone, title, children, action, icon: Icon }: { tone: Ton
 
 // ---------- Modal ----------
 
-export function Modal({ open, onClose, title, description, children, footer, tone, size = "md" }: { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children?: ReactNode; footer?: ReactNode; tone?: "danger"; size?: "md" | "lg" }) {
+export function Modal({ open, onClose, title, description, children, footer, size = "md" }: { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children?: ReactNode; footer?: ReactNode; size?: "md" | "lg" }) {
   const titleId = useId();
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -338,11 +410,11 @@ export function Modal({ open, onClose, title, description, children, footer, ton
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-labelledby={titleId}>
-      <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose} />
+    // m-0: the page may space its children apart, and this is one of them.
+    <div className="fixed inset-0 z-50 m-0! flex items-end justify-center p-0 sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <div className="absolute inset-0 bg-black/40" onClick={onClose} />
       {/* At most the viewport's height: the title and buttons stay, the body scrolls. */}
-      <div ref={panel} className={clsx("animate-in relative flex max-h-[92dvh] w-full flex-col rounded-t-3xl bg-panel-solid shadow-2xl ring-1 ring-line sm:max-h-[calc(100dvh-2rem)] sm:rounded-3xl", size === "lg" ? "max-w-2xl" : "max-w-md")}>
-        {tone === "danger" && <div className="h-1 shrink-0 rounded-t-3xl bg-bad" />}
+      <div ref={panel} className={clsx("animate-in relative flex max-h-[92dvh] w-full flex-col rounded-t-lg bg-panel shadow-float ring-1 ring-line sm:max-h-[calc(100dvh-2rem)] sm:rounded-lg", size === "lg" ? "max-w-2xl" : "max-w-md")}>
         <div className="flex shrink-0 items-start justify-between gap-4 px-6 pt-6">
           <div>
             <h3 id={titleId} className="text-lg font-semibold tracking-tight">
@@ -367,13 +439,12 @@ export function ConfirmModal({ open, onClose, onConfirm, title, description, con
       onClose={onClose}
       title={title}
       description={description}
-      tone={danger ? "danger" : undefined}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
             取消
           </Button>
-          <Button variant={danger ? "danger" : "primary"} onClick={onConfirm} loading={loading} data-autofocus>
+          <Button variant={danger ? "hangup" : "primary"} onClick={onConfirm} loading={loading} data-autofocus>
             {confirmLabel}
           </Button>
         </>
@@ -413,12 +484,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         {items.map((t) => (
           <div
             key={t.id}
-            className={clsx(
-              "animate-in pointer-events-auto flex max-w-md items-center gap-2.5 rounded-2xl bg-panel-solid px-4 py-3 text-sm shadow-2xl ring-1",
-              t.tone === "ok" && "ring-ok/30",
-              t.tone === "bad" && "ring-bad/30",
-              t.tone === "info" && "ring-line",
-            )}
+            className="animate-in pointer-events-auto flex max-w-md items-center gap-2.5 rounded-lg bg-panel px-4 py-3 text-sm shadow-float ring-1 ring-line"
           >
             <Dot tone={t.tone === "bad" ? "bad" : t.tone === "ok" ? "ok" : "info"} />
             <span>{t.text}</span>
@@ -435,13 +501,8 @@ export function useToast(): ToastApi {
   return ctx;
 }
 
-// ProBadge marks features only shown in professional mode.
-export function ProBadge() {
-  return <span className="rounded-md bg-accent-2/15 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-accent-2 uppercase ring-1 ring-accent-2/25">Pro</span>;
-}
-
 // PeerAvatar is a contact's photo or an organisation's logo.
-export function PeerAvatar({ src, size = "md", className }: { src: string; size?: "sm" | "md" | "lg" | "xl"; className?: string }) {
-  const sizes = { sm: "size-8 rounded-xl", md: "size-10 rounded-2xl", lg: "size-12 rounded-2xl", xl: "size-14 rounded-2xl" };
-  return <img src={src} alt="" loading="lazy" draggable={false} className={clsx("shrink-0 bg-white object-cover ring-1 ring-line", sizes[size], className)} />;
+export function PeerAvatar({ src, size = "md", className }: { src: string; size?: "sm" | "md" | "lg" | "xl" | "2xl"; className?: string }) {
+  const sizes = { sm: "size-8", md: "size-10", lg: "size-12", xl: "size-14", "2xl": "size-20" };
+  return <img src={src} alt="" loading="lazy" draggable={false} className={clsx("shrink-0 rounded-full bg-white object-cover ring-1 ring-line", sizes[size], className)} />;
 }

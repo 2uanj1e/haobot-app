@@ -1,88 +1,97 @@
 import clsx from "clsx";
+import type { ReactNode } from "react";
 import type { Tone } from "../lib/format";
 
-const barTone: Record<Tone, string> = { ok: "bg-ok", warn: "bg-warn", bad: "bg-bad", info: "bg-info", muted: "bg-subtle" };
+const barTone: Record<Tone, string> = { ok: "bg-fg", warn: "bg-warn", bad: "bg-bad", info: "bg-info", muted: "bg-subtle" };
 
-// SignalBars draws 4 bars, `bars` of them lit.
+// SignalBars draws 4 bars, `bars` of them lit, as a phone's status bar does.
 export function SignalBars({ bars, tone, className, label }: { bars: number; tone: Tone; className?: string; label?: string }) {
   return (
-    <div className={clsx("flex items-end gap-[3px]", className)} role="img" aria-label={label ?? `信号 ${bars}/4 格`} title={label}>
+    <span className={clsx("inline-flex items-end gap-[2px]", className)} role="img" aria-label={label ?? `信号 ${bars}/4 格`} title={label}>
       {[1, 2, 3, 4].map((i) => (
-        <span key={i} className={clsx("w-[5px] rounded-sm transition-all", i <= bars ? barTone[tone] : "bg-line-strong")} style={{ height: `${i * 25}%` }} />
+        <span key={i} className={clsx("w-[3px] rounded-[1px]", i <= bars ? barTone[tone] : "bg-line-strong")} style={{ height: `${i * 25}%` }} />
       ))}
-    </div>
+    </span>
   );
 }
 
-// Gauge is a semicircular meter for a value in [min, max].
-export function Gauge({ value, min, max, label, unit, tone }: { value: number | null; min: number; max: number; label: string; unit: string; tone: Tone }) {
-  const ratio = value === null ? 0 : Math.min(1, Math.max(0, (value - min) / (max - min)));
-  const r = 52;
-  const len = Math.PI * r;
-  const color = { ok: "var(--ok)", warn: "var(--warn)", bad: "var(--bad)", info: "var(--info)", muted: "var(--subtle)" }[tone];
+// Scale places a value between a bad end and a good end, with the bounds
+// that matter marked on the line.
+export function Scale({ value, min, max, marks, tone }: { value: number | null; min: number; max: number; marks: number[]; tone: Tone }) {
+  const at = (v: number) => `${Math.min(1, Math.max(0, (v - min) / (max - min))) * 100}%`;
   return (
-    <div className="relative mx-auto w-full max-w-[220px]">
-      <svg viewBox="0 0 128 72" className="w-full overflow-visible">
-        <defs>
-          <linearGradient id="gauge-track" x1="0" x2="1">
-            <stop offset="0" stopColor="var(--accent)" />
-            <stop offset="1" stopColor="var(--accent-2)" />
-          </linearGradient>
-        </defs>
-        <path d="M12 64 A52 52 0 0 1 116 64" fill="none" stroke="var(--line-strong)" strokeWidth="9" strokeLinecap="round" />
-        <path
-          d="M12 64 A52 52 0 0 1 116 64"
-          fill="none"
-          stroke={tone === "muted" ? color : "url(#gauge-track)"}
-          strokeWidth="9"
-          strokeLinecap="round"
-          strokeDasharray={`${len * ratio} ${len}`}
-          className="transition-all duration-700"
-        />
-      </svg>
-      <div className="absolute inset-x-0 bottom-0 text-center">
-        <div className="text-3xl font-semibold tracking-tight tabular-nums">
-          {value === null ? "—" : value}
-          <span className="ml-1 text-sm font-normal text-muted">{value === null ? "" : unit}</span>
-        </div>
-        <div className="text-xs font-medium" style={{ color }}>
-          {label}
-        </div>
-      </div>
+    <div className="relative h-5" aria-hidden>
+      <div className="absolute inset-x-0 top-2 h-1 rounded-full bg-line" />
+      {value !== null && <div className={clsx("absolute top-2 left-0 h-1 rounded-full", barTone[tone])} style={{ width: at(value) }} />}
+      {marks.map((m) => (
+        <span key={m} className="absolute top-1 h-3 w-px bg-line-strong" style={{ left: at(m) }} />
+      ))}
+      {value !== null && <span className={clsx("absolute top-1 size-3 -translate-x-1/2 rounded-full ring-2 ring-panel", barTone[tone])} style={{ left: at(value) }} />}
     </div>
   );
 }
 
-// Meter is a thin horizontal progress bar.
+// Meter is a thin horizontal bar of how full something is.
 export function Meter({ value, max, warnAt = 0.8 }: { value: number; max: number; warnAt?: number }) {
   const ratio = max > 0 ? Math.min(1, value / max) : 0;
   return (
-    <div className="h-2 w-full overflow-hidden rounded-full bg-line-strong/60">
-      <div className={clsx("h-full rounded-full transition-all duration-700", ratio >= warnAt ? "bg-warn" : "bg-gradient-accent")} style={{ width: `${ratio * 100}%` }} />
+    <div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
+      <div className={clsx("h-full rounded-full", ratio >= warnAt ? "bg-warn" : "bg-accent")} style={{ width: `${ratio * 100}%` }} />
     </div>
   );
 }
 
-// Donut draws category shares.
-export function Donut({ data, size = 132 }: { data: { label: string; value: number; color: string }[]; size?: number }) {
-  const total = data.reduce((s, d) => s + d.value, 0);
-  const r = 46;
-  const c = 2 * Math.PI * r;
-  let offset = 0;
+export interface Part {
+  label: string;
+  value: number;
+  className: string; // the background of its share, listed in full
+  onClick?: () => void;
+}
+
+// Shares splits one number into its parts: a bar cut in proportion, and under
+// it what each piece is.
+export function Shares({ title, unit, total, parts, empty }: { title: ReactNode; unit: string; total: number; parts: Part[]; empty: string }) {
+  const shown = parts.filter((p) => p.value > 0);
   return (
-    <svg viewBox="0 0 120 120" width={size} height={size} className="shrink-0 -rotate-90">
-      <circle cx="60" cy="60" r={r} fill="none" stroke="var(--line-strong)" strokeWidth="14" />
-      {total > 0 &&
-        data.map((d) => {
-          const len = (d.value / total) * c;
-          const el = (
-            <circle key={d.label} cx="60" cy="60" r={r} fill="none" stroke={d.color} strokeWidth="14" strokeDasharray={`${Math.max(0, len - 1.5)} ${c}`} strokeDashoffset={-offset}>
-              <title>{`${d.label}：${d.value}`}</title>
-            </circle>
-          );
-          offset += len;
-          return el;
-        })}
-    </svg>
+    <div>
+      <div className="flex items-baseline gap-1.5">
+        <span className="text-[13px] text-muted">{title}</span>
+        <span className="text-2xl font-semibold tracking-tight tabular-nums">{total}</span>
+        <span className="text-[13px] text-muted">{unit}</span>
+      </div>
+      {total === 0 ? (
+        <p className="mt-1 text-[13px] text-subtle">{empty}</p>
+      ) : (
+        <>
+          <div className="mt-2 flex h-2.5 gap-[2px] overflow-hidden rounded-[3px]" aria-hidden>
+            {shown.map((p) => (
+              <span key={p.label} className={clsx("min-w-1.5", p.className)} style={{ flexGrow: p.value, flexBasis: 0 }} />
+            ))}
+          </div>
+          <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[13px]">
+            {shown.map((p) => {
+              const text = (
+                <>
+                  <span className={clsx("size-2 rounded-[2px]", p.className)} />
+                  <span className="text-muted">{p.label}</span>
+                  <span className="font-medium tabular-nums">{p.value}</span>
+                </>
+              );
+              return (
+                <li key={p.label}>
+                  {p.onClick ? (
+                    <button type="button" onClick={p.onClick} className="flex items-center gap-1.5 rounded hover:underline">
+                      {text}
+                    </button>
+                  ) : (
+                    <span className="flex items-center gap-1.5">{text}</span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+    </div>
   );
 }

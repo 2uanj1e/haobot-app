@@ -57,35 +57,25 @@ export function sendState(d: DeviceStatus | undefined): { ok: boolean; reason: s
   return { ok: true, reason: "" };
 }
 
-// DeviceColor tells devices apart at a glance; classes are listed in full so
+// CardColor tells SIM cards apart at a glance; classes are listed in full so
 // the build keeps them.
-export interface DeviceColor {
-  avatar: string; // background and text of the avatar
-  ring: string; // ring around a selected item
-  text: string;
+export interface CardColor {
+  disc: string;
+  line: string; // the outline of a .sim
 }
 
-const palette: DeviceColor[] = [
-  { avatar: "bg-cyan-500/15 text-cyan-600 dark:text-cyan-300", ring: "ring-cyan-500/50", text: "text-cyan-600 dark:text-cyan-300" },
-  { avatar: "bg-violet-500/15 text-violet-600 dark:text-violet-300", ring: "ring-violet-500/50", text: "text-violet-600 dark:text-violet-300" },
-  { avatar: "bg-amber-500/15 text-amber-600 dark:text-amber-300", ring: "ring-amber-500/50", text: "text-amber-600 dark:text-amber-300" },
-  { avatar: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300", ring: "ring-emerald-500/50", text: "text-emerald-600 dark:text-emerald-300" },
-  { avatar: "bg-rose-500/15 text-rose-600 dark:text-rose-300", ring: "ring-rose-500/50", text: "text-rose-600 dark:text-rose-300" },
-  { avatar: "bg-sky-500/15 text-sky-600 dark:text-sky-300", ring: "ring-sky-500/50", text: "text-sky-600 dark:text-sky-300" },
+const palette: CardColor[] = [
+  { disc: "bg-card-1", line: "[--sim-line:var(--card-1)]" },
+  { disc: "bg-card-2", line: "[--sim-line:var(--card-2)]" },
+  { disc: "bg-card-3", line: "[--sim-line:var(--card-3)]" },
+  { disc: "bg-card-4", line: "[--sim-line:var(--card-4)]" },
 ];
 
-// deviceColor picks a stable colour from the device id (the IMEI).
-export function deviceColor(id: string): DeviceColor {
-  let h = 0;
-  for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-  return palette[h % palette.length];
-}
-
-// deviceTag is a short label for the avatar: the last two digits of the
-// IMEI, which stay the same however the device is renamed.
-export function deviceTag(d: DeviceStatus): string {
-  const digits = (d.imei || d.id).replace(/\D/g, "");
-  return digits.slice(-2) || "?";
+// cardMark is a card's number and colour. Both follow the gateway's order, as
+// in the iPhone app, so a card looks the same in both places.
+export function cardMark(status: Status | undefined, id: string): { number: number; color: CardColor } | null {
+  const i = knownDevices(status).findIndex((d) => d.id === id);
+  return i < 0 ? null : { number: i + 1, color: palette[i % palette.length] };
 }
 
 // deviceSubtitle identifies a device by number, or by IMEI when the SIM

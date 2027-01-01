@@ -80,7 +80,7 @@ func (s *Server) assistantSettings(r *http.Request, cfg assistant.Config) assist
 	} else if out.Endpoint, err = cfg.Endpoint(llm); err != nil {
 		out.Problem = err.Error()
 	} else if cfg.Key(llm) == "" {
-		out.Problem = "还没有 API Key：在这里填写，或在“智能分类”里配置"
+		out.Problem = "还没有 API Key：在这里填写，或在“短信分类”里配置"
 	}
 	return out
 }

@@ -1,7 +1,7 @@
 import clsx from "clsx";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Bot, Grid3x3, Hand, Headphones, Loader2, Mic, MicOff, Pause, Phone, PhoneIncoming, PhoneOff, Play, Repeat2, Volume2 } from "lucide-react";
+import { Bot, Grip, Hand, Headphones, Loader2, Mic, MicOff, Pause, Phone, PhoneOff, Play, Repeat2 } from "lucide-react";
 import { api, type AssistantLive, type DeviceStatus, type LiveCall } from "../lib/api";
 import { useStatus } from "../lib/hooks";
 import { callAudio, pageStream, useCallAudio } from "../lib/callAudio";
@@ -18,6 +18,9 @@ import { usePrefs } from "../lib/prefs";
 import { QueueGreeting, QueueOpening } from "./QueueHandoff";
 import { Popover } from "./Popover";
 import { SignalBars } from "./Visuals";
+import { CardName } from "./DeviceIdentity";
+import { Keypad } from "./Keypad";
+import { Transcript } from "./Transcript";
 
 const stateLabel: Record<LiveCall["state"], string> = {
   dialing: "正在呼叫…",
@@ -149,7 +152,7 @@ export function CallCenter({ liveUpdates }: { liveUpdates: boolean }) {
   // Tab title flashes while the call needs attention, even in the background.
   useEffect(() => {
     if (!ringing && !alert) return;
-    const label = alert || `📞 来电 ${ringing?.c.name || ringing?.c.number || ""}`;
+    const label = alert || `来电 ${ringing?.c.name || ringing?.c.number || ""}`;
     const base = document.title;
     let on = false;
     const id = setInterval(() => {
@@ -233,18 +236,18 @@ function IncomingCall({ d, c, current, act }: CallLeg & { current?: CallLeg; act
   const crossCardAI = !!current && !sameCard && withAI(current);
   return (
     <div className="fixed inset-x-0 top-4 z-[65] flex justify-center px-4" role="alertdialog" aria-label="来电">
-      <div className="animate-in max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto rounded-3xl bg-panel-solid p-5 shadow-2xl ring-1 ring-ok/40">
+      <div className="animate-in max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto rounded-lg bg-panel p-5 shadow-float ring-1 ring-line">
         <div className="flex items-center gap-4">
-          <div className="relative flex size-14 shrink-0 items-center justify-center rounded-2xl bg-ok/15 text-ok">
-            <span className="absolute inset-0 animate-ping rounded-2xl bg-ok/20" />
-            {c.avatar ? <PeerAvatar src={c.avatar} size="xl" className="relative" /> : <PhoneIncoming className="relative size-7" />}
-          </div>
+          {c.avatar && <PeerAvatar src={c.avatar} size="xl" />}
           <div className="min-w-0">
-            <p className="text-xs text-muted">{current ? "新来电" : "来电"} · {d.name}</p>
-            <p className="truncate text-xl font-semibold tracking-tight tabular-nums">{c.name || c.number || "未知号码"}</p>
+            <p className="flex items-center gap-1.5 text-[13px] text-muted">
+              {current ? "又有人打来" : "来电"}
+              <CardName id={d.id} />
+            </p>
+            <p className="truncate text-2xl font-semibold tracking-tight tabular-nums">{c.name || c.number || "未知号码"}</p>
             {c.name && <p className="truncate text-sm text-muted tabular-nums">{c.number}</p>}
-            {crossCardAI && !blocked && <p className="mt-0.5 text-[11px] text-subtle">另一张卡的 AI 代接将继续通话</p>}
-            {blocked && <p className="mt-0.5 text-[11px] text-subtle">iPhone 正在用这张卡通话，要接听请在 iPhone 上操作</p>}
+            {crossCardAI && !blocked && <p className="mt-0.5 text-xs text-muted">另一张卡上的 AI 会继续说</p>}
+            {blocked && <p className="mt-0.5 text-xs text-muted">iPhone 正在用这张卡通话，要在 iPhone 上接</p>}
           </div>
         </div>
         <CallTexts c={c} className="mt-3" />
@@ -261,7 +264,7 @@ function IncomingCall({ d, c, current, act }: CallLeg & { current?: CallLeg; act
               {crossCardAI ? "直接接听" : "保持并接听"}
             </Button>
             <Button variant="secondary" size="sm" icon={Phone} loading={busy === "answer-end"} onClick={() => answer(false, "answer-end")}>
-              {crossCardAI ? "结束AI并接听" : "挂断并接听"}
+              {crossCardAI ? "结束 AI 并接听" : "挂断并接听"}
             </Button>
           </div>
         ) : (
@@ -274,37 +277,27 @@ function IncomingCall({ d, c, current, act }: CallLeg & { current?: CallLeg; act
             </Button>
           </div>
         )}
-        {!others.length && answerAt ? (
-          <div className="mt-3 flex items-center justify-between gap-2 rounded-2xl bg-accent/10 px-3 py-2 text-xs text-accent">
-            <span className="flex items-center gap-1.5">
-              <Bot className="size-4" />
-              {left > 0 ? `${left} 秒后 AI 助手接听` : "AI 助手正在接听…"}
-            </span>
-            <span className="flex gap-1">
-              <Button size="sm" variant="ghost" loading={busy === "assistant/skip"} onClick={() => send("assistant/skip")}>
-                不用 AI
-              </Button>
-              <Button size="sm" loading={busy === "assistant"} onClick={() => send("assistant")}>
-                现在接
+        {!others.length && (
+          <div className="mt-4 flex items-center justify-between gap-2 border-t border-line pt-2 text-[13px]">
+            <span className="text-muted tabular-nums">{answerAt ? (left > 0 ? `${left} 秒后 AI 接` : "AI 正在接…") : ""}</span>
+            <span className="-mr-3 flex">
+              {answerAt && (
+                <Button size="sm" variant="ghost" loading={busy === "assistant/skip"} onClick={() => send("assistant/skip")}>
+                  别让 AI 接
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" loading={busy === "assistant"} onClick={() => send("assistant")}>
+                {answerAt ? "AI 现在就接" : "让 AI 接"}
               </Button>
             </span>
           </div>
-        ) : !others.length ? (
-          <div className="mt-3 flex items-center justify-between gap-2">
-            <p className="text-[11px] text-subtle">接听后用这台电脑的麦克风和扬声器通话，建议戴耳机</p>
-            <Button size="sm" variant="ghost" icon={Bot} loading={busy === "assistant"} onClick={() => send("assistant")}>
-              交给 AI
-            </Button>
-          </div>
-        ) : null}
+        )}
       </div>
     </div>
   );
 }
 
 const assistantGiveUpMs = 20_000;
-
-const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
 
 function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { held: CallLeg[]; takeable: CallLeg[]; allowReplay: boolean; fresh: boolean; act: Act }) {
   const toast = useToast();
@@ -321,7 +314,7 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
   const taken = cardTaken({ d, c });
   const [taking, setTaking] = useState(false);
   const [queueBusy, setQueueBusy] = useState(false);
-  const { speakOnHuman } = usePrefs();
+  const { speakOnHuman, pro } = usePrefs();
   const queued = !!c.queue || (mine && audio.queueBlocked);
   const canQueue = !ai && !c.incoming && c.state === "active" && mine && audio.phase === "live" && (queued || d.calls.length === 1);
   const alert = queueAlert(c.queue);
@@ -417,8 +410,10 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
     if (!d.audio.active) return "等待模组的声音…";
     if (!audio.rx) return "已连接，还没有收到对方的声音";
     if (!audio.micOk) return audio.error;
-    return audio.muted ? "已静音" : "声音已连接";
+    return audio.muted ? "已静音" : ""; // the sound is there: nothing to say
   }
+
+  const note = audioNote();
 
   // handoff: the owner's voice is not reaching the call; a microphone takes a moment to open
   const unheard = useLasting(mine && !ai && (audio.phase === "error" || (!queued && audio.phase === "live" && !audio.micOk)), 2000);
@@ -432,7 +427,7 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
   return (
     <div className="fixed inset-x-0 bottom-20 z-[60] flex max-h-[calc(100dvh-6rem)] flex-col items-center gap-2 overflow-y-auto px-4 py-1 lg:bottom-6">
       {held.map((h) => (
-        <div key={h.c.generation} className="animate-in flex w-full max-w-xl shrink-0 items-center gap-3 rounded-2xl bg-panel-solid px-4 py-2 shadow-lg ring-1 ring-line">
+        <div key={h.c.generation} className="animate-in flex w-full max-w-xl shrink-0 items-center gap-3 rounded-lg bg-panel px-4 py-2 shadow-float ring-1 ring-line">
           <Pause className="size-4 shrink-0 text-warn" />
           <p className="min-w-0 flex-1 truncate text-xs font-medium tabular-nums">
             已保持 · {h.c.name || h.c.number || "未知号码"}
@@ -449,7 +444,7 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
         </div>
       ))}
       {takeable.map((a) => (
-        <div key={a.c.generation} className="animate-in flex w-full max-w-xl shrink-0 items-center gap-3 rounded-2xl bg-panel-solid px-4 py-2 shadow-lg ring-1 ring-line">
+        <div key={a.c.generation} className="animate-in flex w-full max-w-xl shrink-0 items-center gap-3 rounded-lg bg-panel px-4 py-2 shadow-float ring-1 ring-line">
           <Bot className="size-4 shrink-0 text-accent" />
           <p className="min-w-0 flex-1 truncate text-xs font-medium tabular-nums">
             {withAI(a) ? assistantPhase[a.d.assistant?.phase ?? ""] || "AI 接听中" : "没有人在接听"} · {a.c.name || a.c.number || "未知号码"}
@@ -463,11 +458,9 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
           </Button>
         </div>
       ))}
-      <div className="animate-in flex w-full max-w-xl shrink-0 flex-wrap items-center gap-3 rounded-3xl bg-panel-solid px-4 py-3 shadow-2xl ring-1 ring-accent/40">
+      <div className="animate-in flex w-full max-w-xl shrink-0 flex-wrap items-center gap-3 rounded-lg bg-panel px-4 py-3 shadow-float ring-1 ring-line">
         {ai && <AssistantTranscript ai={ai} />}
-        <div className={clsx("flex size-10 shrink-0 items-center justify-center rounded-2xl", ai ? "bg-accent/15 text-accent" : "bg-ok/15 text-ok")}>
-          {ai ? <Bot className="size-5" /> : c.state === "active" ? <Volume2 className="size-5" /> : <Loader2 className="size-5 animate-spin" />}
-        </div>
+        {c.avatar ? <PeerAvatar src={c.avatar} /> : ai ? <Bot className="size-5 shrink-0 text-muted" /> : c.state === "active" ? <Phone className="size-5 shrink-0 text-ok" /> : <Loader2 className="size-5 shrink-0 animate-spin text-muted" />}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <p className="min-w-0 truncate text-sm font-semibold tabular-nums">
@@ -476,15 +469,15 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
             {signal && <SignalBars bars={signal.bars} tone={signalTone} label={signal.label} className="h-3 shrink-0" />}
           </div>
           <p className="truncate text-xs text-muted">
-            {ai && <span className="font-medium text-accent">{assistantPhase[ai.phase] || "AI 接听中"} · </span>}
+            {ai && <span className="font-medium text-fg">{assistantPhase[ai.phase] || "AI 接听中"} · </span>}
             <span className={clsx("font-medium tabular-nums", c.state === "active" && !swapping ? "text-ok" : "text-fg")}>{swapping ? "切换中…" : c.state === "active" ? duration(c.answeredAt) : stateLabel[c.state]}</span>
-            {soundLabel(c) && (
+            {pro && soundLabel(c) && (
               <span className="text-subtle" title="对方声音的编码和采样率">
                 {" · "}
                 {soundLabel(c)}
               </span>
             )}
-            <span className="text-subtle"> · {audioNote()}</span>
+            {note && <span className="text-subtle"> · {note}</span>}
           </p>
           {unheard && (
             <p role="alert" className="text-xs font-medium text-bad">
@@ -500,24 +493,24 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
             </p>
           )}
           {mine && audio.micSilent && !queued && (
-            <p className="truncate text-[11px] font-medium text-warn" title="macOS：系统设置 → 隐私与安全性 → 麦克风，打开浏览器；系统设置 → 声音 → 输入，确认选对麦克风">
+            <p className="truncate text-xs font-medium text-warn" title="macOS：系统设置 → 隐私与安全性 → 麦克风，打开浏览器；系统设置 → 声音 → 输入，确认选对麦克风">
               没有检测到麦克风声音：请检查系统的麦克风权限和输入设备，或在“电话”页换一个麦克风
             </p>
           )}
-          {d.audio.active && (
-            <p className={clsx("truncate font-mono text-[10px]", d.audio.rxPerSecond < 1.6 * d.audio.rate || d.audio.maxGapMs > 200 ? "text-warn" : "text-subtle")} title={`下行字节数（正常约 ${2 * d.audio.rate}/秒）、最长中断、网页麦克风帧数 / 程序补的静音帧数`}>
+          {pro && d.audio.active && (
+            <p className={clsx("truncate text-[11px] tabular-nums", d.audio.rxPerSecond < 1.6 * d.audio.rate || d.audio.maxGapMs > 200 ? "text-warn" : "text-subtle")} title={`下行字节数（正常约 ${2 * d.audio.rate}/秒）、最长中断、网页麦克风帧数 / 程序补的静音帧数`}>
               下行 {d.audio.rxPerSecond} B/s · 最长中断 {d.audio.maxGapMs} ms · 麦克风 {d.audio.micFrames} / 静音 {d.audio.fillFrames} · 已收 {audio.rx} 帧
             </p>
           )}
-          {mine && audio.micInfo && (
-            <p className="truncate font-mono text-[10px] text-subtle" title="正在使用的麦克风和采样率">
+          {pro && mine && audio.micInfo && (
+            <p className="truncate text-[11px] text-subtle" title="正在使用的麦克风和采样率">
               {audio.micInfo}
             </p>
           )}
         </div>
         {mine && audio.phase === "live" && audio.micOk && !queued && (
           <div className="hidden h-6 w-1.5 flex-col justify-end overflow-hidden rounded-full bg-line-strong sm:flex" title="麦克风音量">
-            <div className="w-full rounded-full bg-ok transition-all" style={{ height: `${Math.round(audio.level * 100)}%` }} />
+            <div className="w-full bg-ok-fill transition-all" style={{ height: `${Math.round(audio.level * 100)}%` }} />
           </div>
         )}
         {!c.onPhone && (
@@ -534,11 +527,11 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
             )}
             {!ai && mine && audio.micOk && !queued && <IconButton icon={audio.muted ? MicOff : Mic} label={audio.muted ? "取消静音" : "静音"} onClick={() => callAudio.setMuted(!audio.muted)} className={clsx(audio.muted && "bg-warn/15 text-warn")} />}
             {!ai && (c.state === "active" || c.state === "held") && (
-              <Button size="sm" variant={c.state === "held" ? "success" : "ghost"} icon={c.state === "held" ? Play : Pause} loading={holding} disabled={c.state === "held" && taken} onClick={toggleHold}>
+              <Button size="sm" variant={c.state === "held" ? "success" : "secondary"} icon={c.state === "held" ? Play : Pause} loading={holding} disabled={c.state === "held" && taken} onClick={toggleHold}>
                 {c.state === "held" ? "继续" : "保持"}
               </Button>
             )}
-            {c.state === "active" && !queued && <IconButton ref={padAnchor} icon={Grid3x3} label="拨号盘" onClick={() => setPad(!pad)} />}
+            {c.state === "active" && !queued && <IconButton ref={padAnchor} icon={Grip} label="拨号盘" onClick={() => setPad(!pad)} />}
             <Button variant="hangup" size="sm" icon={PhoneOff} loading={hanging} onClick={hangup}>
               {progress ? "停止重拨" : "挂断"}
             </Button>
@@ -546,18 +539,18 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
         )}
         <CallTexts c={c} className="w-full" />
         {progress && (
-          <p className="flex w-full items-center gap-2 text-xs font-medium text-accent tabular-nums">
+          <p className="flex w-full items-center gap-2 text-[13px] tabular-nums">
             <Repeat2 className="size-4" />{progress}
           </p>
         )}
         {canQueue && (
-          <section aria-label="AI 排队" className={clsx("w-full space-y-2 rounded-2xl px-3 py-2", alert ? "bg-warn/15 ring-1 ring-warn/50" : "bg-accent/10")}>
+          <section aria-label="AI 排队" className={clsx("w-full space-y-1.5", alert ? "rounded-md bg-warn/12 px-3 py-2" : "border-t border-line pt-2")}>
             {!queued && c.queueFeatures && <QueueGreeting />}
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0 text-xs leading-relaxed" role={alert ? "alert" : "status"}>
                 {queued ? (
                   <>
-                    <p className={clsx("font-semibold", alert ? "text-warn" : "text-accent")}>
+                    <p className={clsx("font-semibold", alert && "text-warn")}>
                       {alert || (c.queue ? queueProgress(c.queue) : queueBusy ? "正在更新排队状态…" : "未能确认排队状态，请接手")}
                     </p>
                     <p className="text-muted">
@@ -568,12 +561,12 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
                   </>
                 ) : (
                   <p className="text-muted">
-                    百炼实时识别对方语音，可能收费。仅按明确提示继续排队。请保持本页打开。
-                    {!c.queueFeatures && speakOnHuman && "当前网关不支持请客服稍等。"}
+                    百炼会听对方说话，可能收费；只在对方明确要求时按键。别关这个页面。
+                    {!c.queueFeatures && speakOnHuman && "这个网关还不会请客服稍等。"}
                   </p>
                 )}
               </div>
-              <Button variant={queued ? "success" : "primary"} icon={queued ? Hand : Bot} size="sm" className="shrink-0" loading={queueBusy} disabled={holding || !!swapping || hanging} onClick={toggleQueue}>
+              <Button variant={queued ? "success" : "secondary"} icon={queued ? Hand : undefined} size="sm" className="shrink-0" loading={queueBusy} disabled={holding || !!swapping || hanging} onClick={toggleQueue}>
                 {queued ? "接手" : "AI 帮我等"}
               </Button>
             </div>
@@ -584,12 +577,8 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
         )}
       </div>
       <Popover anchor={padAnchor} open={pad && !queued && c.state === "active"} onClose={() => setPad(false)} width={220} align="end">
-        <div className="grid grid-cols-3 gap-2 p-1">
-          {keys.map((k) => (
-            <button key={k} type="button" onClick={() => dtmf(k)} className="h-11 rounded-xl bg-panel-2 text-lg font-semibold ring-1 ring-line transition hover:bg-accent/10 active:scale-95">
-              {k}
-            </button>
-          ))}
+        <div className="p-2">
+          <Keypad small onKey={dtmf} />
         </div>
       </Popover>
     </div>
@@ -598,9 +587,9 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
 
 const assistantPhase: Record<AssistantLive["phase"], string> = {
   "": "",
-  connecting: "AI 助手连接中",
-  talking: "AI 助手通话中",
-  ending: "AI 助手正在道别",
+  connecting: "AI 正在接起",
+  talking: "AI 在通话",
+  ending: "AI 正在道别",
 };
 
 // AssistantTranscript shows the live conversation above the call bar.
@@ -611,18 +600,9 @@ function AssistantTranscript({ ai }: { ai: AssistantLive }) {
   }, [ai.lines.length, ai.lines[ai.lines.length - 1]?.text]);
   return (
     <div className="w-full">
-      {ai.error && <p className="mb-2 rounded-xl bg-bad/10 px-3 py-1.5 text-xs text-bad">{ai.error}</p>}
-      <div ref={box} className="max-h-44 space-y-1.5 overflow-y-auto rounded-2xl bg-panel-2 p-3 text-sm ring-1 ring-line">
-        {ai.lines.length === 0 ? (
-          <p className="text-xs text-subtle">{ai.phase === "connecting" ? "正在连接 AI 模型…" : "等待对方说话…"}</p>
-        ) : (
-          ai.lines.map((l, i) => (
-            <p key={i} className={clsx("leading-relaxed", !l.final && "opacity-60")}>
-              <span className={clsx("mr-1.5 text-xs font-semibold", l.role === "caller" ? "text-ok" : "text-accent")}>{l.role === "caller" ? "对方" : "AI"}</span>
-              {l.text}
-            </p>
-          ))
-        )}
+      {ai.error && <p className="mb-2 text-[13px] text-bad">{ai.error}</p>}
+      <div ref={box} className="scroll-thin max-h-52 overflow-y-auto border-b border-line pb-3">
+        {ai.lines.length === 0 ? <p className="text-[13px] text-subtle">{ai.phase === "connecting" ? "正在连接 AI…" : "等对方说话…"}</p> : <Transcript lines={ai.lines.map((l) => ({ ...l, final: !!l.final }))} />}
       </div>
     </div>
   );

@@ -353,10 +353,12 @@ function SimCard({ d }: { d: DeviceStatus }) {
       <CardBody>
         <dl className="divide-y divide-line">
           {(m.pinLock === 0 || m.pinLock === 1) && (
-            <KV
-              label="PIN 锁"
-              value={<Switch checked={m.pinLock === 1} disabled={!ready} label="PIN 锁" onChange={(on) => setDialog(on ? "lock-on" : "lock-off")} />}
-            />
+            <div className="flex items-center justify-between gap-4 py-2">
+              <dt className="text-[13px] text-muted">PIN 锁</dt>
+              <dd>
+                <Switch checked={m.pinLock === 1} disabled={!ready} label="PIN 锁" onChange={(on) => setDialog(on ? "lock-on" : "lock-off")} />
+              </dd>
+            </div>
           )}
           {/* Only once some are spent: a full count is nothing to know. */}
           {m.pinRetries >= 0 && m.pinRetries < 3 && <KV label="PIN 还能试" value={`${m.pinRetries} 次`} />}
@@ -470,7 +472,7 @@ function InfoCard({ d }: { d: DeviceStatus }) {
     <Card className="grid gap-x-12 px-5 py-4 md:grid-cols-2">
       <section>
         <h2 className="text-[17px] font-semibold tracking-tight">网络</h2>
-        <div className="mt-3 flex items-baseline justify-between text-[13px]">
+        <div className="mt-3.5 flex items-baseline justify-between text-[13px]">
           <span className={clsx("font-medium", !served && "text-bad")}>{served ? `${operatorName(m.operator)} ${generation(m.accessTech)}` : m.functionality === 4 ? "飞行模式" : (noService[m.registration] ?? "无服务")}</span>
           {pro && sig.dbm !== null ? (
             <span className="text-muted tabular-nums">
@@ -480,7 +482,12 @@ function InfoCard({ d }: { d: DeviceStatus }) {
             served && <SignalBars bars={sig.bars} tone={sig.tone} label={`信号${sig.label}`} className="h-3" />
           )}
         </div>
-        {pro && sig.dbm !== null && <Scale value={sig.dbm} min={-125} max={-65} marks={[-115, -105, -95, -85]} tone={sig.tone} />}
+        {/* No higher than a row, so the lines go on level with the column beside it. */}
+        {pro && sig.dbm !== null && (
+          <div className="-mt-1 -mb-[5px]">
+            <Scale value={sig.dbm} min={-125} max={-65} marks={[-115, -105, -95, -85]} tone={sig.tone} />
+          </div>
+        )}
         <dl className="divide-y divide-line">
           {pro && (
             <>
@@ -642,7 +649,7 @@ function ConsoleCard({ d }: { d: DeviceStatus }) {
         subtitle={<span className="text-warn">发错指令可能锁死 SIM 卡或让模组断网。指令会记进日志，PIN 会隐去。</span>}
         action={
           lines.length > 0 && (
-            <Button size="sm" variant="ghost" onClick={() => setLines([])}>
+            <Button size="sm" variant="ghost" className="-mr-3" onClick={() => setLines([])}>
               清屏
             </Button>
           )

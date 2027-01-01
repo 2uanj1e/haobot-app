@@ -127,10 +127,10 @@ export function OrgModal({ initial, categories, onClose }: { initial: YellowOrg;
               <div key={i} className="flex items-center gap-2">
                 <Input value={n.number} onChange={(e) => setNumber(i, { number: e.target.value })} maxLength={32} inputMode="tel" aria-label="号码" className="flex-[3] tabular-nums" />
                 <Input value={n.label ?? ""} onChange={(e) => setNumber(i, { label: e.target.value })} maxLength={32} aria-label="说明" placeholder="说明" className="flex-[2]" />
-                <IconButton icon={X} label="删除号码" onClick={() => setNumbers(numbers.filter((_, j) => j !== i))} />
+                <IconButton icon={X} label="删除号码" className="-mr-3" onClick={() => setNumbers(numbers.filter((_, j) => j !== i))} />
               </div>
             ))}
-            <Button size="sm" variant="ghost" icon={Plus} onClick={() => setNumbers([...numbers, { number: "" }])} disabled={numbers.length >= 50}>
+            <Button size="sm" variant="ghost" icon={Plus} className="-ml-3" onClick={() => setNumbers([...numbers, { number: "" }])} disabled={numbers.length >= 50}>
               添加号码
             </Button>
           </div>

@@ -61,6 +61,8 @@ let noCardsAdvice = "检查家里模组的 USB 线和供电，插好会自动连
 
 private struct CardRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// The symbol's own empty side, which shows where the bars stand below the number.
+    @ScaledMetric(relativeTo: .body) private var barsMargin = 1.5
     let card: Card
     let index: Int
     let link: Live.Link
@@ -69,7 +71,7 @@ private struct CardRow: View {
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
             : AnyLayout(HStackLayout(spacing: 12))
-        HStack(alignment: typeSize.isAccessibilitySize ? .top : .center, spacing: 12) {
+        HStack(alignment: typeSize.isAccessibilitySize ? .firstLine : .center, spacing: 12) {
             Image(systemName: "simcard.fill")
                 .font(.title3)
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -81,6 +83,7 @@ private struct CardRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(card.name.isEmpty ? "SIM 卡" : card.name)
                         .font(.body.weight(.semibold))
+                        .marksFirstLine()
                     if !card.identity.number.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(phoneText(card.identity.number))
                             .font(.subheadline)
@@ -90,6 +93,7 @@ private struct CardRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if card.state.tone == .good {
                     SignalBars(bars: card.bars, link: link)
+                        .padding(.leading, typeSize.isAccessibilitySize ? -barsMargin : 0)
                 } else {
                     Text(card.state.label)
                         .font(.subheadline)

@@ -10,6 +10,7 @@ struct InCallView: View {
     @AppStorage(QueuePreferences.speakOnHuman) private var speakOnHuman = false
     @AppStorage(QueuePreferences.language) private var language = QueuePreferences.defaultLanguage
     @State private var keyboard = false
+    @State private var keypadWidth: CGFloat?
     /// The keys pressed since the keyboard was opened. Never stored or logged.
     @State private var typed = ""
     @State private var suggestionSession: UUID?
@@ -271,6 +272,8 @@ struct InCallView: View {
                             }
                             .disabled(model.isOffline || call?.state != "active" || call?.queue != nil || center.queuePending || center.changingQueue)
                             .padding(.top, 4)
+                            .padding(.horizontal, pad.columnGap / 2)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { keypadWidth = $0 }
                         }
                     }
                     .padding(.top, keyboard ? 6 : 8)
@@ -278,7 +281,10 @@ struct InCallView: View {
                 }
                 if keyboard {
                     keypadFooter(large: large)
-                        .padding(.horizontal, 24)
+                        // Its three parts stand below the three columns, unless the keys are
+                        // small on a low screen. Large text needs more room than that.
+                        .frame(width: large ? nil : keypadWidth.map { max($0, 276) })
+                        .padding(.horizontal, large ? 24 : 0)
                         .padding(.vertical, large ? 8 : 22)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -690,9 +696,28 @@ struct InCallView: View {
         }
     }
 
+    private var offersQueue: Bool { canOfferQueue && !suggested }
+    private var offersRetry: Bool { canRetry && !retryOnPage }
+
     private var moreMenu: some View {
-        let offersQueue = canOfferQueue && !suggested
-        let offersRetry = canRetry && !retryOnPage
+        // The name opens the menu too, but as one of its own: inside the button's
+        // label the round glass would stretch over it.
+        VStack(spacing: 0) {
+            more { PhoneControlLabel(title: "更多", icon: "ellipsis", showTitle: false) }
+                .accessibilityLabel("更多")
+                .accessibilityIdentifier("call.more")
+            more {
+                PhoneControlCaption(title: "更多")
+                    .padding(.top, 7)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityHidden(true)
+        }
+        .disabled(!offersQueue && !offersRetry)
+    }
+
+    private func more(@ViewBuilder label: () -> some View) -> some View {
         // A menu does not say that it opened, and a call must not be taken for
         // a mailbox and hung up while somebody reads it.
         let protect: () -> Void = {
@@ -713,20 +738,17 @@ struct InCallView: View {
                 }
             }
         } label: {
-            PhoneControlLabel(title: "更多", icon: "ellipsis")
+            label()
         }
         .menuStyle(.button)
         .buttonStyle(PhonePressStyle())
         .menuOrder(.fixed)
         .simultaneousGesture(TapGesture().onEnded { protect() })
         .simultaneousGesture(LongPressGesture(minimumDuration: 0.1).onEnded { _ in protect() })
-        .accessibilityLabel("更多")
-        .accessibilityIdentifier("call.more")
-        .disabled(!offersQueue && !offersRetry)
     }
 
     private func keypadFooter(large: Bool) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 0) {
             Spacer().frame(maxWidth: .infinity)
             PhoneControlButton(title: "挂断", icon: "phone.down.fill", color: Color(.systemRed), showTitle: false) {
                 if isCurrent { _ = center.endCall() }
@@ -734,6 +756,8 @@ struct InCallView: View {
             .disabled(model.isOffline)
             Button("收起键盘") { keyboard = false }
                 .font(.body.weight(.medium))
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                .minimumScaleFactor(0.7)
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, minHeight: 44)
         }

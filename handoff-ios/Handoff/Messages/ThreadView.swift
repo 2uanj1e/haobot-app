@@ -233,6 +233,7 @@ private struct ThreadViewport: Equatable {
 struct ThreadInputBar: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .body) private var cornerRadius = 22.0
+    @ScaledMetric(relativeTo: .body) private var lineHeight = 22.0
     @Bindable var composer: Composer
     @FocusState private var isFocused: Bool
     /// Why sending will most likely fail, for the reader to know before writing.
@@ -276,7 +277,7 @@ struct ThreadInputBar: View {
                                     .background(canSend ? Color.accentColor : Color(uiColor: .systemGray3), in: Circle())
                             }
                         }
-                        .frame(width: 44, height: 44)
+                        .frame(width: 44, height: max(44, lineHeight + 20)) // as high as the last line, to stand in its middle
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)

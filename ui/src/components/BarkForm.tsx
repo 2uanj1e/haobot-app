@@ -117,16 +117,18 @@ export function BarkForm({ data }: { data: BarkSettings }) {
       </div>
       <div className="grid gap-4 lg:grid-cols-2">
         <Field label="点通知后打开" group hint={opens === "web" && "要填手机在外面也能打开的地址"}>
-          <Segmented
-            label="点通知后打开"
-            value={opens}
-            onChange={pickOpens}
-            options={[
-              { value: "bark", label: "Bark" },
-              { value: "app", label: "号码托管 App" },
-              { value: "web", label: "这个网页" },
-            ]}
-          />
+          <div className="flex min-h-10 items-center">
+            <Segmented
+              label="点通知后打开"
+              value={opens}
+              onChange={pickOpens}
+              options={[
+                { value: "bark", label: "Bark" },
+                { value: "app", label: "号码托管 App" },
+                { value: "web", label: "这个网页" },
+              ]}
+            />
+          </div>
           {opens === "web" && (
             <Input aria-label="网页地址" value={link} onChange={(e) => { setWeb(true); set({ link: e.target.value.trim() }); }}
               placeholder="https://你的域名:端口" className="font-mono" />

@@ -84,7 +84,7 @@ export function IconButton({ icon: Icon, label, accent, className, ref, ...rest 
       aria-label={label}
       title={label}
       className={clsx(
-        "inline-flex size-9 items-center justify-center rounded-md transition hover:bg-panel-2 focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-40",
+        "inline-flex size-9 shrink-0 items-center justify-center rounded-md transition hover:bg-panel-2 focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-40",
         accent ? "text-accent" : "text-muted hover:text-fg",
         className,
       )}
@@ -102,12 +102,13 @@ export function Card({ className, children }: { className?: string; children: Re
 
 export function CardHeader({ title, subtitle, action }: { title: ReactNode; subtitle?: ReactNode; action?: ReactNode }) {
   return (
-    <div className="flex items-center justify-between gap-3 px-5 pt-4">
-      <div className="min-w-0">
-        <h2 className="text-[17px] font-semibold tracking-tight">{title}</h2>
-        {subtitle && <p className="text-[13px] text-muted">{subtitle}</p>}
+    <div className="px-5 pt-3">
+      {/* As high with a button as without, so cards side by side have their titles level. */}
+      <div className="flex min-h-8 items-center justify-between gap-3">
+        <h2 className="min-w-0 text-[17px] font-semibold tracking-tight">{title}</h2>
+        {action && <div className="shrink-0">{action}</div>}
       </div>
-      {action && <div className="shrink-0">{action}</div>}
+      {subtitle && <p className="text-[13px] text-muted">{subtitle}</p>}
     </div>
   );
 }
@@ -128,7 +129,7 @@ export function Collapsible({ title, subtitle, defaultOpen, children, className 
           <div className="text-sm font-medium group-hover:text-accent">{title}</div>
           {subtitle && <div className="truncate text-xs text-muted">{subtitle}</div>}
         </div>
-        <ChevronDown className={clsx("size-4 shrink-0 text-subtle transition", !open && "-rotate-90")} />
+        <ChevronDown className={clsx("-mr-1 size-4 shrink-0 text-subtle transition", !open && "-rotate-90")} />
       </button>
       {open && (
         <div id={id} className="space-y-4 pt-1 pb-5">
@@ -544,7 +545,7 @@ export function Modal({ open, onClose, title, description, children, footer, siz
             </h3>
             {description && <div className="mt-1.5 text-sm text-muted">{description}</div>}
           </div>
-          <IconButton icon={X} label="关闭" onClick={onClose} className="-mt-1 -mr-2" />
+          <IconButton icon={X} label="关闭" onClick={onClose} className="-mt-1 -mr-3" />
         </div>
         {children && <div className={clsx("min-h-0 space-y-4 overflow-y-auto overscroll-contain px-6 pt-5", footer ? "pb-1" : "pb-6")}>{children}</div>}
         {footer && <div className="flex shrink-0 flex-col-reverse gap-2 px-6 pt-5 pb-6 sm:flex-row sm:justify-end">{footer}</div>}

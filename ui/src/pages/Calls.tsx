@@ -67,7 +67,7 @@ export function Calls() {
           {dialing ? "收起" : "拨号"}
         </Button>
       </div>
-      <div className={clsx("grid gap-x-8 gap-y-6", dialing && "lg:grid-cols-[20rem_minmax(0,1fr)] lg:items-start")}>
+      <div className={clsx("grid gap-x-8 gap-y-6", dialing && "lg:grid-cols-[calc(264px+2.5rem+2px)_minmax(0,1fr)] lg:items-start")}>
         {dialing && (
           <div className="animate-in lg:sticky lg:top-8">
             <Dialer initial={params.get("to") ?? ""} initialDevice={params.get("d") ?? ""} />
@@ -215,7 +215,7 @@ function Dialer({ initial, initialDevice }: { initial: string; initialDevice: st
             自动重拨{to && !canRedial ? "（号码至少 5 位）" : ""}
           </Button>
         )}
-        <Collapsible title="检测麦克风" className="mt-2">
+        <Collapsible title="检测麦克风" className="mt-1">
           <MicCheck />
         </Collapsible>
       </div>
@@ -278,7 +278,7 @@ function CallLog({ filter }: { filter: Filter }) {
             return (
               <li key={c.id} className="group flex gap-3 pl-4">
                 <NameAvatar src={c.avatar} name={c.name} className="mt-2.5" />
-                <div className="min-w-0 flex-1 border-line py-2.5 pr-2 group-not-last:border-b">
+                <div className="min-w-0 flex-1 border-line py-2.5 pr-1 group-not-last:border-b">
                   <div className="flex items-center gap-1">
                     <div className="min-w-0 flex-1">
                       <p className="flex items-center gap-2">
@@ -305,8 +305,12 @@ function CallLog({ filter }: { filter: Filter }) {
                       ]}
                     />
                   </div>
-                  {c.handledBy === "assistant" && <AssistantNote name={c.name} summary={c.summary} transcript={c.transcript} endedAt={c.endedAt} recording={c.hasRecording ? c.id : undefined} className="mt-1 pr-2" />}
-                  {c.handledBy !== "assistant" && c.hasRecording && <Recording id={c.id} className="mt-1.5" />}
+                  {c.handledBy === "assistant" && <AssistantNote name={c.name} summary={c.summary} transcript={c.transcript} endedAt={c.endedAt} recording={c.hasRecording ? c.id : undefined} className="mt-1 pr-3" />}
+                  {c.handledBy !== "assistant" && c.hasRecording && (
+                    <div className="mt-1.5 pr-3">
+                      <Recording id={c.id} />
+                    </div>
+                  )}
                 </div>
               </li>
             );
@@ -368,7 +372,7 @@ export function AssistantNote({ name, summary, transcript, endedAt, recording, b
       )}
       {callBack && <p className="text-[13px] text-muted">{callBack}</p>}
       {summary?.error && <p className="text-[13px] text-warn">{summary.error}</p>}
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 empty:hidden">
+      <div className="flex max-w-lg flex-wrap items-center gap-x-4 gap-y-1 empty:hidden">
         {(lines.length > 0 || caller) && (
           <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex items-center gap-1 text-[13px] text-accent hover:underline">
             {open ? "收起" : lines.length > 0 ? "看对话" : "详情"}
@@ -422,7 +426,7 @@ export function Recording({ id, className }: { id: number; className?: string })
   const [failed, setFailed] = useState(false);
   const length = useQuery({ queryKey: ["recording-length", id], queryFn: () => recordingLength(id), staleTime: Infinity, retry: 1 });
   if (failed) return <p className={clsx("text-[13px] text-subtle", className)}>这段录音打不开，可能已经到期删除</p>;
-  if (open) return <audio controls autoPlay onError={() => setFailed(true)} src={`/api/calls/${id}/recording`} className={clsx("h-9 w-full max-w-md", className)} />;
+  if (open) return <audio controls autoPlay onError={() => setFailed(true)} src={`/api/calls/${id}/recording`} className={clsx("h-9 w-full max-w-lg grow basis-72", className)} />;
   return (
     <button type="button" onClick={() => setOpen(true)} className={clsx("flex items-center gap-1 text-[13px] text-accent hover:underline", className)}>
       <Play className="size-3" fill="currentColor" />

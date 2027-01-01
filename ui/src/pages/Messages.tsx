@@ -202,7 +202,7 @@ export function Messages() {
           </div>
         </Card>
 
-        <div className={clsx(!isOpen && "hidden lg:block")}>
+        <div className={clsx("min-w-0", !isOpen && "hidden lg:block")}>
           {isOpen && <Thread key={openDevice + "|" + openPeer} deviceId={openDevice!} peer={openPeer!} status={status} onBack={close} />}
         </div>
       </div>
@@ -260,7 +260,7 @@ function ConversationRow({ c, showCard, active, onClick }: { c: Conversation; sh
             {outgoing && "你："}
             {preview(last)}
           </p>
-          {c.unread > 0 && <Count n={c.unread} className="mt-0.5" />}
+          {c.unread > 0 && <Count n={c.unread} />}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-2 empty:hidden">
           {!outgoing && <CategoryMark name={last.category} />}
@@ -348,7 +348,7 @@ function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: st
   return (
     <Card className="flex h-[calc(100dvh-10.5rem-var(--call-bar,0px))] min-h-80 flex-col lg:h-[calc(100vh-8.25rem-var(--call-bar,0px))]">
       <div className="flex items-center gap-3 border-b border-line px-4 py-3">
-        <IconButton icon={ArrowLeft} label="返回会话列表" onClick={onBack} className="lg:hidden" />
+        <IconButton icon={ArrowLeft} label="返回会话列表" onClick={onBack} className="-ml-3 lg:hidden" />
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-[17px] font-semibold tracking-tight">{name || phoneNumber(number)}</h2>
           <p className="flex items-center gap-2 text-[13px] text-muted tabular-nums">
@@ -356,16 +356,18 @@ function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: st
             <CardName id={deviceId} />
           </p>
         </div>
-        {/* 106… only sends messages; 95555 or 10086 answers. */}
-        {/^\+?(?!106)\d{3,15}$/.test(peer) && <IconButton icon={Phone} label="拨打电话" onClick={() => navigate(`/calls?to=${encodeURIComponent(peer)}&d=${encodeURIComponent(deviceId)}`)} />}
-        {named && (
-          <MoreMenu
-            items={[
-              ...(named.nameSource !== "contact" ? [{ icon: UserPlus, label: "加入通讯录", run: () => setAdding(true) }] : []),
-              { icon: Trash2, label: "删除会话", danger: true, run: () => setConfirmDelete(true) },
-            ]}
-          />
-        )}
+        <div className="-mr-3 flex items-center gap-1">
+          {/* 106… only sends messages; 95555 or 10086 answers. */}
+          {/^\+?(?!106)\d{3,15}$/.test(peer) && <IconButton icon={Phone} label="拨打电话" onClick={() => navigate(`/calls?to=${encodeURIComponent(peer)}&d=${encodeURIComponent(deviceId)}`)} />}
+          {named && (
+            <MoreMenu
+              items={[
+                ...(named.nameSource !== "contact" ? [{ icon: UserPlus, label: "加入通讯录", run: () => setAdding(true) }] : []),
+                { icon: Trash2, label: "删除会话", danger: true, run: () => setConfirmDelete(true) },
+              ]}
+            />
+          )}
+        </div>
       </div>
       {adding && <ContactModal initial={{ name: named?.name ?? "", number, note: "" }} onClose={() => setAdding(false)} />}
 
@@ -460,27 +462,27 @@ function Bubble({ m }: { m: Message }) {
   const [menu, setMenu] = useState(false);
   const time = new Date(m.sentAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
   return (
-    <div className={clsx("group flex items-end gap-2", out ? "justify-end" : "justify-start")}>
-      {out && <BubbleMenu m={m} open={menu} setOpen={setMenu} align="right" />}
-      <div className={clsx("max-w-[85%] sm:max-w-[75%]", out && "items-end")}>
+    <div className="group">
+      <div className={clsx("flex items-end gap-2", out ? "justify-end" : "justify-start")}>
+        {out && <BubbleMenu m={m} open={menu} setOpen={setMenu} align="right" />}
         <div
           className={clsx(
-            "rounded-lg px-3.5 py-2 text-[15px] leading-relaxed break-words whitespace-pre-wrap select-text",
+            "max-w-[85%] min-w-0 rounded-lg px-3.5 py-2 text-[15px] leading-relaxed break-words whitespace-pre-wrap select-text sm:max-w-[75%]",
             out ? "bg-accent-fill text-white" : "bg-line",
             out && m.status === "failed" && "opacity-70",
           )}
         >
           {m.kind === "mms" && !m.binary ? <MMSBody m={m} /> : <SMSBody m={m} />}
         </div>
-        <div className={clsx("mt-1 flex flex-wrap items-center gap-2 px-1 text-xs text-subtle", out && "justify-end")}>
-          {!out && <CategoryMark name={m.category} />}
-          {!out && m.code && <CodePill code={m.code} />}
-          {!m.complete && <span className="text-warn">还有一段没收到</span>}
-          <span title={dateTime(m.sentAt)}>{time}</span>
-          {out && <SendStatus m={m} />}
-        </div>
+        {!out && <BubbleMenu m={m} open={menu} setOpen={setMenu} align="left" />}
       </div>
-      {!out && <BubbleMenu m={m} open={menu} setOpen={setMenu} align="left" />}
+      <div className={clsx("mt-1 flex flex-wrap items-center gap-2 text-xs text-subtle", out && "justify-end")}>
+        {!out && <CategoryMark name={m.category} />}
+        {!out && m.code && <CodePill code={m.code} />}
+        {!m.complete && <span className="text-warn">还有一段没收到</span>}
+        <span title={dateTime(m.sentAt)}>{time}</span>
+        {out && <SendStatus m={m} />}
+      </div>
     </div>
   );
 }
@@ -586,13 +588,13 @@ function SendStatus({ m }: { m: Message }) {
     );
   if (m.status !== "failed") return null;
   return (
-    <span className="flex items-center gap-1.5 text-bad" title={m.error}>
-      <AlertCircle className="size-3" />
+    <span className="flex max-w-[85%] items-center gap-1.5 text-bad sm:max-w-[75%]" title={m.error}>
+      <AlertCircle className="size-3 shrink-0" />
       发送失败{m.error ? `：${m.error}` : ""}
       <button
         type="button"
         disabled={busy}
-        className="inline-flex items-center gap-0.5 font-medium text-accent hover:underline"
+        className="inline-flex shrink-0 items-center gap-0.5 font-medium whitespace-nowrap text-accent hover:underline"
         onClick={async () => {
           setBusy(true);
           try {
@@ -632,8 +634,8 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
   };
   const content = m.binary ? "" : m.kind === "mms" ? [m.body, mmsText(m)].filter(Boolean).join("\n") : m.body;
   return (
-    <div className="mb-6 shrink-0">
-      <IconButton ref={anchor} icon={MoreHorizontal} label="更多" onClick={() => setOpen(!open)} className={clsx("size-7 transition group-hover:opacity-100 focus:opacity-100", open ? "opacity-100" : "hoverable:opacity-0")} />
+    <div className="mb-0.5 shrink-0">
+      <IconButton ref={anchor} icon={MoreHorizontal} label="更多" onClick={() => setOpen(!open)} className={clsx("transition group-hover:opacity-100 focus:opacity-100", open ? "opacity-100" : "hoverable:opacity-0")} />
       <Popover anchor={anchor} open={open} onClose={close} width={260} align={align === "right" ? "end" : "start"}>
         <div className="space-y-1">
           {content && (
@@ -654,8 +656,8 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
           )}
           {m.direction === "in" && (
             <>
-              <div className="px-2 py-1.5">
-                <p className="mb-1 px-1 text-xs text-muted">分类{pro && m.category && m.categorySource && `（${sourceLabel[m.categorySource]}）`}</p>
+              <div className="px-1 py-1.5">
+                <p className="mb-1 px-2 text-xs text-muted">分类{pro && m.category && m.categorySource && `（${sourceLabel[m.categorySource]}）`}</p>
                 <div className="grid grid-cols-2 gap-0.5">
                   {(classifier?.categories ?? []).map((c) => (
                     <button
@@ -700,7 +702,7 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
             </MenuItem>
           )}
           {redacted && <RedactedPreview id={m.id} />}
-          {pro && <p className="px-2 text-xs text-subtle">编号 {m.id} · 入库 {dateTime(m.receivedAt)} · {m.parts} 段</p>}
+          {pro && <p className="px-3 text-xs text-subtle">编号 {m.id} · 入库 {dateTime(m.receivedAt)} · {m.parts} 段</p>}
           <MenuItem
             icon={Trash2}
             danger
@@ -750,10 +752,10 @@ function RedactedPreview({ id }: { id: number }) {
     queryKey: ["message", id, "redacted"],
     queryFn: () => api.get<{ sender: string; text: string; findings: Finding[] }>(`/api/messages/${id}/redacted`),
   });
-  if (isPending) return <Spinner className="mx-2" />;
+  if (isPending) return <Spinner className="mx-3" />;
   if (!data) return null;
   return (
-    <div className="space-y-1.5 px-2">
+    <div className="space-y-1.5 px-3">
       <div className="flex flex-wrap gap-1">{data.findings.length === 0 ? <span className="text-xs text-muted">没有敏感信息</span> : data.findings.map((f) => <Badge key={f.kind} tone="warn">{`${f.kind} ×${f.count}`}</Badge>)}</div>
       <pre className="max-h-40 overflow-y-auto rounded-md bg-panel-2 p-2 font-mono text-[11px] whitespace-pre-wrap">{data.text}</pre>
     </div>
@@ -801,7 +803,7 @@ function Composer({ deviceId, peer, status, onSent, onResize }: { deviceId: stri
   };
 
   return (
-    <div className="border-t border-line p-3">
+    <div className="border-t border-line px-4 py-3">
       {blocked && <CannotSend device={device} reason={can.reason} />}
       {(!blocked || text) && (
         <div className={clsx("flex items-end gap-2", blocked && "mt-2")}>

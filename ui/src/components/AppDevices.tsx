@@ -122,7 +122,7 @@ export function AppDevices() {
                   <div className="text-sm font-medium break-all">{d.name}</div>
                   <div className="text-xs text-muted">{ago(d.lastSeenAt)}用过</div>
                 </div>
-                <Button size="sm" variant="danger" onClick={() => setSelected(d)}>移除</Button>
+                <Button size="sm" variant="danger" className="-mr-3" onClick={() => setSelected(d)}>移除</Button>
               </li>
             ))}
           </ul>

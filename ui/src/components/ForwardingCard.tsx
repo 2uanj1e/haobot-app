@@ -50,7 +50,7 @@ export function ForwardingCard({ d }: { d: DeviceStatus }) {
       <CardHeader
         title="呼叫转移"
         action={
-          <Button size="sm" variant={items ? "ghost" : "secondary"} loading={busy === "load"} disabled={!d.connected} onClick={load}>
+          <Button size="sm" variant={items ? "ghost" : "secondary"} className={items ? "-mr-3" : undefined} loading={busy === "load"} disabled={!d.connected} onClick={load}>
             {items ? "刷新" : "查一下现在的设置"}
           </Button>
         }

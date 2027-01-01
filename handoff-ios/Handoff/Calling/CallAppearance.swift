@@ -49,7 +49,7 @@ struct QueuePromptPanel: View {
         let offer = suggestion ? initial : nil
         let large = type.isAccessibilitySize
         let layout = large || offer != nil ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-                                                             : AnyLayout(HStackLayout(alignment: suggestion ? .top : .center, spacing: 12))
+                                                             : AnyLayout(HStackLayout(spacing: 12))
         VStack(alignment: .leading, spacing: 12) {
             if suggestion {
                 HStack(spacing: 8) {
@@ -62,15 +62,17 @@ struct QueuePromptPanel: View {
                             .font(.body.weight(.medium))
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .foregroundStyle(.secondary)
-                            .frame(width: 44, height: 44)
+                            .frame(height: 44)
+                            .padding(.horizontal, 15)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("这通电话不再提示")
                     .accessibilityIdentifier("call.queue.dismiss")
-                    // Large enough for a finger, yet the row is as high as its text.
+                    // Large enough for a finger, yet the row is as high as its text
+                    // and the cross ends where the button below it does.
                     .padding(.vertical, -11)
-                    .padding(.trailing, -12)
+                    .padding(.trailing, -15)
                 }
                 // Closer to its note, unless the cross would reach into a button there.
                 .padding(.bottom, offer != nil && !large ? -8 : 0)
@@ -88,10 +90,14 @@ struct QueuePromptPanel: View {
                     let actions = large ? AnyLayout(VStackLayout(alignment: .leading))
                                         : AnyLayout(HStackLayout(spacing: 12))
                     actions {
-                        Button("按 \(offer.key) 再让 AI 等") { action(offer) }
+                        Button { action(offer) } label: {
+                            Text("按 \(offer.key) 再让 AI 等").frame(maxWidth: large ? .infinity : nil)
+                        }
                             .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
                             .accessibilityIdentifier("call.queue.firstKey")
-                        Button("AI 帮我等") { action(nil) }
+                        Button { action(nil) } label: {
+                            Text("AI 帮我等").frame(maxWidth: large ? .infinity : nil)
+                        }
                             .buttonStyle(.bordered).buttonBorderShape(.capsule)
                     }
                     .font(.body.weight(.semibold))

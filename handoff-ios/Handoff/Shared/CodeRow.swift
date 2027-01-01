@@ -1,6 +1,14 @@
 import HandoffKit
 import SwiftUI
 
+private extension VerticalAlignment {
+    private enum Code: AlignmentID {
+        static func defaultValue(in context: ViewDimensions) -> CGFloat { context[VerticalAlignment.center] }
+    }
+    /// The line of the code, which the button that copies it stands in.
+    static let code = VerticalAlignment(Code.self)
+}
+
 struct CodeRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     var title: String? = nil
@@ -10,17 +18,22 @@ struct CodeRow: View {
     let copy: () -> Void
 
     var body: some View {
-        let layout = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-            : AnyLayout(HStackLayout(spacing: 12))
-        layout {
-            if let open {
-                Button(action: open) { label.contentShape(Rectangle()) }
-                    .buttonStyle(.plain)
-            } else {
-                label
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 6) {
+                row
+                CopyCodeButton(copy: copy)
             }
-            CopyCodeButton(copy: copy)
+        } else {
+            row.overlay(alignment: Alignment(horizontal: .trailing, vertical: .code)) { CopyCodeButton(copy: copy) }
+        }
+    }
+
+    @ViewBuilder private var row: some View {
+        if let open {
+            Button(action: open) { label.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+        } else {
+            label
         }
     }
 
@@ -42,11 +55,21 @@ struct CodeRow: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             }
-            Text(codeText(code))
-                .font(.title.weight(.semibold))
-                .monospacedDigit()
-                .accessibilityLabel(Text(verbatim: code.filter { !$0.isWhitespace }))
-                .speechSpellsOutCharacters()
+            HStack(spacing: 8) {
+                Text(codeText(code))
+                    .font(.title.weight(.semibold))
+                    .monospacedDigit()
+                    .lineLimit(large ? nil : 1)
+                    .minimumScaleFactor(0.6)
+                    .alignmentGuide(.code) { $0[VerticalAlignment.center] }
+                    .accessibilityLabel(Text(verbatim: code.filter { !$0.isWhitespace }))
+                    .speechSpellsOutCharacters()
+                if !large {
+                    // The room of the button that stands over this row.
+                    Spacer(minLength: 0)
+                    CopyCodeButton(copy: {}).hidden().frame(height: 0)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

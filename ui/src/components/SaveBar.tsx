@@ -67,7 +67,7 @@ function SaveBar({ drafts }: { drafts: Draft[] }) {
       ref={bar}
       role="region"
       aria-label="没保存的改动"
-      className="animate-in sticky bottom-[calc(5rem+env(safe-area-inset-bottom)+var(--call-bar,0px))] z-30 space-y-1 rounded-lg bg-panel px-4 py-3 shadow-float ring-1 ring-line lg:bottom-[calc(1.5rem+var(--call-bar,0px))]"
+      className="animate-in sticky bottom-[calc(5rem+env(safe-area-inset-bottom)+var(--call-bar,0px))] z-30 space-y-1 rounded-lg border border-line bg-panel px-5 py-3 shadow-float lg:bottom-[calc(1.5rem+var(--call-bar,0px))]"
     >
       <div className="flex flex-wrap items-center justify-end gap-2">
         <p role="status" className="mr-auto text-sm font-medium">

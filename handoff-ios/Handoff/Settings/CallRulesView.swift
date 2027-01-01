@@ -6,6 +6,8 @@ struct CallRulesView: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// What the system leaves beside its own arrows, as in the rows above.
+    @ScaledMetric(relativeTo: .body) private var chevronMargin = 2.0
     @Environment(\.scenePhase) private var scenePhase
     @State private var editor: Editor?
     @State private var saving = false
@@ -191,7 +193,7 @@ struct CallRulesView: View {
         let number = rule.number.isEmpty ? "隐藏号码" : phoneText(rule.number)
         let name = rule.number.isEmpty ? number : model.names.name(rule.number, server: nil)
         let details = [name == number ? "" : number, rule.note].filter { !$0.isEmpty }.joined(separator: " · ")
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             layout {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: name)
@@ -203,6 +205,7 @@ struct CallRulesView: View {
                 Text(rule.action.title).foregroundStyle(.secondary)
             }
             Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                .padding(.trailing, chevronMargin)
                 .accessibilityHidden(true)
         }
         .fixedSize(horizontal: false, vertical: true)

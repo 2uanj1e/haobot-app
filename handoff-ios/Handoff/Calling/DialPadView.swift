@@ -160,13 +160,18 @@ struct DialPadView: View {
             Button {
                 dial(redial: true)
             } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "arrow.clockwise").font(.title3.weight(.semibold))
-                    Text("自动重拨").font(.footnote.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
-                }
-                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                .frame(width: pad.diameter, height: pad.diameter)
-                .contentShape(Rectangle())
+                // The arrow stands in line with the other two keys, its name hangs below.
+                Image(systemName: "arrow.clockwise")
+                    .font(.title3.weight(.semibold))
+                    .overlay(alignment: .bottom) {
+                        Text("自动重拨")
+                            .font(.footnote.weight(.medium))
+                            .fixedSize()
+                            .alignmentGuide(.bottom) { $0[.top] - 4 }
+                    }
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                    .frame(width: pad.diameter, height: pad.diameter)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("自动重拨")
             .accessibilityHint("立即拨号，未接通时自动再拨，直到接通或手动停止。")
@@ -450,11 +455,14 @@ struct PhoneKeys: View {
     }
 
     @ViewBuilder private func phoneKey(_ key: String) -> some View {
+        let size = min(digitSize, pad.diameter * 0.65)
+        // The font draws its star high, as if after a word.
+        let shift = key == "*" ? size * 0.18 : letters && key != "#" ? pad.diameter * -0.07 : 0
         let digit = Text(verbatim: key)
-            .font(.system(size: min(digitSize, pad.diameter * 0.65)).monospacedDigit())
+            .font(.system(size: size).monospacedDigit())
             .lineLimit(1)
             .minimumScaleFactor(0.7)
-            .offset(y: letters && key != "*" && key != "#" ? pad.diameter * -0.07 : 0)
+            .offset(y: shift)
             .frame(width: pad.diameter, height: pad.diameter)
             .overlay(alignment: .bottom) {
                 if letters, let text = keyLetters[key] {
@@ -472,7 +480,7 @@ struct PhoneKeys: View {
                 .overlay(alignment: .bottom) {
                     Text("+")
                         .font(.system(size: pad.diameter * 0.22, weight: .medium))
-                        .padding(.bottom, pad.diameter * 0.04)
+                        .padding(.bottom, pad.diameter * 0.088) // level with the letters
                 }
                 .gesture(LongPressGesture().exclusively(before: TapGesture()).onEnded { gesture in
                     switch gesture {

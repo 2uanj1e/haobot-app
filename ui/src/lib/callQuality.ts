@@ -26,13 +26,13 @@ const worst = (levels: (Level | undefined)[]) => levels.filter((l) => l !== unde
 // page, if it does, and near whose side that is.
 export function reception(q: CallQuality | undefined, link: Level | undefined, near: string): Reception | null {
   if (q?.gone) {
-    const why = q.side === "home" ? "家里网关信号很差" : q.side === "peer" ? "对方可能已断线" : "电话可能已断";
+    const why = q.side === "home" ? "家里信号很差" : q.side === "peer" ? "对方可能已断线" : "电话可能已断";
     return { bars: 0, label: "没有通话信号", note: `听不到对方了，${why}`, gone: true };
   }
   const bad: { who: string; level: Level }[] = [];
   const ours = worst([link, q?.phone]);
   if (ours && ours !== "good") bad.push({ who: near, level: ours });
-  if (q?.line && q.line !== "good") bad.push({ who: q.side === "home" ? "家里网关" : q.side === "peer" ? "对方" : "线路", level: q.line });
+  if (q?.line && q.line !== "good") bad.push({ who: q.side === "home" ? "家里" : q.side === "peer" ? "对方" : "线路", level: q.line });
   const level = worst([...bad.map((b) => b.level), q?.line]);
   if (!level) return null; // a good way to here says nothing about the rest
   const note = bad.length > 1 ? `${bad.map((b) => b.who).join("和")}信号都不好` : bad.length ? bad[0].who + (level === "poor" ? "信号很差" : "信号不稳") : "";

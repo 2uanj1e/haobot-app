@@ -110,7 +110,7 @@ func TestValidate(t *testing.T) {
 		change func(*Config)
 		want   string
 	}{
-		{"action", func(c *Config) { c.Rules = []Rule{{Action: "bad"}} }, "规则只能是始终响铃、交给 AI 或直接挂断"},
+		{"action", func(c *Config) { c.Rules = []Rule{{Action: "bad"}} }, "规则只能是：只响铃、交给 AI、直接挂断"},
 		{"duplicate", func(c *Config) {
 			c.Rules = []Rule{{Number: "+86 138-0000-1001", Action: Ring}, {Number: "13800001001", Action: Hangup}}
 		}, "138 0000 1001 已经有规则了"},

@@ -230,7 +230,7 @@ func (s *Settings) Assistant(ctx context.Context) (assistant.Config, error) {
 	cfg.Normalize()
 	key, err := s.secret(ctx, keyAssistantAPIKey)
 	if err != nil {
-		return cfg, fmt.Errorf("读取 AI 接听的 API Key：%w", err)
+		return cfg, fmt.Errorf("读取 AI 代接的 API Key：%w", err)
 	}
 	cfg.APIKey = key
 	return cfg, nil

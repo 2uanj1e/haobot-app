@@ -1,21 +1,24 @@
 import clsx from "clsx";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { AlertCircle, ArrowLeft, Copy, Download, Inbox, Loader2, MoreHorizontal, Paperclip, Phone, RotateCw, ScrollText, Search, ShieldCheck, SquarePen, Trash2, UserPlus, X } from "lucide-react";
-import { api, type ClassifierSettings, type Conversation, type Finding, type Message, type MMSPart, type Page, type Status } from "../lib/api";
+import { api, type Conversation, type Finding, type Message, type MMSPart, type Page, type Status } from "../lib/api";
 import { useStatus } from "../lib/hooks";
-import { bytes, dateTime, shortTime } from "../lib/format";
-import { sourceLabel } from "../lib/categories";
+import { copyFailed, copyText } from "../lib/copyText";
+import { bytes, dateTime, phoneNumber, shortTime } from "../lib/format";
+import { sourceLabel, spamCategories } from "../lib/categories";
 import { knownDevices, sendState } from "../lib/devices";
-import { isPersonalNumber, smsParts } from "../lib/sms";
+import { peerKey, smsParts, splitLinks } from "../lib/sms";
 import { usePrefs } from "../lib/prefs";
-import { Badge, Button, Card, ConfirmModal, Count, Empty, IconButton, Input, Segmented, Spinner, Textarea, useToast } from "../components/ui";
+import { classifierQuery, contactsQuery } from "../lib/queries";
+import { useSearchText } from "../lib/useSearchText";
+import { Badge, Button, Card, ConfirmModal, Count, Empty, IconButton, Input, LoadError, Segmented, Spinner, Textarea, useToast } from "../components/ui";
 import { CardDot, CardName } from "../components/DeviceIdentity";
-import { CategoryMark, CodePill, SenderAvatar, preview } from "../components/MessageParts";
-import { NewMessageModal } from "../components/NewMessage";
+import { CategoryMark, CodePill, SenderAvatar, displayPeer, mmsText, preview } from "../components/MessageParts";
+import { CannotSend, NewMessageModal, SendNotes } from "../components/NewMessage";
 import { ContactModal } from "../components/ContactModal";
-import { Popover } from "../components/Popover";
+import { MoreMenu, Popover } from "../components/Popover";
 import { ClassificationModal } from "../components/ClassifyLog";
 
 const PAGE = 30;
@@ -23,6 +26,8 @@ const PAGE = 30;
 export function Messages() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
+  // state.list is the list's address, when the list is one step back.
+  const state = useLocation().state as { list: string } | null;
   const { data: status } = useStatus();
   const q = params.get("q") ?? "";
   const category = params.get("category") ?? "";
@@ -31,10 +36,13 @@ export function Messages() {
   const device = params.get("device") ?? "";
   const openDevice = params.get("d");
   const openPeer = params.get("peer");
-  const [search, setSearch] = useState(q);
   const [composing, setComposing] = useState(false);
   const devices = knownDevices(status);
   const multi = devices.length > 1;
+  const isOpen = openDevice !== null && openPeer !== null;
+  // Reading a conversation takes it off the unread ones; kept stays among them
+  // while it is open.
+  const [kept, setKept] = useState<Conversation | null>(null);
 
   const update = (patch: Record<string, string | null>) => {
     const next = new URLSearchParams(params);
@@ -42,14 +50,10 @@ export function Messages() {
       if (v) next.set(k, v);
       else next.delete(k);
     }
-    setParams(next, { replace: true });
+    setKept(null);
+    setParams(next, { replace: true, state });
   };
-
-  useEffect(() => {
-    const t = setTimeout(() => search !== q && update({ q: search }), 300);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search]);
+  const [search, setSearch] = useSearchText(q, (text) => update({ q: text }));
 
   const list = useInfiniteQuery({
     queryKey: ["conversations", q, category, since, unread, device],
@@ -64,14 +68,48 @@ export function Messages() {
     },
     initialPageParam: 1,
     getNextPageParam: (last) => (last.page * last.pageSize < last.total ? last.page + 1 : undefined),
+    placeholderData: keepPreviousData,
   });
-  const items = useMemo(() => list.data?.pages.flatMap((p) => p.items) ?? [], [list.data]);
+  const shown = unread && kept?.deviceId === openDevice && kept?.peer === openPeer ? kept : null;
+  const items = useMemo(() => {
+    const found = list.data?.pages.flatMap((p) => p.items) ?? [];
+    if (!shown || found.some((c) => c.deviceId === shown.deviceId && c.peer === shown.peer)) return found;
+    const older = found.findIndex((c) => Date.parse(c.lastAt) < Date.parse(shown.lastAt));
+    const at = older < 0 ? found.length : older;
+    return [...found.slice(0, at), { ...shown, unread: 0 }, ...found.slice(at)];
+  }, [list.data, shown]);
   const categories = Object.entries(status?.messages.categories ?? {}).sort((a, b) => b[1] - a[1]);
   const pending = status?.messages.pending ?? 0;
-  const isOpen = openDevice !== null && openPeer !== null;
+  const nothing = q ? "没有找到" : unread ? "没有未读短信" : category ? "没有这类短信" : since ? "今天还没有短信" : device ? "这张卡还没有短信" : "还没有短信";
 
-  const open = (c: { deviceId: string; peer: string }) => update({ d: c.deviceId, peer: c.peer });
-  const close = () => update({ d: null, peer: null });
+  const alone = new URLSearchParams(params);
+  alone.delete("d");
+  alone.delete("peer");
+  const listAddress = alone.toString();
+
+  // Opened from the list, a conversation is a step of its own, so that going
+  // back leads to the list; the next one takes its place.
+  const listTop = useRef<number | null>(null);
+  const show = (c: { deviceId: string; peer: string }, address: string) => {
+    if (!isOpen) listTop.current = window.scrollY;
+    const next = new URLSearchParams(address);
+    next.set("d", c.deviceId);
+    next.set("peer", c.peer);
+    setParams(next, isOpen ? { replace: true, state } : { state: { list: address } });
+  };
+  const open = (c: Conversation) => {
+    setKept(unread ? c : null);
+    show(c, listAddress);
+  };
+  // With other filters by now, that step back would undo them.
+  const close = () => (state?.list === listAddress ? navigate(-1) : update({ d: null, peer: null }));
+
+  // On a phone the list was not on screen meanwhile, and the page was shorter.
+  useLayoutEffect(() => {
+    if (isOpen || listTop.current === null) return;
+    window.scrollTo(0, listTop.current);
+    listTop.current = null;
+  }, [isOpen]);
 
   return (
     <div className="space-y-5">
@@ -85,7 +123,7 @@ export function Messages() {
             value={device}
             onChange={(id) => update({ device: id })}
             options={[
-              { value: "", label: "全部" },
+              { value: "", label: "所有的卡" },
               ...devices.map((d) => ({
                 value: d.id,
                 label: (
@@ -98,13 +136,13 @@ export function Messages() {
             ]}
           />
         )}
-        <Button variant="primary" icon={SquarePen} className="max-sm:order-2" onClick={() => setComposing(true)} disabled={!devices.length}>
+        <Button variant={isOpen ? "secondary" : "primary"} icon={SquarePen} className="max-sm:order-2" onClick={() => setComposing(true)} disabled={!devices.length}>
           新短信
         </Button>
       </div>
 
       <div className="grid gap-5 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]">
-        <Card className={clsx("flex flex-col lg:h-[calc(100vh-8.25rem)]", isOpen && "max-lg:hidden")}>
+        <Card className={clsx("flex flex-col lg:h-[calc(100vh-8.25rem-var(--call-bar,0px))]", isOpen && "max-lg:hidden")}>
           <div className="border-b border-line p-3 pb-2">
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-subtle" />
@@ -137,20 +175,24 @@ export function Messages() {
             </div>
           </div>
           <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-            {list.isPending ? (
+            {/* An empty list of the filter before says nothing about this one. */}
+            {list.isPending || (list.isPlaceholderData && !items.length) ? (
               <div className="flex h-40 items-center justify-center">
                 <Spinner />
               </div>
+            ) : list.isError && !list.data ? (
+              <LoadError query={list} />
             ) : items.length === 0 ? (
-              <Empty icon={Inbox} title={q || category || since || unread || device ? "没有找到" : "还没有短信"} />
+              <Empty icon={Inbox} title={nothing} />
             ) : (
-              <div>
+              // Dims only when the answer to a new filter is slow to come.
+              <div className={clsx("transition-opacity", list.isPlaceholderData && "opacity-50 delay-300")}>
                 {items.map((c) => (
-                  <ConversationRow key={c.deviceId + "|" + c.peer} c={c} active={c.deviceId === openDevice && c.peer === openPeer} onClick={() => open(c)} />
+                  <ConversationRow key={c.deviceId + "|" + c.peer} c={c} showCard={!device} active={c.deviceId === openDevice && c.peer === openPeer} onClick={() => open(c)} />
                 ))}
                 {list.hasNextPage && (
                   <div className="py-3 text-center">
-                    <Button size="sm" variant="ghost" loading={list.isFetchingNextPage} onClick={() => list.fetchNextPage()}>
+                    <Button size="sm" variant="ghost" loading={list.isFetchingNextPage} disabled={list.isPlaceholderData} onClick={() => list.fetchNextPage()}>
                       加载更多
                     </Button>
                   </div>
@@ -172,7 +214,8 @@ export function Messages() {
           onClose={() => setComposing(false)}
           onSent={(m) => {
             setComposing(false);
-            navigate(`/messages?d=${encodeURIComponent(m.deviceId)}&peer=${encodeURIComponent(m.peer)}`);
+            setKept(null);
+            show(m, "");
           }}
         />
       )}
@@ -193,31 +236,33 @@ function FilterChip({ active, onClick, children }: { active: boolean; onClick: (
   );
 }
 
-function ConversationRow({ c, active, onClick }: { c: Conversation; active: boolean; onClick: () => void }) {
+function ConversationRow({ c, showCard, active, onClick }: { c: Conversation; showCard: boolean; active: boolean; onClick: () => void }) {
   const last = c.last;
   const outgoing = last.direction === "out";
   return (
     <div className={clsx("group relative flex gap-3 pl-3", active ? "bg-accent/10" : "hover:bg-panel-2")}>
       {/* Covers the row; the code to copy sits on top of it. */}
-      <button type="button" aria-label={[displayPeer(c), c.unread > 0 && `${c.unread} 条未读`, (outgoing ? "我：" : "") + preview(last), shortTime(c.lastAt)].filter(Boolean).join("，")} aria-current={active ? "true" : undefined} onClick={onClick} className="absolute inset-0 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent" />
+      <button type="button" aria-label={[displayPeer(c), c.unread > 0 && `${c.unread} 条未读`, (outgoing ? "你：" : "") + preview(last), shortTime(c.lastAt)].filter(Boolean).join("，")} aria-current={active ? "true" : undefined} onClick={onClick} className="absolute inset-0 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent" />
       <span className="pt-3">
-        <SenderAvatar message={{ ...last, category: outgoing ? "个人消息" : last.category, avatar: c.avatar }} />
+        <SenderAvatar c={c} />
       </span>
       <div className="min-w-0 flex-1 border-b border-line py-2.5 pr-3 group-last:border-b-0">
         <div className="flex items-center gap-2">
           <span className={clsx("truncate text-[15px]", c.unread ? "font-semibold" : "font-medium")}>{displayPeer(c)}</span>
-          <span className="ml-auto shrink-0 text-xs text-subtle tabular-nums">{shortTime(c.lastAt)}</span>
+          <span className="ml-auto flex shrink-0 items-center gap-2">
+            {showCard && <CardName id={c.deviceId} short className="max-w-24" />}
+            <span className="text-xs text-subtle tabular-nums">{shortTime(c.lastAt)}</span>
+          </span>
         </div>
         <div className="flex items-start gap-2">
           <p className="line-clamp-2 flex-1 text-sm leading-snug text-muted">
             {outgoing && last.status === "failed" && <AlertCircle className="mr-1 -mt-0.5 inline size-3.5 text-bad" />}
-            {outgoing && "我："}
+            {outgoing && "你："}
             {preview(last)}
           </p>
           {c.unread > 0 && <Count n={c.unread} className="mt-0.5" />}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-2 empty:hidden">
-          <CardName id={c.deviceId} />
           {!outgoing && <CategoryMark name={last.category} />}
           {!outgoing && last.code && (
             <span className="relative">
@@ -230,10 +275,6 @@ function ConversationRow({ c, active, onClick }: { c: Conversation; active: bool
   );
 }
 
-function displayPeer(c: Conversation): string {
-  return c.name || (c.last.direction === "in" ? c.last.sender || c.peer : c.peer);
-}
-
 // ---------------- Thread ----------------
 
 function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: string; status?: Status; onBack: () => void }) {
@@ -243,6 +284,8 @@ function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: st
   const [confirmDelete, setConfirmDelete] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  // Where the view is, counted from the end, while earlier messages load.
+  const older = useRef<{ count: number; fromEnd: number } | null>(null);
 
   const thread = useInfiniteQuery({
     queryKey: ["thread", deviceId, peer],
@@ -265,10 +308,18 @@ function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: st
     });
   }, [unread, deviceId, peer, qc]);
 
-  // Keep the view pinned to the newest message unless the user scrolled up.
-  useLayoutEffect(() => {
+  // Keep the view pinned to the newest message unless the user scrolled up, and
+  // on what was read when earlier messages come in above.
+  const pin = () => {
     const el = scroller.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
+  };
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (el && older.current && messages.length > older.current.count) {
+      el.scrollTop = el.scrollHeight - older.current.fromEnd;
+      older.current = null;
+    } else pin();
   }, [newestId, messages.length]);
 
   const removeConversation = async () => {
@@ -287,22 +338,34 @@ function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: st
 
   const number = lastIncoming?.sender || peer;
   const named = messages[0];
+  // Before the first message only the contacts can tell who this is.
+  const { data: book } = useQuery({ ...contactsQuery, enabled: thread.isSuccess && !named });
+  const name = named ? named.name : book?.items.find((c) => peerKey(c.number) === peer)?.name;
   const [adding, setAdding] = useState(false);
+  const cards = knownDevices(status);
+  const card = cards.length > 1 ? cards.find((d) => d.id === deviceId) : undefined;
 
   return (
-    <Card className="flex h-[calc(100dvh-10.5rem)] min-h-[480px] flex-col lg:h-[calc(100vh-8.25rem)]">
+    <Card className="flex h-[calc(100dvh-10.5rem-var(--call-bar,0px))] min-h-80 flex-col lg:h-[calc(100vh-8.25rem-var(--call-bar,0px))]">
       <div className="flex items-center gap-3 border-b border-line px-4 py-3">
         <IconButton icon={ArrowLeft} label="返回会话列表" onClick={onBack} className="lg:hidden" />
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-[17px] font-semibold tracking-tight">{named?.name || number}</h2>
+          <h2 className="truncate text-[17px] font-semibold tracking-tight">{name || phoneNumber(number)}</h2>
           <p className="flex items-center gap-2 text-[13px] text-muted tabular-nums">
-            {named?.name && <span className="truncate">{number}</span>}
+            {name && <span className="truncate">{phoneNumber(number)}</span>}
             <CardName id={deviceId} />
           </p>
         </div>
-        {isPersonalNumber(peer) && <IconButton icon={Phone} label="拨打电话" onClick={() => navigate(`/calls?to=${encodeURIComponent(peer)}&d=${encodeURIComponent(deviceId)}`)} />}
-        {named && named.nameSource !== "contact" && <IconButton icon={UserPlus} label="加入通讯录" onClick={() => setAdding(true)} />}
-        <IconButton icon={Trash2} label="删除会话" onClick={() => setConfirmDelete(true)} className="hover:text-bad" />
+        {/* 106… only sends messages; 95555 or 10086 answers. */}
+        {/^\+?(?!106)\d{3,15}$/.test(peer) && <IconButton icon={Phone} label="拨打电话" onClick={() => navigate(`/calls?to=${encodeURIComponent(peer)}&d=${encodeURIComponent(deviceId)}`)} />}
+        {named && (
+          <MoreMenu
+            items={[
+              ...(named.nameSource !== "contact" ? [{ icon: UserPlus, label: "加入通讯录", run: () => setAdding(true) }] : []),
+              { icon: Trash2, label: "删除会话", danger: true, run: () => setConfirmDelete(true) },
+            ]}
+          />
+        )}
       </div>
       {adding && <ContactModal initial={{ name: named?.name ?? "", number, note: "" }} onClose={() => setAdding(false)} />}
 
@@ -311,6 +374,7 @@ function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: st
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          if (older.current) older.current.fromEnd = el.scrollHeight - el.scrollTop;
         }}
         className="scroll-thin min-h-0 flex-1 space-y-1.5 overflow-y-auto px-4 py-4"
       >
@@ -321,11 +385,13 @@ function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: st
               variant="ghost"
               loading={thread.isFetchingNextPage}
               onClick={() => {
+                const el = scroller.current!;
                 stick.current = false;
+                older.current = { count: messages.length, fromEnd: el.scrollHeight - el.scrollTop };
                 thread.fetchNextPage();
               }}
             >
-              加载更早的消息
+              更早的短信
             </Button>
           </div>
         )}
@@ -333,8 +399,8 @@ function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: st
           <div className="flex h-full items-center justify-center">
             <Spinner />
           </div>
-        ) : messages.length === 0 ? (
-          <Empty icon={Inbox} title="会话为空" />
+        ) : thread.isError && !thread.data ? (
+          <LoadError query={thread} />
         ) : (
           messages.map((m, i) => (
             <Fragment key={m.id}>
@@ -352,9 +418,18 @@ function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: st
         onSent={() => {
           stick.current = true;
         }}
+        onResize={pin}
       />
 
-      <ConfirmModal open={confirmDelete} onClose={() => setConfirmDelete(false)} onConfirm={removeConversation} danger title="删除整个会话？" description="与这个号码在这台设备上的全部往来短信都会被删除，无法恢复。" confirmLabel="删除" />
+      <ConfirmModal
+        open={confirmDelete}
+        onClose={() => setConfirmDelete(false)}
+        onConfirm={removeConversation}
+        danger
+        title={`删除和${name || phoneNumber(number)}的全部短信？`}
+        description={`${card ? `只删${card.name}上的，` : ""}删除后找不回来`}
+        confirmLabel="删除"
+      />
     </Card>
   );
 }
@@ -395,12 +470,12 @@ function Bubble({ m }: { m: Message }) {
             out && m.status === "failed" && "opacity-70",
           )}
         >
-          {m.binary ? <span className="font-mono text-xs">{m.body}</span> : m.kind === "mms" ? <MMSBody m={m} /> : m.body || <span className="text-subtle">（无内容）</span>}
+          {m.kind === "mms" && !m.binary ? <MMSBody m={m} /> : <SMSBody m={m} />}
         </div>
         <div className={clsx("mt-1 flex flex-wrap items-center gap-2 px-1 text-xs text-subtle", out && "justify-end")}>
           {!out && <CategoryMark name={m.category} />}
           {!out && m.code && <CodePill code={m.code} />}
-          {!m.complete && <span className="text-warn">分段不完整</span>}
+          {!m.complete && <span className="text-warn">还有一段没收到</span>}
           <span title={dateTime(m.sentAt)}>{time}</span>
           {out && <SendStatus m={m} />}
         </div>
@@ -410,12 +485,29 @@ function Bubble({ m }: { m: Message }) {
   );
 }
 
+function SMSBody({ m }: { m: Message }) {
+  const { pro } = usePrefs();
+  if (m.binary) return pro ? <span className="font-mono text-xs">{m.body}</span> : <span className="text-subtle">这条内容显示不了</span>;
+  if (!m.body) return <span className="text-subtle">（无内容）</span>;
+  if (spamCategories.includes(m.category)) return m.body; // no links to where it wants people to go
+  return splitLinks(m.body).map((part, i) =>
+    part.url ? (
+      <a key={i} href={part.text} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">
+        {part.text}
+      </a>
+    ) : (
+      part.text
+    ),
+  );
+}
+
 function MMSBody({ m }: { m: Message }) {
   const qc = useQueryClient();
   const toast = useToast();
   const [starting, setStarting] = useState(false);
   const downloading = m.mmsState === "downloading" || starting;
-  const expired = !!m.mmsExpiry && new Date(m.mmsExpiry).getTime() < Date.now();
+  const expiry = m.mmsExpiry ? new Date(m.mmsExpiry) : null;
+  const until = expiry && (expiry.getTime() < Date.now() ? "已过期，可能下载不到" : `${expiry.getMonth() + 1}月${expiry.getDate()}日前可下载`);
   const download = async () => {
     setStarting(true);
     try {
@@ -443,10 +535,7 @@ function MMSBody({ m }: { m: Message }) {
   return (
     <div>
       <p className="font-medium">彩信{m.body && `：${m.body}`}</p>
-      <p className="mt-1 text-xs text-muted">
-        {m.mmsSize ? bytes(m.mmsSize) : ""}
-        {m.mmsExpiry ? `${m.mmsSize ? " · " : ""}${expired ? "已于" : "有效期至"} ${dateTime(m.mmsExpiry)}${expired ? " 过期" : ""}` : ""}
-      </p>
+      <p className="mt-1 text-xs text-muted">{[m.mmsSize ? bytes(m.mmsSize) : "", until].filter(Boolean).join(" · ")}</p>
       {m.mmsState === "failed" && (
         <p className="mt-1 flex items-start gap-1 text-xs text-bad">
           <AlertCircle className="mt-0.5 size-3 shrink-0" />
@@ -461,7 +550,7 @@ function MMSBody({ m }: { m: Message }) {
           <span className="text-xs text-subtle">{downloading ? "要十几秒到一分钟" : "会用一点流量"}</span>
         </div>
       ) : (
-        <p className="mt-1 text-xs text-subtle">这条通知没有下载地址</p>
+        <p className="mt-1 text-xs text-subtle">运营商没给下载地址，下不了</p>
       )}
     </div>
   );
@@ -531,7 +620,7 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
   const [confirm, setConfirm] = useState(false);
   const [redacted, setRedacted] = useState(false);
   const [why, setWhy] = useState(false);
-  const { data: classifier } = useQuery({ queryKey: ["classifier"], queryFn: () => api.get<ClassifierSettings>("/api/settings/classifier"), enabled: open });
+  const { data: classifier } = useQuery({ ...classifierQuery, enabled: open });
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["thread"] });
     qc.invalidateQueries({ queryKey: ["conversations"] });
@@ -541,20 +630,21 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
     setOpen(false);
     setRedacted(false);
   };
+  const content = m.binary ? "" : m.kind === "mms" ? [m.body, mmsText(m)].filter(Boolean).join("\n") : m.body;
   return (
     <div className="mb-6 shrink-0">
-      <IconButton ref={anchor} icon={MoreHorizontal} label="更多操作" onClick={() => setOpen(!open)} className={clsx("size-7 opacity-0 transition group-hover:opacity-100 focus:opacity-100", open && "opacity-100")} />
+      <IconButton ref={anchor} icon={MoreHorizontal} label="更多" onClick={() => setOpen(!open)} className={clsx("size-7 transition group-hover:opacity-100 focus:opacity-100", open ? "opacity-100" : "hoverable:opacity-0")} />
       <Popover anchor={anchor} open={open} onClose={close} width={260} align={align === "right" ? "end" : "start"}>
         <div className="space-y-1">
-          {!m.binary && (
+          {content && (
             <MenuItem
               icon={Copy}
               onClick={async () => {
                 try {
-                  await navigator.clipboard.writeText(m.body);
+                  await copyText(content);
                   toast.ok("已复制");
                 } catch {
-                  toast.error("复制失败");
+                  toast.error(copyFailed);
                 }
                 close();
               }}
@@ -565,7 +655,7 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
           {m.direction === "in" && (
             <>
               <div className="px-2 py-1.5">
-                <p className="mb-1 px-1 text-xs text-muted">分类{m.category && pro && `（${sourceLabel[m.categorySource] ?? ""}判定）`}</p>
+                <p className="mb-1 px-1 text-xs text-muted">分类{pro && m.category && m.categorySource && `（${sourceLabel[m.categorySource]}）`}</p>
                 <div className="grid grid-cols-2 gap-0.5">
                   {(classifier?.categories ?? []).map((c) => (
                     <button
@@ -590,15 +680,18 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
                   ))}
                 </div>
               </div>
-              <MenuItem
-                icon={ScrollText}
-                onClick={() => {
-                  setWhy(true);
-                  close();
-                }}
-              >
-                为什么这样分
-              </MenuItem>
+              {(m.category || pro) && (
+                <MenuItem
+                  icon={ScrollText}
+                  onClick={() => {
+                    anchor.current?.focus(); // where the dialog puts the focus back
+                    setWhy(true);
+                    close();
+                  }}
+                >
+                  为什么这样分
+                </MenuItem>
+              )}
             </>
           )}
           {pro && m.direction === "in" && (
@@ -612,6 +705,7 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
             icon={Trash2}
             danger
             onClick={() => {
+              anchor.current?.focus();
               setConfirm(true);
               close();
             }}
@@ -626,7 +720,7 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
         onClose={() => setConfirm(false)}
         danger
         title="删除这条短信？"
-        description="删除后无法恢复。"
+        description="删除后找不回来"
         confirmLabel="删除"
         onConfirm={async () => {
           try {
@@ -668,18 +762,30 @@ function RedactedPreview({ id }: { id: number }) {
 
 // ---------------- Composer ----------------
 
-function Composer({ deviceId, peer, status, onSent }: { deviceId: string; peer: string; status?: Status; onSent: () => void }) {
+const sendKeys = /^Mac/.test(navigator.platform) ? "⌘ + 回车" : "Ctrl + 回车";
+
+function Composer({ deviceId, peer, status, onSent, onResize }: { deviceId: string; peer: string; status?: Status; onSent: () => void; onResize: () => void }) {
   const qc = useQueryClient();
   const toast = useToast();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const device = status?.devices.find((d) => d.id === deviceId);
   const can = sendState(device);
-  const est = smsParts(text);
-  const tooLong = est.parts > 10;
+  const blocked = !!status && !can.ok; // not while the status is still being read
+  const tooLong = smsParts(text).parts > 10;
+
+  // The box is one line high and grows with what is typed.
+  const box = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    el.style.height = "";
+    el.style.height = `${el.scrollHeight}px`;
+    onResize();
+  }, [text]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const send = async () => {
-    if (!text.trim() || !can.ok || tooLong) return;
+    if (busy || !text.trim() || !can.ok || tooLong) return;
     setBusy(true);
     try {
       await api.post<Message>("/api/messages/send", { deviceId, to: peer, text });
@@ -696,34 +802,33 @@ function Composer({ deviceId, peer, status, onSent }: { deviceId: string; peer: 
 
   return (
     <div className="border-t border-line p-3">
-      {!isPersonalNumber(peer) && (
-        <p className="mb-2 flex items-center gap-1.5 text-xs text-warn">
-          <AlertCircle className="size-3.5 shrink-0" />
-          这像是服务号码，回复可能收不到，也可能另外收费
-        </p>
+      {blocked && <CannotSend device={device} reason={can.reason} />}
+      {(!blocked || text) && (
+        <div className={clsx("flex items-end gap-2", blocked && "mt-2")}>
+          <Textarea
+            value={text}
+            onChange={(e) => {
+              box.current = e.target;
+              setText(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                send();
+              }
+            }}
+            disabled={!can.ok}
+            rows={1}
+            aria-label="短信"
+            placeholder="短信"
+            className="max-h-40 min-h-11! flex-1 resize-none leading-6!"
+          />
+          <Button variant="primary" title={sendKeys} loading={busy} disabled={!can.ok || !text.trim() || tooLong} onClick={send} className="h-11">
+            发送
+          </Button>
+        </div>
       )}
-      <div className="flex items-end gap-2">
-        <Textarea
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              send();
-            }
-          }}
-          disabled={!can.ok}
-          rows={2}
-          aria-label="回复"
-          placeholder={can.ok ? "⌘/Ctrl + Enter 发送" : `发不了：${can.reason}`}
-          className="max-h-40 min-h-11 flex-1 resize-none"
-        />
-        <Button variant="primary" loading={busy} disabled={!can.ok || !text.trim() || tooLong} onClick={send} className="h-11">
-          发送
-        </Button>
-      </div>
-      {est.parts > 1 && <p className={clsx("mt-1.5 text-xs", tooLong ? "text-bad" : "text-muted")}>{tooLong ? `太长了，最多分 10 条，现在是 ${est.parts} 条` : `会分成 ${est.parts} 条发，按 ${est.parts} 条计费`}</p>}
+      <SendNotes to={peer} text={text} />
     </div>
   );
 }
-

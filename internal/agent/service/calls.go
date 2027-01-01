@@ -368,11 +368,11 @@ func (s *Service) canCall() error {
 	case !snap.Connected:
 		return ErrOffline
 	case !snap.Device.Enabled:
-		return errors.New("设备已停用，请先在设备页启用")
+		return errors.New("这张卡已停用，请先在“SIM 卡”页启用")
 	case snap.Modem.SIM != modem.SIMReady:
 		return ErrNotReady
 	case !snap.Modem.Registered:
-		return errors.New("还没有注册到网络，暂时无法通话")
+		return errors.New("无服务，现在打不了电话")
 	}
 	return nil
 }

@@ -142,7 +142,7 @@ func (s *Server) testBark(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请先保存 Bark 设备码")
 		return
 	}
-	note := notify.TestNote(notify.KindBark)
+	note := notify.TestNote()
 	if req.Sound.value != nil {
 		sound := *req.Sound.value
 		if !notify.ValidBarkSound(sound) {

@@ -1,44 +1,109 @@
 import { useEffect, useRef, useState } from "react";
 import { Mic, MicOff } from "lucide-react";
-import { micConstraints, preferredInput, setPreferredInput } from "../lib/callAudio";
-import { Alert, Button, Select } from "./ui";
+import { callAudio, micConstraints, micFailure, micTrouble, preferredInput, setPreferredInput, useCallAudio } from "../lib/callAudio";
+import { useLasting } from "../lib/useLasting";
+import { Popover } from "./Popover";
+import { Button, Radio } from "./ui";
+
+// An iPad calls itself a Mac too, but has a touch screen.
+const onMac = /^Mac/.test(navigator.platform) && !navigator.maxTouchPoints;
+
+// useInputs lists the microphones, also when one gets plugged in. Their names
+// can only be read once the browser allows the microphone.
+function useInputs(allowed: boolean): MediaDeviceInfo[] {
+  const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
+  useEffect(() => {
+    const { mediaDevices } = navigator;
+    if (!mediaDevices) return; // not HTTPS
+    const list = () =>
+      mediaDevices.enumerateDevices().then(
+        (all) => setInputs(all.filter((d) => d.kind === "audioinput" && d.deviceId && d.deviceId !== "default")),
+        () => setInputs([]),
+      );
+    void list();
+    mediaDevices.addEventListener("devicechange", list);
+    return () => mediaDevices.removeEventListener("devicechange", list);
+  }, [allowed]);
+  return inputs;
+}
+
+// MicPicker chooses the microphone. The chosen one can be pressed again: it may
+// have been plugged in only now.
+function MicPicker({ inputs, onPicked }: { inputs: MediaDeviceInfo[]; onPicked: () => void }) {
+  const [choice, setChoice] = useState(preferredInput);
+  const pick = (id: string) => {
+    setChoice(id);
+    setPreferredInput(id);
+    onPicked();
+  };
+  const options = [{ id: "", name: "系统默认麦克风" }, ...inputs.map((d, i) => ({ id: d.deviceId, name: d.label || `麦克风 ${i + 1}（授权后显示名称）` }))];
+  return (
+    <div role="radiogroup" aria-label="麦克风" className="divide-y divide-line">
+      {options.map((o) => (
+        <button key={o.id} type="button" role="radio" aria-checked={o.id === choice} onClick={() => pick(o.id)} className="flex w-full items-center gap-3 py-2 text-left text-sm hover:text-accent focus-visible:outline-2 focus-visible:outline-accent">
+          <Radio on={o.id === choice} />
+          <span className="min-w-0 break-words">{o.name}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// MicSwitch changes the microphone from the call bar.
+export function MicSwitch() {
+  const anchor = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const inputs = useInputs(true);
+  const picked = () => {
+    setOpen(false);
+    callAudio.restartMicrophone();
+  };
+  return (
+    <>
+      <button ref={anchor} type="button" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className="ml-2 text-accent hover:underline">
+        换麦克风
+      </button>
+      <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} width={280}>
+        <div className="px-2 py-0.5">
+          <MicPicker inputs={inputs} onPicked={picked} />
+          {onMac && <p className="border-t border-line pt-2 pb-1 text-xs text-muted">还没声音？到“系统设置 → 隐私与安全性 → 麦克风”打开这个浏览器，再看“声音 → 输入”的音量</p>}
+        </div>
+      </Popover>
+    </>
+  );
+}
 
 // MicCheck lets the user pick the microphone and see its level without a
 // call, so a silent input is found before the other side complains.
 export function MicCheck() {
-  const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
-  const [choice, setChoice] = useState(preferredInput());
   const [testing, setTesting] = useState(false);
   const [level, setLevel] = useState(0);
   const [peak, setPeak] = useState(0);
   const [error, setError] = useState("");
   const stop = useRef<() => void>(() => {});
+  const turn = useRef(0); // only the last start goes on, and none once this is gone
+  const inputs = useInputs(testing);
+  const call = useCallAudio();
 
-  const refresh = async () => {
-    try {
-      const all = await navigator.mediaDevices.enumerateDevices();
-      setInputs(all.filter((d) => d.kind === "audioinput"));
-    } catch {
-      setInputs([]);
-    }
-  };
-  useEffect(() => {
-    refresh();
-    return () => stop.current();
-  }, []);
+  useEffect(
+    () => () => {
+      turn.current++;
+      stop.current();
+    },
+    [],
+  );
 
   const start = async () => {
+    const own = ++turn.current;
     stop.current();
     setError("");
     setPeak(0);
-    if (!window.isSecureContext) {
-      setError(`浏览器只允许在 HTTPS 或 localhost 下使用麦克风，请用 https:// 开头的地址打开`);
-      return;
-    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
-      // Labels are only readable after permission was granted.
-      refresh();
+      if (own !== turn.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const ctx = new AudioContext();
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
@@ -63,30 +128,20 @@ export function MicCheck() {
         setLevel(0);
       };
     } catch (e) {
-      const name = (e as DOMException)?.name;
-      setError(name === "NotAllowedError" ? "麦克风权限被拒绝，请在浏览器地址栏左侧的站点设置里允许麦克风" : name === "NotFoundError" || name === "OverconstrainedError" ? "找不到这个麦克风，请换一个" : "无法打开麦克风");
+      if (own === turn.current) setError(micTrouble[micFailure(e)]);
     }
   };
 
-  const pick = (id: string) => {
-    setChoice(id);
-    setPreferredInput(id);
-    if (testing) setTimeout(start, 0);
+  const picked = () => {
+    if (testing) void start();
+    // A call that is up changes too, but not while it only listens to the AI.
+    if (call.micOk || call.micProblem) callAudio.restartMicrophone();
   };
 
-  const silent = testing && peak < 0.002;
+  const silent = useLasting(testing && peak < 0.002, 1500);
   return (
     <div className="space-y-3">
-      <Select value={choice} onChange={(e) => pick(e.target.value)} aria-label="麦克风">
-        <option value="">系统默认麦克风</option>
-        {inputs
-          .filter((d) => d.deviceId && d.deviceId !== "default")
-          .map((d, i) => (
-            <option key={d.deviceId} value={d.deviceId}>
-              {d.label || `麦克风 ${i + 1}（授权后显示名称）`}
-            </option>
-          ))}
-      </Select>
+      <MicPicker inputs={inputs} onPicked={picked} />
       <div className="flex items-center gap-3">
         <Button size="sm" icon={testing ? MicOff : Mic} onClick={testing ? () => stop.current() : start}>
           {testing ? "停止" : "说句话试试"}
@@ -96,11 +151,11 @@ export function MicCheck() {
         </div>
       </div>
       {silent && (
-        <Alert tone="warn" title="没有声音">
-          在 macOS 的“系统设置 → 隐私与安全性 → 麦克风”里打开浏览器，再到“声音 → 输入”确认选对了麦克风、音量不为 0；或者在上面换一个。
-        </Alert>
+        <p role="status" className="text-[13px] text-warn">
+          没有声音。换一个麦克风试试，或到系统设置里看看有没有允许浏览器用麦克风{onMac && "（系统设置 → 隐私与安全性 → 麦克风）"}
+        </p>
       )}
-      {error && <p className="text-xs text-bad">{error}</p>}
+      {error && <p className="text-[13px] text-bad">{error}</p>}
     </div>
   );
 }

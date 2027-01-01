@@ -172,7 +172,7 @@ func TestNotifierPushesAndRetries(t *testing.T) {
 	if len(api.texts()) != 3 {
 		t.Fatalf("sent %d messages (429 must be retried):\n%s", len(api.texts()), texts)
 	}
-	for _, want := range []string{"&lt;5 分钟&gt;", "验证码 <code>654321</code>", "EC20-8901", "📞 <b>来电</b>", "<b>顺丰快递，已放门口</b>", "来电者：顺丰快递员"} {
+	for _, want := range []string{"&lt;5 分钟&gt;", "验证码 <code>654321</code>", "EC20-8901", "<b>来电</b>", "<b>顺丰快递，已放门口</b>", "对方：顺丰快递员"} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("missing %q in:\n%s", want, texts)
 		}
@@ -193,6 +193,40 @@ func TestFormatMessageMasksCodes(t *testing.T) {
 	text := MessageNote(m, "", "", true).HTML()
 	if strings.Contains(text, "654321") || !strings.Contains(text, "••••••") {
 		t.Fatalf("code not masked: %s", text)
+	}
+}
+
+// A summary only lists what is worth knowing.
+func TestSummaryFields(t *testing.T) {
+	at := time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local)
+	for _, tc := range []struct{ summary, want string }{
+		{`{"caller":"未说明","purpose":"问路","urgency":"低","callback":"不需要","category":"其他","brief":"问路"}`,
+			"来意：问路"},
+		{`{"caller":"老师","purpose":"孩子发烧","urgency":"高","callback":"尽快回","category":"家人朋友","brief":"孩子发烧"}`,
+			"对方：老师\n来意：孩子发烧\n急不急：急\n回电：尽快回"},
+		{`{"caller":"某公司","purpose":"推荐贷款","urgency":"中","callback":"无需回电。","category":"推销广告","brief":"推荐贷款"}`,
+			"对方：某公司\n来意：推荐贷款\n类别：推销广告"},
+		{`{"caller":"未说明","urgency":"中","callback":"小结没生成，建议看一下通话记录","brief":"对方说：明早送货","error":"小结生成失败：超时"}`,
+			"<i>小结生成失败：超时</i>"},
+		{`{"purpose":"送货","callback":"不用，急的话他会再打","brief":"送货"}`,
+			"来意：送货\n回电：不用，急的话他会再打"},
+	} {
+		n := CallNote(service.CallEvent{Kind: service.CallEventNote, Record: store.CallRecord{Number: "13800001001",
+			StartedAt: at, AnsweredAt: at, EndedAt: at.Add(3 * time.Minute), Summary: tc.summary}}, "")
+		html := n.HTML()
+		if !strings.HasPrefix(html, "<b>AI 代接</b>\n<code>13800001001</code> · 12-20 10:00 · 通话 3 分钟\n\n") || !strings.HasSuffix(html, "</b>\n"+tc.want) {
+			t.Errorf("%s:\n%s\nwant the fields:\n%s", tc.summary, html, tc.want)
+		}
+	}
+}
+
+func TestTalkTime(t *testing.T) {
+	for seconds, want := range map[int]string{
+		0: "0 秒", 45: "45 秒", 60: "1 分钟", 133: "2 分 13 秒", 180: "3 分钟", 3600: "1 小时", 4503: "1 小时 15 分", 7200: "2 小时",
+	} {
+		if got := talkTime(time.Duration(seconds) * time.Second); got != want {
+			t.Errorf("%d s: %q, want %q", seconds, got, want)
+		}
 	}
 }
 
@@ -264,7 +298,7 @@ func TestBotsSignAndRender(t *testing.T) {
 		t.Fatalf("dingtalk query = %v", q)
 	}
 	md := ding.body[0]["markdown"].(map[string]any)
-	if !strings.Contains(md["text"].(string), "#### 💬 短信 · 验证码 · EC20") {
+	if !strings.Contains(md["text"].(string), "#### 短信 · 验证码 · EC20") {
 		t.Errorf("dingtalk markdown = %v", md)
 	}
 
@@ -280,19 +314,66 @@ func TestBotsSignAndRender(t *testing.T) {
 	}
 }
 
+// A bot set up before the product was renamed only takes the old keyword.
+func TestBotKeepsOldKeyword(t *testing.T) {
+	for kind, refusal := range map[Kind]string{
+		KindFeishu:   `{"code":19024,"msg":"Key Words Not Found"}`,
+		KindDingTalk: `{"errcode":310000,"errmsg":"keywords not in content"}`,
+	} {
+		var posts []string
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			posts = append(posts, string(body))
+			if strings.Contains(string(body), "号小助") {
+				io.WriteString(w, `{"code":0,"errcode":0}`)
+				return
+			}
+			io.WriteString(w, refusal)
+		}))
+		t.Cleanup(srv.Close)
+		bots := Bots{Client: srv.Client()}
+		if err := bots.Send(context.Background(), kind, Webhook{URL: srv.URL + "/hook"}, TestNote()); err != nil {
+			t.Errorf("%s: %v", kind, err)
+		}
+		if len(posts) != 2 || !strings.Contains(posts[0], "— "+BotKeyword) || strings.Contains(posts[1], "— "+BotKeyword) {
+			t.Errorf("%s: posts = %q", kind, posts)
+		}
+	}
+
+	// What keeps the second message back decides whether to try again.
+	replies := []string{`{"errcode":310000,"errmsg":"keywords not in content"}`, `{"errcode":130101,"errmsg":"send too fast"}`}
+	busy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, replies[0])
+		replies = replies[1:]
+	}))
+	t.Cleanup(busy.Close)
+	err := (&Bots{Client: busy.Client()}).Send(context.Background(), KindDingTalk, Webhook{URL: busy.URL + "/hook"}, TestNote())
+	if _, retry := retryable(err, 0); !retry {
+		t.Errorf("rate limit after the keyword refusal = %v, not retried", err)
+	}
+
+	// A wrong signature has nothing to do with the keyword.
+	ding := &fakeBot{reply: `{"errcode":310000,"errmsg":"sign not match"}`}
+	srv := ding.server(t)
+	bots := Bots{Client: srv.Client()}
+	if err := bots.Send(context.Background(), KindDingTalk, Webhook{URL: srv.URL + "/hook"}, TestNote()); err == nil || len(ding.body) != 1 {
+		t.Errorf("sign error = %v after %d posts", err, len(ding.body))
+	}
+}
+
 func TestBotErrorsExplainedAndScrubbed(t *testing.T) {
 	ding := &fakeBot{reply: `{"errcode":310000,"errmsg":"keywords not in content"}`}
 	srv := ding.server(t)
 	bots := Bots{Client: srv.Client()}
-	err := bots.Send(context.Background(), KindDingTalk, Webhook{URL: srv.URL + "/robot/send?access_token=tok"}, TestNote(KindDingTalk))
-	if err == nil || !strings.Contains(err.Error(), "号小助") {
+	err := bots.Send(context.Background(), KindDingTalk, Webhook{URL: srv.URL + "/robot/send?access_token=tok"}, TestNote())
+	if err == nil || !strings.Contains(err.Error(), "号码托管") {
 		t.Fatalf("dingtalk error = %v", err)
 	}
 	if _, retry := retryable(err, 0); retry {
 		t.Error("keyword error retried")
 	}
 	ding.reply = `{"errcode":130101,"errmsg":"send too fast"}`
-	err = bots.Send(context.Background(), KindDingTalk, Webhook{URL: srv.URL + "/robot/send?access_token=tok"}, TestNote(KindDingTalk))
+	err = bots.Send(context.Background(), KindDingTalk, Webhook{URL: srv.URL + "/robot/send?access_token=tok"}, TestNote())
 	if wait, retry := retryable(err, 0); !retry || wait < time.Minute {
 		t.Errorf("rate limit: wait %v, retry %v", wait, retry)
 	}
@@ -300,7 +381,7 @@ func TestBotErrorsExplainedAndScrubbed(t *testing.T) {
 	closed := httptest.NewServer(http.NotFoundHandler())
 	u := closed.URL + "/cgi-bin/webhook/send?key=secret-key-123456"
 	closed.Close()
-	err = (&Bots{}).Send(context.Background(), KindWeCom, Webhook{URL: u}, TestNote(KindWeCom))
+	err = (&Bots{}).Send(context.Background(), KindWeCom, Webhook{URL: u}, TestNote())
 	if err == nil || strings.Contains(err.Error(), "secret-key-123456") {
 		t.Fatalf("error leaks the webhook key: %v", err)
 	}

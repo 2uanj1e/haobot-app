@@ -495,8 +495,8 @@ func TestPatchAssistant(t *testing.T) {
 	want.Enabled = true
 	check("PATCH", map[string]bool{"enabled": true})
 	check("PATCH", map[string]bool{"enabled": true})
-	events, total, err := e.store.ListEvents(t.Context(), store.EventFilter{Query: "AI 接听助手"}, 10, 0)
-	if err != nil || total != 2 || len(events) != 2 || events[0].Level != "info" || events[0].Text != "AI 接听助手已开启（模型 "+want.Model+"）" {
+	events, total, err := e.store.ListEvents(t.Context(), store.EventFilter{Query: "AI 代接"}, 10, 0)
+	if err != nil || total != 2 || len(events) != 2 || events[0].Level != "info" || events[0].Text != "AI 代接已开启（模型 "+want.Model+"）" {
 		t.Fatalf("expected only the initial PUT and one change-of-state event, total=%d err=%v", total, err)
 	}
 	t.Run("concurrent fields", func(t *testing.T) {

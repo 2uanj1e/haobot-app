@@ -1,4 +1,4 @@
-import { BadgeDollarSign, Bell, KeyRound, Megaphone, MessageCircle, PhoneOff, RadioTower, Shapes, Truck, type LucideIcon } from "lucide-react";
+import { BadgeDollarSign, Bell, KeyRound, Megaphone, PhoneOff, RadioTower, Shapes, Truck, UserRound, type LucideIcon } from "lucide-react";
 
 const icons: Record<string, LucideIcon> = {
   验证码: KeyRound,
@@ -8,7 +8,7 @@ const icons: Record<string, LucideIcon> = {
   推销骚扰: PhoneOff,
   运营商: RadioTower,
   通知提醒: Bell,
-  个人消息: MessageCircle,
+  个人消息: UserRound,
 };
 
 export function categoryIcon(name: string): LucideIcon {
@@ -19,9 +19,5 @@ export function categoryIcon(name: string): LucideIcon {
 // list marks: the others are what one expects of a message.
 export const spamCategories = ["营销推广", "推销骚扰"];
 
-export const sourceLabel: Record<string, string> = {
-  rule: "固定规则",
-  llm: "大模型",
-  manual: "手动",
-  "": "待分类",
-};
+// sourceLabel says who chose a message's category.
+export const sourceLabel: Record<string, string> = { rule: "按固定规则", llm: "AI 分的", manual: "手动改的" };

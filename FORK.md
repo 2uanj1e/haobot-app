@@ -100,6 +100,7 @@
 - 呼出电话的录音归属在 `internal/agent/service/dial_audio.go`，拨号音频和录音测试在 `internal/agent/service/dial_audio_test.go`。通话声音通道常开及拨号和接听前的等待在 `internal/agent/service/voice_ready.go`，测试在 `internal/agent/service/voice_ready_test.go`。
 - 上行声音跟着下行走的实现在 `internal/agent/service/uplink_pace.go`，测试在 `internal/agent/service/uplink_pace_test.go`。
 - 网页等待拨号及在通话结束时断开声音的逻辑在 `ui/src/lib/useAudioFollowsCall.ts`，麦克风 2 秒没接上才提醒的计时在 `ui/src/lib/useLasting.ts`。
+- 界面重做在网页里新增的文件：没保存的改动和保存条 `ui/src/components/SaveBar.tsx`、页面出错时的提示 `ui/src/components/ErrorBoundary.tsx`，以及 `ui/src/lib/` 的 `saveSettings.ts`（先取最新的设置再改）、`queries.ts`、`copyText.ts`、`logLines.ts`、`pageTitle.ts`、`sounds.ts`、`useSearchText.ts`；测试在 `ui/test/save-settings.test.mjs`、`sms.test.mjs`、`devices.test.mjs`。
 - Bark 发送、存储和 Web 接口在 `internal/agent/notify/bark.go`、`internal/agent/settings/bark.go` 和 `internal/agent/web/api_bark.go`，各有同目录的 `_test.go` 测试。管理页表单为 `ui/src/components/BarkForm.tsx`。
 - 手机配对数据及迁移测试在 `internal/agent/store/app_devices.go`、`internal/agent/store/app_devices_test.go`。配对码、手机鉴权和接口在 `internal/agent/web/app_auth.go`、`internal/agent/web/api_app.go`，接口测试在 `internal/agent/web/api_app_test.go`。管理页卡片在 `ui/src/components/AppDevices.tsx`。
 - 每张卡的 AI 代接开关保存在 `internal/agent/settings/app.go`，接听入口和测试在 `cmd/haobot-agent/percard.go`、`cmd/haobot-agent/percard_test.go`。

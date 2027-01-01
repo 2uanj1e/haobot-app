@@ -134,7 +134,7 @@ func (c Config) Validate() error {
 		switch r.Action {
 		case Ring, Assistant, Hangup:
 		default:
-			return errors.New("规则只能是始终响铃、交给 AI 或直接挂断")
+			return errors.New("规则只能是：只响铃、交给 AI、直接挂断")
 		}
 		n := Clean(r.Number)
 		if seen[n] {
@@ -142,7 +142,7 @@ func (c Config) Validate() error {
 			case mobile.MatchString(n):
 				n = n[:3] + " " + n[3:7] + " " + n[7:]
 			case n == "":
-				n = "隐藏号码"
+				n = "未知号码"
 			}
 			return fmt.Errorf("%s 已经有规则了", n)
 		}

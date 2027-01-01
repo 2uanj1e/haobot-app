@@ -15,7 +15,7 @@ import (
 const selfTestTimeout = 3 * time.Minute
 
 // ErrSelfTestRunning is returned when a device is already testing.
-var ErrSelfTestRunning = errors.New("这台设备正在自检，请等待结果")
+var ErrSelfTestRunning = errors.New("正在试发，等结果出来再试")
 
 func selfTestToken() string {
 	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -48,7 +48,7 @@ func (m *Manager) SelfTest(ctx context.Context, deviceID, to string) error {
 	svc.update(func(snap *Snapshot) {
 		snap.Health.SelfTest = &SelfTest{State: "running", To: to, StartedAt: started}
 	})
-	out, err := svc.Send(ctx, to, "号小助收发自检 "+token+"（自动发送，收到后自动删除）")
+	out, err := svc.Send(ctx, to, "号码托管短信试发 "+token+"（自动发送，收到后自动删除）")
 	if err != nil {
 		m.finishSelfTest(svc, token, 0, false, 0, "发送失败："+err.Error())
 		return err
@@ -81,7 +81,7 @@ func (m *Manager) awaitSelfTest(svc *Service, token string, outID int64, got <-c
 			out, err := m.store.GetMessage(context.Background(), outID)
 			switch {
 			case err != nil:
-				m.finishSelfTest(svc, token, outID, false, 0, "自检短信记录丢失")
+				m.finishSelfTest(svc, token, outID, false, 0, "试发的短信找不到了")
 				return
 			case out.Status == store.StatusFailed:
 				m.finishSelfTest(svc, token, outID, false, 0, "短信没能发出："+out.Error)
@@ -122,7 +122,7 @@ func (m *Manager) finishSelfTest(svc *Service, token string, outID int64, passed
 			snap.Health.SelfTest = &done
 		}
 	})
-	svc.note(context.Background(), level, "收发自检"+map[bool]string{true: "通过", false: "未通过"}[passed]+"："+detail)
+	svc.note(context.Background(), level, "短信试发"+map[bool]string{true: "通过", false: "没通过"}[passed]+"："+detail)
 	m.hub.Publish(TopicMessages)
 }
 

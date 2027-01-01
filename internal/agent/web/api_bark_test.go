@@ -212,7 +212,7 @@ func TestBarkSoundPreview(t *testing.T) {
 		{`{"sound":"bell","call":true}`, "铃声试听：bell", "bell", "1", "timeSensitive"},
 		{`{"sound":"glass","call":false}`, "铃声试听：glass", "glass", "", ""},
 		{`{"sound":""}`, "铃声试听：Bark 默认", "", "", ""},
-		{"", "✅ 号小助测试消息", "", "", ""},
+		{"", "号码托管测试消息", "", "", ""},
 	} {
 		call("POST", "/test", tc.body, 200)
 		p := tr.last
@@ -305,7 +305,7 @@ func TestBarkTestDelivery(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]any{"code": 400, "message": "rejected " + key + " " + encryptionKey})
 			return
 		}
-		if fields["body"] != notify.TestNote(notify.KindBark).Body {
+		if fields["body"] != notify.TestNote().Body {
 			t.Error("did not receive a Bark test note")
 		}
 		io.WriteString(w, `{"code":200}`)

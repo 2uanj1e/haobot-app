@@ -180,7 +180,7 @@ func barkPayload(cfg BarkConfig, n Note) (map[string]string, error) {
 		app["copy"] = n.Code
 		app["autoCopy"] = "1"
 	}
-	fields := map[string]string{"group": "号小助"}
+	fields := map[string]string{"group": "号码托管"}
 	path := ""
 	switch n.Event {
 	case EventSMS:

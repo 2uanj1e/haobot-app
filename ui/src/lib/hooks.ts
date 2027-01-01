@@ -7,6 +7,14 @@ export function useStatus() {
   return useQuery({ queryKey: ["status"], queryFn: () => api.get<Status>("/api/status"), refetchInterval: 30000 });
 }
 
+// useOutdated reports whether the status on screen is older than polling would
+// leave it: the gateway does not answer.
+export function useOutdated(): boolean {
+  const { isError, dataUpdatedAt } = useStatus();
+  const now = useNow();
+  return isError || (dataUpdatedAt > 0 && now - dataUpdatedAt > 90000);
+}
+
 // useLiveUpdates listens to the agent's event stream and refetches whatever
 // changed. It reports whether the stream is connected.
 export function useLiveUpdates(enabled: boolean): boolean {

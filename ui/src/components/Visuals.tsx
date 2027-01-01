@@ -26,7 +26,6 @@ export function Scale({ value, min, max, marks, tone }: { value: number | null; 
       {marks.map((m) => (
         <span key={m} className="absolute top-1 h-3 w-px bg-line-strong" style={{ left: at(m) }} />
       ))}
-      {value !== null && <span className={clsx("absolute top-1 size-3 -translate-x-1/2 rounded-full ring-2 ring-panel", barTone[tone])} style={{ left: at(value) }} />}
     </div>
   );
 }
@@ -46,6 +45,7 @@ export interface Part {
   value: number;
   className: string; // the background of its share, listed in full
   onClick?: () => void;
+  rest?: boolean; // what no other part covers; alone it says nothing new
 }
 
 // Shares splits one number into its parts: a bar cut in proportion, and under
@@ -61,7 +61,7 @@ export function Shares({ title, unit, total, parts, empty }: { title: ReactNode;
       </div>
       {total === 0 ? (
         <p className="mt-1 text-[13px] text-subtle">{empty}</p>
-      ) : (
+      ) : shown.length === 1 && shown[0].rest ? null : (
         <>
           <div className="mt-2 flex h-2.5 gap-[2px] overflow-hidden rounded-[3px]" aria-hidden>
             {shown.map((p) => (

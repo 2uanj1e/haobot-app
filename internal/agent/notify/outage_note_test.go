@@ -47,7 +47,7 @@ func TestOutagePush(t *testing.T) {
 	// Its end replaces it, silently in quiet mode.
 	n.Outage(testOutage(since, true), true)
 	quiet := bark(<-n.queues[KindBark])
-	if quiet["title"] != "✅ 电话恢复了 · 主号" || quiet["id"] != "outage-k7" || quiet["level"] != "passive" {
+	if quiet["title"] != "电话恢复了 · 主号" || quiet["id"] != "outage-k7" || quiet["level"] != "passive" {
 		t.Errorf("bark %v", quiet)
 	}
 

@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const keys: [string, string][] = [
   ["1", ""],
@@ -51,5 +51,41 @@ export function Keypad({ onKey, small }: { onKey: (key: string) => void; small?:
         </button>
       ))}
     </div>
+  );
+}
+
+// TonePad is the keypad of a call that is up; send says whether the key got
+// through. What was pressed may be a password: it shows above the keys, is kept
+// nowhere, and is gone with the pad.
+export function TonePad({ send }: { send: (key: string) => Promise<boolean> }) {
+  const [pressed, setPressed] = useState<{ key: string }[]>([]);
+  const last = useRef<Promise<void>>(Promise.resolve());
+  const press = (key: string) => {
+    const one = { key };
+    setPressed((all) => [...all, one]);
+    // One after the other: requests on their way together may change places.
+    last.current = last.current.then(async () => {
+      if (!(await send(key))) setPressed((all) => all.filter((p) => p !== one));
+    });
+  };
+
+  const onType = useRef(press);
+  onType.current = press;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || !/^[\d*#]$/.test(e.key)) return;
+      if (e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]")) return;
+      onType.current(e.key);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const digits = pressed.map((p) => p.key).join("");
+  return (
+    <>
+      <p className="mb-2 h-7 px-1 text-right text-lg leading-7 tabular-nums">{digits.length > 16 ? `…${digits.slice(-15)}` : digits}</p>
+      <Keypad small onKey={press} />
+    </>
   );
 }

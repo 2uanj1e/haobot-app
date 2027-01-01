@@ -452,7 +452,7 @@ func runServe(args []string) error {
 		ports = strings.Join(names, ", ")
 	}
 	log.Info("haobot-agent started", "version", buildVersion(), "web", scheme+"://"+addr, "data", *dataDir, "modems", ports)
-	devices.Note(ctx, "info", "号小助已启动")
+	devices.Note(ctx, "info", "号码托管已启动")
 
 	select {
 	case err := <-errc:

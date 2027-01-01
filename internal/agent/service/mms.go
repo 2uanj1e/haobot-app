@@ -36,7 +36,7 @@ func (s *Service) DownloadMMS(ctx context.Context, msg store.Message) error {
 	case !snap.Connected:
 		return ErrOffline
 	case !snap.Device.Enabled:
-		return errors.New("设备已停用，请先在设备页启用")
+		return errors.New("这张卡已停用，请先在“SIM 卡”页启用")
 	case snap.Modem.SIM != modem.SIMReady:
 		return ErrNotReady
 	case len(snap.Calls) > 0:

@@ -106,23 +106,23 @@ func toHealthJSON(snap service.Snapshot, now time.Time) healthJSON {
 	failedTest := h.SelfTest != nil && h.SelfTest.State == "failed" && now.Sub(h.SelfTest.FinishedAt) < 24*time.Hour
 	switch {
 	case !snap.Connected:
-		out.Level, out.Summary = "bad", "未连接"
+		out.Level, out.Summary = "bad", "模组断开了"
 	case h.Suspended:
-		out.Level, out.Summary = "bad", "多次自动重启仍未恢复，已暂停自动处理"
+		out.Level, out.Summary = "bad", "重启了 3 次还没好，不再自动重启"
 	case h.PingFailures >= 2:
-		out.Level, out.Summary = "bad", "模组响应异常，可能卡死"
+		out.Level, out.Summary = "bad", "模组没反应，可能卡死了"
 	case failedTest:
-		out.Level, out.Summary = "bad", "最近一次收发自检未通过"
+		out.Level, out.Summary = "bad", "上次短信试发没通过"
 	case h.PingFailures == 1:
-		out.Level, out.Summary = "warn", "有一次心跳没有响应"
+		out.Level, out.Summary = "warn", "有一次没回应"
 	case !h.UnregisteredSince.IsZero():
-		out.Level, out.Summary = "warn", "未注册到网络"
+		out.Level, out.Summary = "warn", "无服务"
 	case recent && h.Recoveries[0].Err != "":
-		out.Level, out.Summary = "warn", "最近一次自动"+h.Recoveries[0].Action+"失败，已改用重新连接恢复"
+		out.Level, out.Summary = "warn", "自动修复没成功"
 	case recent:
-		out.Level, out.Summary = "warn", "最近 1 小时内自动恢复过："+h.Recoveries[0].Action
+		out.Level, out.Summary = "warn", "刚自动修复过"
 	case h.PingLatency > 2*time.Second:
-		out.Level, out.Summary = "warn", "模组响应偏慢"
+		out.Level, out.Summary = "warn", "模组反应慢"
 	default:
 		out.Level, out.Summary = "ok", "运行正常"
 	}
@@ -424,7 +424,7 @@ func (s *Server) setRecovery(w http.ResponseWriter, r *http.Request) {
 		if req.Enabled {
 			svc.ResumeRecovery()
 		}
-		svc.Note(r.Context(), "info", map[bool]string{true: "已开启自动恢复", false: "已关闭自动恢复（卡死时只告警）"}[req.Enabled])
+		svc.Note(r.Context(), "info", map[bool]string{true: "自动修复已打开", false: "自动修复已关闭（卡死时只告警）"}[req.Enabled])
 		svc.Refresh(r.Context())
 	}
 	ok(w)

@@ -22,7 +22,7 @@ func friendly(err error) error {
 	result := strings.ToLower(cmdErr.Result)
 	switch {
 	case strings.Contains(result, "incorrect password") || strings.HasSuffix(result, " 16"):
-		return errors.New("密码错误，已消耗一次尝试机会")
+		return errors.New("输错了，用掉了一次机会")
 	case strings.Contains(result, "puk required") || strings.HasSuffix(result, " 12"):
 		return errors.New("SIM 卡已被锁定，需要 PUK 码解锁")
 	case strings.Contains(result, "not inserted") || strings.HasSuffix(result, " 10"):

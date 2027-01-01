@@ -30,3 +30,30 @@ export function smsParts(text: string): { parts: number; chars: number; encoding
 export function isPersonalNumber(peer: string): boolean {
   return /^1[3-9]\d{9}$/.test(peer) || /^\+\d{6,}$/.test(peer) || /^0\d{9,11}$/.test(peer);
 }
+
+// peerKey is the gateway's key for the conversation with a number, however the
+// number is written (NormalizePeer).
+export function peerKey(number: string): string {
+  return number
+    .replace(/[\s()-]/g, "")
+    .replace(/^(\+86|0086|86)(?=1[3-9]\d{9}$)/, "")
+    .toUpperCase();
+}
+
+// Only ASCII: Chinese text follows an address without a space.
+const webAddress = /https?:\/\/[a-z0-9][\w\-.~:/?#[\]@!$&'()*+,;=%]*/gi;
+
+// splitLinks takes the web addresses out of a message, so that they can be
+// opened. Punctuation at the end belongs to the sentence.
+export function splitLinks(text: string): { text: string; url?: true }[] {
+  const out: { text: string; url?: true }[] = [];
+  let at = 0;
+  for (const m of text.matchAll(webAddress)) {
+    const url = m[0].replace(/[.,;:!?)\]]+$/, "");
+    if (m.index > at) out.push({ text: text.slice(at, m.index) });
+    out.push({ text: url, url: true });
+    at = m.index + url.length;
+  }
+  if (at < text.length) out.push({ text: text.slice(at) });
+  return out;
+}

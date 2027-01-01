@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Camera } from "lucide-react";
 import { api, type Contact } from "../lib/api";
@@ -39,8 +39,10 @@ export function ContactModal({ initial, onClose }: { initial: ContactDraft; onCl
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const picker = useRef<HTMLInputElement>(null);
+  const formId = useId();
   const set = (k: "name" | "number" | "note") => (e: { target: { value: string } }) => setDraft({ ...draft, [k]: e.target.value });
   const shown = avatar ?? draft.avatar;
+  const changed = avatar !== undefined || draft.name !== initial.name || draft.number !== initial.number || draft.note !== initial.note;
 
   const pick = async (file: File | undefined) => {
     if (!file) return;
@@ -51,7 +53,9 @@ export function ContactModal({ initial, onClose }: { initial: ContactDraft; onCl
     }
   };
 
-  const save = async () => {
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || !draft.name.trim() || !draft.number.trim()) return;
     setBusy(true);
     setError("");
     try {
@@ -71,55 +75,67 @@ export function ContactModal({ initial, onClose }: { initial: ContactDraft; onCl
     <Modal
       open
       onClose={onClose}
-      title={draft.id ? "编辑联系人" : "加入通讯录"}
-      description="只存在这台号小助上"
+      dirty={changed}
+      title={draft.id ? "编辑联系人" : initial.number ? "加入通讯录" : "新建联系人"}
+      description={draft.id ? undefined : "存在家里的主机上"}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
             取消
           </Button>
-          <Button variant="primary" loading={busy} disabled={!draft.name.trim() || !draft.number.trim()} onClick={save}>
+          <Button type="submit" form={formId} variant="primary" loading={busy} disabled={!draft.name.trim() || !draft.number.trim()}>
             保存
           </Button>
         </>
       }
     >
-      <div className="flex flex-col items-center gap-1.5">
-        <button type="button" onClick={() => picker.current?.click()} className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent" aria-label={shown ? "换照片" : "添加照片"}>
-          {shown ? (
-            <PeerAvatar src={shown} size="2xl" />
-          ) : (
-            <span className="flex size-20 items-center justify-center rounded-full bg-line text-muted">
-              <Camera className="size-7" strokeWidth={1.5} />
-            </span>
-          )}
-        </button>
-        {shown && (
-          <Button size="sm" variant="ghost" onClick={() => setAvatar("")}>
-            移除照片
-          </Button>
+      <form id={formId} onSubmit={save} className="space-y-4">
+        <div className="flex flex-col items-center gap-1.5">
+          <button type="button" onClick={() => picker.current?.click()} className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent" aria-label={shown ? "换照片" : "添加照片"}>
+            {shown ? (
+              <PeerAvatar src={shown} size="2xl" />
+            ) : (
+              <span className="flex size-20 items-center justify-center rounded-full bg-line text-muted">
+                <Camera className="size-7" strokeWidth={1.5} />
+              </span>
+            )}
+          </button>
+          <div className="flex">
+            <Button size="sm" variant="ghost" onClick={() => picker.current?.click()}>
+              {shown ? "换照片" : "添加照片"}
+            </Button>
+            {shown && (
+              <Button size="sm" variant="ghost" onClick={() => setAvatar("")}>
+                移除照片
+              </Button>
+            )}
+          </div>
+          <input
+            ref={picker}
+            type="file"
+            accept="image/*"
+            hidden
+            onChange={(e) => {
+              void pick(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </div>
+        <Field label="名字">
+          <Input value={draft.name} onChange={set("name")} maxLength={64} placeholder="妈妈、房东王先生" />
+        </Field>
+        <Field label="号码">
+          <Input value={draft.number} onChange={set("number")} maxLength={32} inputMode="tel" className="tabular-nums" />
+        </Field>
+        <Field label="备注">
+          <Textarea value={draft.note} onChange={set("note")} maxLength={500} rows={2} />
+        </Field>
+        {error && (
+          <p role="alert" className="text-sm text-bad">
+            {error}
+          </p>
         )}
-      </div>
-      <Field label="名字" error={error}>
-        <Input value={draft.name} onChange={set("name")} maxLength={64} placeholder="妈妈、房东王先生" onKeyDown={(e) => e.key === "Enter" && draft.name.trim() && draft.number.trim() && save()} />
-      </Field>
-      <Field label="号码">
-        <Input value={draft.number} onChange={set("number")} maxLength={32} inputMode="tel" className="tabular-nums" />
-      </Field>
-      <Field label="备注（可不填）">
-        <Textarea value={draft.note} onChange={set("note")} maxLength={500} rows={2} />
-      </Field>
-      {/* Last, so the modal focuses the name field rather than this. */}
-      <input
-        ref={picker}
-        type="file"
-        accept="image/*"
-        hidden
-        onChange={(e) => {
-          void pick(e.target.files?.[0]);
-          e.target.value = "";
-        }}
-      />
+      </form>
     </Modal>
   );
 }

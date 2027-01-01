@@ -171,7 +171,7 @@ func (s *Server) putAssistant(w http.ResponseWriter, r *http.Request) {
 	if cfg.Enabled {
 		state = "已开启"
 	}
-	s.Devices.Note(r.Context(), "info", "AI 接听助手"+state+"（模型 "+cfg.Model+"）")
+	s.Devices.Note(r.Context(), "info", "AI 代接"+state+"（模型 "+cfg.Model+"）")
 	writeJSON(w, http.StatusOK, s.assistantSettings(r, cfg))
 }
 
@@ -190,7 +190,7 @@ func (s *Server) testAssistant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.Assistant == nil {
-		writeError(w, http.StatusServiceUnavailable, "AI 接听助手不可用")
+		writeError(w, http.StatusServiceUnavailable, "AI 代接现在用不了")
 		return
 	}
 	// With a host line in use its format is the one to know: the module's has

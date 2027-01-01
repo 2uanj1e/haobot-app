@@ -54,7 +54,7 @@ func TestGuardPINRefusesLastAttempt(t *testing.T) {
 func TestFriendlyWrongPIN(t *testing.T) {
 	m, _ := scripted(t, map[string]string{`AT+CPIN="0000"`: "+CME ERROR: incorrect password"})
 	err := friendly(m.EnterPIN(context.Background(), "0000"))
-	if err == nil || !strings.Contains(err.Error(), "密码错误") {
+	if err == nil || !strings.Contains(err.Error(), "输错了") {
 		t.Fatalf("friendly error = %v", err)
 	}
 	if strings.Contains(err.Error(), "0000") {

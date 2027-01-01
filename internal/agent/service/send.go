@@ -79,7 +79,7 @@ func (s *Service) canSend() error {
 	case !snap.Connected:
 		return ErrOffline
 	case !snap.Device.Enabled:
-		return errors.New("设备已停用，请先在设备页启用")
+		return errors.New("这张卡已停用，请先在“SIM 卡”页启用")
 	case snap.Modem.SIM != modem.SIMReady || !snap.SMSReady:
 		return ErrNotReady
 	case snap.HostVoice != nil && !snap.HostVoice.Registered:

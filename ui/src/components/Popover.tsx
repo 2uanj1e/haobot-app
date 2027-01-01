@@ -98,6 +98,7 @@ export function MoreMenu({ items, label = "更多" }: { items: MenuItem[]; label
             role="menuitem"
             onClick={() => {
               setOpen(false);
+              anchor.current?.focus(); // where a dialog it opens will put the focus back
               it.run();
             }}
             className={clsx("flex h-10 w-full items-center gap-2.5 rounded-md px-3 text-left text-sm hover:bg-panel-2", it.danger && "text-bad")}

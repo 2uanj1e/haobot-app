@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { Check, ChevronDown, Copy, Loader2, X, type LucideIcon } from "lucide-react";
+import { Check, ChevronDown, Copy, Loader2, UserRound, X, type LucideIcon } from "lucide-react";
 import {
   createContext,
   useCallback,
@@ -15,6 +15,8 @@ import {
   type ReactNode,
   type TextareaHTMLAttributes,
 } from "react";
+import { ApiError } from "../lib/api";
+import { copyFailed, copyText } from "../lib/copyText";
 import type { Tone } from "../lib/format";
 
 // ---------- Button ----------
@@ -48,8 +50,10 @@ const sizes = {
 export function Button({ variant = "secondary", size = "md", icon: Icon, loading, className, children, disabled, ...rest }: ButtonProps) {
   return (
     <button
+      type="button"
       {...rest}
       disabled={disabled || loading}
+      aria-busy={loading || undefined}
       className={clsx(
         "inline-flex select-none items-center justify-center font-medium whitespace-nowrap transition duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50",
         variants[variant],
@@ -57,8 +61,16 @@ export function Button({ variant = "secondary", size = "md", icon: Icon, loading
         className,
       )}
     >
-      {loading ? <Loader2 className="size-4 animate-spin" /> : Icon ? <Icon className="size-4" /> : null}
-      {children}
+      {Icon && (loading ? <Loader2 className="size-4 animate-spin" /> : <Icon className="size-4" />)}
+      {loading && !Icon ? (
+        // The words stay in place, unseen, so the button keeps its width and name.
+        <span className="relative inline-flex items-center gap-[inherit]">
+          <span className="inline-flex items-center gap-[inherit] opacity-0">{children}</span>
+          <Loader2 className="absolute inset-0 m-auto size-4 animate-spin" />
+        </span>
+      ) : (
+        children
+      )}
     </button>
   );
 }
@@ -66,6 +78,7 @@ export function Button({ variant = "secondary", size = "md", icon: Icon, loading
 export function IconButton({ icon: Icon, label, accent, className, ref, ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { icon: LucideIcon; label: string; accent?: boolean; ref?: Ref<HTMLButtonElement> }) {
   return (
     <button
+      type="button"
       {...rest}
       ref={ref}
       aria-label={label}
@@ -157,32 +170,47 @@ export function Count({ n, tone = "info", className }: { n: number; tone?: "info
 
 // ---------- Form controls ----------
 
-export function Field({ label, hint, error, children, htmlFor }: { label: ReactNode; hint?: ReactNode; error?: string; children: ReactNode; htmlFor?: string }) {
+// The id that a Field's label points to, for the one control inside it.
+const FieldId = createContext<string | undefined>(undefined);
+
+// Field names a control: its label leads to the Input, Textarea or Select
+// inside. With several controls, pass the id of the main one as htmlFor, or set
+// group when none of them is the main one (Segmented, a list of inputs).
+export function Field({ label, hint, error, children, htmlFor, group }: { label: ReactNode; hint?: ReactNode; error?: string; children: ReactNode; htmlFor?: string; group?: boolean }) {
+  const id = useId();
+  const labelClass = "block text-[13px] font-medium text-fg";
   return (
-    <div className="space-y-1.5">
-      <label htmlFor={htmlFor} className="block text-[13px] font-medium text-fg">
-        {label}
-      </label>
-      {children}
+    <div className="space-y-1.5" role={group ? "group" : undefined} aria-labelledby={group ? id : undefined}>
+      {group ? (
+        <p id={id} className={labelClass}>
+          {label}
+        </p>
+      ) : (
+        <label htmlFor={htmlFor ?? id} className={labelClass}>
+          {label}
+        </label>
+      )}
+      <FieldId value={group || htmlFor ? undefined : id}>{children}</FieldId>
       {error ? <p className="text-xs text-bad">{error}</p> : hint ? <p className="text-xs text-muted">{hint}</p> : null}
     </div>
   );
 }
 
+// 16px where fingers type: Safari on an iPhone zooms the page for less.
 const inputClass =
-  "w-full rounded-md bg-panel px-3 text-sm text-fg ring-1 ring-inset ring-line-strong outline-none placeholder:text-subtle transition focus:ring-2 focus:ring-accent disabled:bg-panel-2 disabled:opacity-70";
+  "w-full rounded-md bg-panel px-3 text-base hoverable:text-sm text-fg ring-1 ring-inset ring-line-strong outline-none placeholder:text-subtle transition focus:ring-2 focus:ring-accent disabled:bg-panel-2 disabled:opacity-70";
 
 export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
-  return <input {...rest} className={clsx(inputClass, "h-10", className)} />;
+  return <input id={useContext(FieldId)} {...rest} className={clsx(inputClass, "h-10", className)} />;
 }
 
 export function Textarea({ className, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
-  return <textarea {...rest} className={clsx(inputClass, "min-h-24 py-2.5 leading-relaxed", className)} />;
+  return <textarea id={useContext(FieldId)} {...rest} className={clsx(inputClass, "min-h-24 py-2.5 leading-relaxed", className)} />;
 }
 
 export function Select({ className, children, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
-    <select {...rest} className={clsx(inputClass, "select h-10 pr-8", className)}>
+    <select id={useContext(FieldId)} {...rest} className={clsx(inputClass, "select h-10 pr-8", className)}>
       {children}
     </select>
   );
@@ -270,9 +298,9 @@ export function Choices({ label, options, value, onChange, className }: { label:
   );
 }
 
-// CheckChip is one of several things that can each be on.
-export function CheckChip({ checked, onChange, icon: Icon, title, children }: { checked: boolean; onChange: () => void; icon?: LucideIcon; title?: string; children: ReactNode }) {
-  const Mark = checked ? Check : Icon;
+// CheckChip is one of several things that can each be on. The mark keeps its
+// place, so switching one does not move the others.
+export function CheckChip({ checked, onChange, title, children }: { checked: boolean; onChange: () => void; title?: string; children: ReactNode }) {
   return (
     <button
       type="button"
@@ -282,16 +310,17 @@ export function CheckChip({ checked, onChange, icon: Icon, title, children }: { 
       onClick={onChange}
       className={clsx("inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-sm ring-inset transition focus-visible:outline-2 focus-visible:outline-accent", checked ? "bg-accent/10 font-medium text-accent" : "text-muted ring-1 ring-line-strong hover:bg-panel-2")}
     >
-      {Mark && <Mark className="size-4" />}
+      <Check className={clsx("size-4", !checked && "invisible")} />
       {children}
     </button>
   );
 }
 
-// SwitchRow is one setting that is on or off.
-export function SwitchRow({ label, hint, checked, onChange, disabled }: { label: string; hint?: ReactNode; checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+// SwitchRow is one setting that is on or off. With flush it brings no room of
+// its own above and below, for a place among fields.
+export function SwitchRow({ label, hint, checked, onChange, disabled, flush }: { label: string; hint?: ReactNode; checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; flush?: boolean }) {
   return (
-    <div className="flex items-center justify-between gap-4 py-3">
+    <div className={clsx("flex items-center justify-between gap-4", !flush && "py-3")}>
       <div className="min-w-0">
         <p className="text-sm">{label}</p>
         {hint && <p className="text-[13px] text-muted">{hint}</p>}
@@ -327,6 +356,30 @@ export function PinInput({ value, onChange, maxLength = 8, ...rest }: Omit<Input
   );
 }
 
+// SecretInput edits a stored secret without showing it: null keeps the
+// stored value, "" removes it. With nothing stored, an empty field is null.
+export function SecretInput({ value, onChange, stored, hint, placeholder, removable, visible }: { value: string | null; onChange: (v: string | null) => void; stored: boolean; hint: string; placeholder: string; removable?: boolean; visible?: boolean }) {
+  if (value === null && stored) {
+    return (
+      <div className="flex gap-2">
+        <Input value={hint} disabled className="font-mono" />
+        <Button onClick={() => onChange("")}>更换</Button>
+      </div>
+    );
+  }
+  return (
+    <div className="flex gap-2">
+      <Input type={visible ? "text" : "password"} value={value ?? ""} onChange={(e) => onChange(e.target.value.trim() || (stored ? "" : null))} placeholder={placeholder} className="font-mono" autoComplete="off" />
+      {value !== null && stored && (
+        <Button variant="ghost" onClick={() => onChange(null)}>
+          取消
+        </Button>
+      )}
+      {removable && value === "" && stored && <span className="self-center text-xs whitespace-nowrap text-warn">留空保存会删除</span>}
+    </div>
+  );
+}
+
 // ---------- Misc ----------
 
 export function Spinner({ className }: { className?: string }) {
@@ -343,13 +396,29 @@ export function Empty({ icon: Icon, title, children }: { icon: LucideIcon; title
   );
 }
 
-export function KV({ label, value, mono, hint }: { label: ReactNode; value: ReactNode; mono?: boolean; hint?: ReactNode }) {
+// LoadError stands where something could not be read. Use it only when there is
+// nothing older to show: `if (q.isError && !q.data)`. With page it stands for a
+// whole page, where the gateway itself may be out of reach.
+export function LoadError({ query, page }: { query: { error: Error | null; refetch: () => unknown }; page?: boolean }) {
+  const { error } = query;
+  const unreachable = page && error instanceof ApiError && error.code === "unreachable";
+  return (
+    <div role="alert" className="flex flex-col items-center justify-center px-6 py-14 text-center">
+      <p className="font-medium">{unreachable ? "连不上号码托管" : "没读出来"}</p>
+      <p className="mt-1 max-w-sm text-sm text-muted">{unreachable ? "请检查网络，或看看它有没有在运行" : error?.message}</p>
+      <Button size="sm" className="mt-4" onClick={() => query.refetch()}>
+        再试一次
+      </Button>
+    </div>
+  );
+}
+
+export function KV({ label, value, mono }: { label: ReactNode; value: ReactNode; mono?: boolean }) {
   return (
     <div className="flex items-start justify-between gap-4 py-2.5">
       <dt className="shrink-0 text-[13px] text-muted">{label}</dt>
       <dd className={clsx("min-w-0 text-right text-[13px] break-all", mono && "font-mono")}>
         {value === "" || value === null || value === undefined ? <span className="text-subtle">—</span> : value}
-        {hint && <div className="mt-0.5 text-xs text-subtle">{hint}</div>}
       </dd>
     </div>
   );
@@ -367,11 +436,11 @@ export function CopyButton({ text, label = "复制", className, size = "sm" }: {
       onClick={async (e) => {
         e.stopPropagation();
         try {
-          await navigator.clipboard.writeText(text);
+          await copyText(text);
           setDone(true);
           setTimeout(() => setDone(false), 1500);
         } catch {
-          toast.error("复制失败，请手动选择文字复制");
+          toast.error(copyFailed);
         }
       }}
     >
@@ -397,24 +466,77 @@ export function Alert({ tone, title, children, action, icon: Icon }: { tone: Ton
 
 // ---------- Modal ----------
 
-export function Modal({ open, onClose, title, description, children, footer, size = "md" }: { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children?: ReactNode; footer?: ReactNode; size?: "md" | "lg" }) {
-  const titleId = useId();
+// The dialogs that are open now, the top one last.
+const dialogs: object[] = [];
+let unlockScroll = () => {};
+
+function lockScroll() {
+  const { style, clientWidth } = document.documentElement;
+  const { overflow, scrollbarGutter } = style;
+  // Where a scrollbar takes up room, keep that room, or the page would shift.
+  if (window.innerWidth > clientWidth) style.scrollbarGutter = "stable";
+  style.overflow = "hidden";
+  return () => void Object.assign(style, { overflow, scrollbarGutter });
+}
+
+// useDialog gives a dialog what the browser's own one has: Esc, Tab that stays
+// inside, a page that does not scroll behind it, and focus back where it was
+// afterwards. It is not showModal(), which would put a ringing call, the call
+// bar and the toasts underneath and out of reach.
+function useDialog(open: boolean, onEscape: () => void) {
   const panel = useRef<HTMLDivElement>(null);
+  const escape = useRef(onEscape);
+  escape.current = onEscape;
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const self = {};
+    const opener = document.activeElement;
+    if (!dialogs.length) unlockScroll = lockScroll();
+    dialogs.push(self);
+
+    const find = (selector: string) => [...(panel.current?.querySelectorAll<HTMLElement>(selector) ?? [])].filter((el) => !el.matches(":disabled") && el.getClientRects().length > 0);
+    const stops = () => find("a[href], button, input, select, textarea");
+    (find("[data-autofocus]")[0] ?? find("input:not([type=file]), select, textarea")[0] ?? stops()[0] ?? panel.current)?.focus();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (dialogs.at(-1) !== self || e.isComposing) return;
+      if (e.key === "Escape") return escape.current();
+      if (e.key !== "Tab" || !panel.current) return;
+      const at = document.activeElement;
+      const inside = panel.current.contains(at);
+      if (!inside && at !== document.body) return; // on the call bar, or a ringing call
+      const all = stops();
+      if (inside && at !== panel.current && at !== (e.shiftKey ? all[0] : all.at(-1))) return;
+      e.preventDefault();
+      (e.shiftKey ? all.at(-1) : all[0])?.focus();
+    };
     window.addEventListener("keydown", onKey);
-    const first = panel.current?.querySelector<HTMLElement>("input, select, textarea, button[data-autofocus]");
-    first?.focus();
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      dialogs.splice(dialogs.indexOf(self), 1);
+      if (!dialogs.length) unlockScroll();
+      const lost = !document.activeElement || document.activeElement === document.body;
+      if (lost && opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, [open]);
+  return panel;
+}
+
+// Modal holds a form or details. With dirty, only its buttons close it, so what
+// was typed is not lost to a stray tap outside.
+export function Modal({ open, onClose, title, description, children, footer, size = "md", dirty }: { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children?: ReactNode; footer?: ReactNode; size?: "md" | "lg"; dirty?: boolean }) {
+  const titleId = useId();
+  const dismiss = () => {
+    if (!dirty) onClose();
+  };
+  const panel = useDialog(open, dismiss);
   if (!open) return null;
   return (
     // m-0: the page may space its children apart, and this is one of them.
     <div className="fixed inset-0 z-50 m-0! flex items-end justify-center p-0 sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-labelledby={titleId}>
-      <div className="absolute inset-0 bg-black/40" onClick={onClose} />
+      <div className="absolute inset-0 bg-black/40" onClick={dismiss} />
       {/* At most the viewport's height: the title and buttons stay, the body scrolls. */}
-      <div ref={panel} className={clsx("animate-in relative flex max-h-[92dvh] w-full flex-col rounded-t-lg bg-panel shadow-float ring-1 ring-line sm:max-h-[calc(100dvh-2rem)] sm:rounded-lg", size === "lg" ? "max-w-2xl" : "max-w-md")}>
+      <div ref={panel} tabIndex={-1} className={clsx("animate-in relative flex max-h-[92dvh] w-full flex-col rounded-t-lg bg-panel shadow-float ring-1 ring-line outline-none sm:max-h-[calc(100dvh-2rem)] sm:rounded-lg", size === "lg" ? "max-w-2xl" : "max-w-md")}>
         <div className="flex shrink-0 items-start justify-between gap-4 px-6 pt-6">
           <div>
             <h3 id={titleId} className="text-lg font-semibold tracking-tight">
@@ -424,32 +546,47 @@ export function Modal({ open, onClose, title, description, children, footer, siz
           </div>
           <IconButton icon={X} label="关闭" onClick={onClose} className="-mt-1 -mr-2" />
         </div>
-        {children && <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain px-6 pt-5 pb-1">{children}</div>}
-        <div className="flex shrink-0 flex-col-reverse gap-2 px-6 pt-5 pb-6 sm:flex-row sm:justify-end">{footer}</div>
+        {children && <div className={clsx("min-h-0 space-y-4 overflow-y-auto overscroll-contain px-6 pt-5", footer ? "pb-1" : "pb-6")}>{children}</div>}
+        {footer && <div className="flex shrink-0 flex-col-reverse gap-2 px-6 pt-5 pb-6 sm:flex-row sm:justify-end">{footer}</div>}
       </div>
     </div>
   );
 }
 
-// ConfirmModal asks before a dangerous or irreversible action.
-export function ConfirmModal({ open, onClose, onConfirm, title, description, confirmLabel = "确认", danger, loading }: { open: boolean; onClose: () => void; onConfirm: () => void; title: ReactNode; description?: ReactNode; confirmLabel?: string; danger?: boolean; loading?: boolean }) {
+// ConfirmModal asks before a dangerous or irreversible action, as the system's
+// own alert does: in the middle at any width, with nothing but the answers.
+export function ConfirmModal({ open, onClose, onConfirm, title, description, confirmLabel = "确认", cancelLabel = "取消", danger, loading }: { open: boolean; onClose: () => void; onConfirm: () => void; title: ReactNode; description?: ReactNode; confirmLabel?: string; cancelLabel?: string; danger?: boolean; loading?: boolean }) {
+  const titleId = useId();
+  const textId = useId();
+  const cancel = () => {
+    if (!loading) onClose();
+  };
+  const panel = useDialog(open, cancel);
+  if (!open) return null;
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title={title}
-      description={description}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            取消
+    <div className="fixed inset-0 z-50 m-0! flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? textId : undefined}>
+      <div className="absolute inset-0 bg-black/40" onClick={cancel} />
+      <div ref={panel} tabIndex={-1} className="animate-in relative flex max-h-full w-full max-w-sm flex-col rounded-lg bg-panel shadow-float ring-1 ring-line outline-none">
+        <div className="min-h-0 overflow-y-auto overscroll-contain px-6 pt-6">
+          <h3 id={titleId} className="text-lg font-semibold tracking-tight">
+            {title}
+          </h3>
+          {description && (
+            <div id={textId} className="mt-1.5 text-sm text-muted">
+              {description}
+            </div>
+          )}
+        </div>
+        <div className="flex shrink-0 flex-wrap justify-end gap-2 px-6 pt-5 pb-6">
+          <Button variant="ghost" onClick={cancel} disabled={loading} data-autofocus={danger || undefined}>
+            {cancelLabel}
           </Button>
-          <Button variant={danger ? "hangup" : "primary"} onClick={onConfirm} loading={loading} data-autofocus>
+          <Button variant={danger ? "hangup" : "primary"} onClick={onConfirm} loading={loading} data-autofocus={!danger || undefined}>
             {confirmLabel}
           </Button>
-        </>
-      }
-    />
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -480,7 +617,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={apiRef.current}>
       {children}
-      <div className="pointer-events-none fixed inset-x-0 bottom-20 z-[60] flex flex-col items-center gap-2 px-4 lg:bottom-6" aria-live="polite">
+      {/* Above the call bar and the save bar, whose buttons it must not cover. */}
+      <div className="pointer-events-none fixed inset-x-0 bottom-20 z-[60] flex flex-col items-center gap-2 px-4 lg:bottom-6" style={{ marginBottom: "calc(var(--call-bar, 0px) + var(--save-bar, 0px))" }} aria-live="polite">
         {items.map((t) => (
           <div
             key={t.id}
@@ -501,8 +639,21 @@ export function useToast(): ToastApi {
   return ctx;
 }
 
+const avatarSizes = { sm: "size-8 text-sm", md: "size-10 text-base", lg: "size-12 text-lg", xl: "size-14 text-xl", "2xl": "size-20 text-3xl" };
+
 // PeerAvatar is a contact's photo or an organisation's logo.
-export function PeerAvatar({ src, size = "md", className }: { src: string; size?: "sm" | "md" | "lg" | "xl" | "2xl"; className?: string }) {
-  const sizes = { sm: "size-8", md: "size-10", lg: "size-12", xl: "size-14", "2xl": "size-20" };
-  return <img src={src} alt="" loading="lazy" draggable={false} className={clsx("shrink-0 rounded-full bg-white object-cover ring-1 ring-line", sizes[size], className)} />;
+export function PeerAvatar({ src, size = "md", className }: { src: string; size?: keyof typeof avatarSizes; className?: string }) {
+  return <img src={src} alt="" loading="lazy" draggable={false} className={clsx("shrink-0 rounded-full bg-white object-cover ring-1 ring-line", avatarSizes[size], className)} />;
+}
+
+// NameAvatar stands for a person everywhere: the photo, else the first letter
+// of the name, else a figure.
+export function NameAvatar({ src, name, size = "md", className }: { src?: string; name?: string; size?: keyof typeof avatarSizes; className?: string }) {
+  if (src) return <PeerAvatar src={src} size={size} className={className} />;
+  const [letter] = name?.trim() ?? "";
+  return (
+    <span aria-hidden className={clsx("flex shrink-0 items-center justify-center rounded-full bg-line font-medium text-muted", avatarSizes[size], className)}>
+      {letter ?? <UserRound className="size-[45%]" />}
+    </span>
+  );
 }

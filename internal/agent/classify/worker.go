@@ -89,7 +89,7 @@ func (w *Worker) setModelDown(down bool) {
 	w.modelDown = down
 	w.mu.Unlock()
 	if was && !down && w.event != nil {
-		w.event("info", "短信分类已恢复，大模型可以正常调用")
+		w.event("info", "短信分类恢复了")
 	}
 }
 
@@ -229,7 +229,7 @@ func (w *Worker) fail(err error) error {
 		if w.event != nil {
 			text := "短信分类失败：" + err.Error()
 			if down {
-				text += "。新短信先不等分类直接推送，大模型恢复后会自动补上分类"
+				text += "。新短信先直接推送，恢复后自动补上分类"
 			}
 			w.event("warn", text)
 		}
@@ -246,7 +246,7 @@ type Decision struct {
 }
 
 // ErrNoModel means classification waits for a model to be configured.
-var ErrNoModel = errors.New("大模型未启用或配置不完整，新短信会保持“待分类”，配置好后自动分类")
+var ErrNoModel = errors.New("短信分类没开或没设置完，新短信先标“待分类”，设好后自动补上")
 
 // RedactMessage shares the model input with the web preview. Without a
 // downloaded text part, an MMS has at most a title to classify.

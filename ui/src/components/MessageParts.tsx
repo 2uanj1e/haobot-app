@@ -1,9 +1,11 @@
-import clsx from "clsx";
-import { Binary, Check, Copy, ImageIcon, UserRound } from "lucide-react";
+import { Binary, Check, Copy, ImageIcon } from "lucide-react";
 import { useState } from "react";
-import type { Message } from "../lib/api";
+import type { Conversation, Message } from "../lib/api";
 import { categoryIcon, spamCategories } from "../lib/categories";
-import { Badge, PeerAvatar } from "./ui";
+import { copyFailed, copyText } from "../lib/copyText";
+import { phoneNumber } from "../lib/format";
+import { isPersonalNumber } from "../lib/sms";
+import { Badge, NameAvatar, useToast } from "./ui";
 
 // CategoryMark labels advertising and spam in a list. The other categories
 // say what the message itself says already.
@@ -12,15 +14,21 @@ export function CategoryMark({ name, className }: { name: string; className?: st
   return <Badge className={className}>{name}</Badge>;
 }
 
-// SenderAvatar is the sender's picture, or what kind of message it is.
-export function SenderAvatar({ message, size = "md" }: { message: Pick<Message, "category" | "kind" | "binary" | "avatar">; size?: "md" | "lg" }) {
-  if (message.avatar) return <PeerAvatar src={message.avatar} size={size} />;
-  const Icon = message.kind === "mms" ? ImageIcon : message.binary ? Binary : message.category ? categoryIcon(message.category) : UserRound;
+// SenderAvatar is a person's photo or letter, whatever the last message was. A
+// service number without a logo shows what kind of message it sent.
+export function SenderAvatar({ c }: { c: Conversation }) {
+  if (c.avatar || c.nameSource === "contact" || isPersonalNumber(c.peer)) return <NameAvatar src={c.avatar} name={c.name} />;
+  const Icon = c.last.kind === "mms" ? ImageIcon : c.last.binary ? Binary : categoryIcon(c.last.category);
   return (
-    <div className={clsx("flex shrink-0 items-center justify-center rounded-full bg-line text-muted", size === "lg" ? "size-12" : "size-10")}>
-      <Icon className={size === "lg" ? "size-5" : "size-[18px]"} />
-    </div>
+    <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-line text-muted">
+      <Icon className="size-[18px]" />
+    </span>
   );
+}
+
+// displayPeer is who a conversation is with: the name, else the number.
+export function displayPeer(c: Conversation): string {
+  return c.name || phoneNumber(c.last.direction === "in" ? c.last.sender || c.peer : c.peer);
 }
 
 // preview flattens a body to one line for the list.
@@ -30,7 +38,7 @@ export function preview(m: Message): string {
     if (text) return `[彩信] ${text.replace(/\s+/g, " ").trim()}`;
     return m.body ? `[彩信] ${m.body}` : "[彩信通知]";
   }
-  if (m.binary) return "[二进制数据]";
+  if (m.binary) return "这条内容显示不了";
   return m.body.replace(/\s+/g, " ").trim();
 }
 
@@ -45,17 +53,18 @@ export function mmsText(m: Message): string {
 // CodePill shows the verification code with one-tap copy.
 export function CodePill({ code }: { code: string }) {
   const [copied, setCopied] = useState(false);
+  const toast = useToast();
   return (
     <button
       type="button"
       onClick={async (e) => {
         e.stopPropagation();
         try {
-          await navigator.clipboard.writeText(code);
+          await copyText(code);
           setCopied(true);
           setTimeout(() => setCopied(false), 1500);
         } catch {
-          /* clipboard unavailable (e.g. plain HTTP on a LAN address) */
+          toast.error(copyFailed);
         }
       }}
       title="复制验证码"

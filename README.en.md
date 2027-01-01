@@ -25,7 +25,7 @@ It is a single Go binary for macOS and Linux (including NAS boxes) with an embed
 >
 > - Use it only on your own number. Do not use it for bulk messaging or to intercept messages that are not yours.
 > - **Call recording**: many jurisdictions require telling the other party. By default only calls the AI answers are recorded. You can turn recording off.
-> - **AI answering**: by default the assistant does not announce that it is an AI, but it answers truthfully when sincerely asked. Where the law requires disclosure, enable "接通后主动说明自己是 AI" in the AI answering settings.
+> - **AI answering**: by default the assistant does not announce that it is an AI, but it answers truthfully when sincerely asked. Where the law requires disclosure, enable "一开口就说自己是 AI" in 设置 → AI 代接.
 > - **Where data goes**:
 >   - redacted SMS go to the LLM you configure;
 >   - call audio is streamed to Bailian while the AI answers;
@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/f0rmatting/haobot/main/scripts/inst
 
 The script picks the release for your system and CPU, checks its SHA256, puts `haobot-agent` in `/usr/local/bin` (or `~/.local/bin` when that is not writable) and offers to start it. Answer `y` to LAN access on a headless NAS or Raspberry Pi. It then prints the admin UI address and the first password for the user `admin`. The certificate is self-signed: accept it in the browser.
 
-Then, in 设置 (Settings), configure classification (短信分类), push channels (推送) and AI answering (AI 接听). Each section has a test button.
+Then, in 设置 (Settings), configure push channels (通知), AI answering (AI 代接) and classification (短信分类). Each section has a test button.
 
 The agent runs in the background and keeps running when you close the terminal. Nothing is set to start with the computer:
 

@@ -1,25 +1,29 @@
 import clsx from "clsx";
-import { useEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useRef, useState, type UIEvent } from "react";
+import { useLocation } from "react-router-dom";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, Grip, Hand, Headphones, Loader2, Mic, MicOff, Pause, Phone, PhoneOff, Play, Repeat2 } from "lucide-react";
 import { api, type AssistantLive, type DeviceStatus, type LiveCall } from "../lib/api";
 import { useStatus } from "../lib/hooks";
-import { callAudio, pageStream, useCallAudio } from "../lib/callAudio";
+import { assistantQuery } from "../lib/queries";
+import { callAudio, micTrouble, pageStream, useCallAudio, type MicProblem } from "../lib/callAudio";
 import { cardTaken, hasSound, heldLegs, inTheWay, isMine, leave, makeWay, phoneTalks, refused, shouldFollow, shownLeg, takeableLegs, withAI } from "../lib/callFocus";
 import { useAudioFollowsCall } from "../lib/useAudioFollowsCall";
 import { useLasting } from "../lib/useLasting";
 import { startRingtone, stopRingtone } from "../lib/ringtone";
 import { knownDevices } from "../lib/devices";
-import { soundLabel } from "../lib/format";
+import { phoneNumber, soundLabel } from "../lib/format";
+import { pageTitle } from "../lib/pageTitle";
 import { reception } from "../lib/callQuality";
 import { greetingStatus, queueAlert, queueProgress, queueRequest, redialProgress } from "../lib/outbound";
-import { Button, IconButton, PeerAvatar, useToast } from "./ui";
+import { Button, IconButton, NameAvatar, PeerAvatar, useToast } from "./ui";
 import { usePrefs } from "../lib/prefs";
 import { QueueGreeting, QueueOpening } from "./QueueHandoff";
 import { Popover } from "./Popover";
 import { SignalBars } from "./Visuals";
 import { CardName } from "./DeviceIdentity";
-import { Keypad } from "./Keypad";
+import { TonePad } from "./Keypad";
+import { MicSwitch } from "./MicCheck";
 import { Transcript } from "./Transcript";
 
 const stateLabel: Record<LiveCall["state"], string> = {
@@ -32,7 +36,7 @@ const stateLabel: Record<LiveCall["state"], string> = {
   answering: "正在接听",
 };
 
-type CallActionName = "answer" | "hangup" | "dial" | "redial" | "queue" | "dtmf" | "hold" | "assistant" | "assistant/skip" | "takeover";
+type CallActionName = "answer" | "decline" | "hangup" | "dial" | "redial" | "queue" | "dtmf" | "hold" | "assistant" | "assistant/skip" | "takeover";
 
 export async function callAction(deviceId: string, action: CallActionName, body: unknown = {}, call?: LiveCall, state = "owned", operation = "") {
   // A lost or delayed End request must not let the gateway keep trying.
@@ -94,12 +98,21 @@ async function takeOver({ d, c }: CallLeg, listening: boolean) {
   callAudio.takeMicrophone();
 }
 
+// What decides whether the AI takes a call that is declined, as the gateway
+// does. It is read ahead, to be there when a call rings, and then read again.
+const callRules = { queryKey: ["call-rules"], queryFn: () => api.get<{ decline: string }>("/api/settings/calls") };
+const cardAssistant = (id: string) => ({ queryKey: ["card-assistant", id], queryFn: () => api.get<{ enabled: boolean }>(`/api/devices/${encodeURIComponent(id)}/assistant`) });
+
 // CallCenter shows the incoming-call dialog and the in-call bar on every page.
 export function CallCenter({ liveUpdates }: { liveUpdates: boolean }) {
   const { data: status, refetch, isError: statusUnavailable } = useStatus();
+  const { pathname } = useLocation();
   const toast = useToast();
   const qc = useQueryClient();
   const devices = knownDevices(status);
+  useQuery(callRules);
+  useQuery(assistantQuery);
+  useQueries({ queries: devices.map((d) => cardAssistant(d.id)) });
   const live = devices.flatMap((d) => d.calls.map((c) => ({ d, c })));
   const ringing = live.find(({ c }) => c.state === "incoming" || c.state === "waiting");
   const audio = useCallAudio();
@@ -153,7 +166,7 @@ export function CallCenter({ liveUpdates }: { liveUpdates: boolean }) {
   useEffect(() => {
     if (!ringing && !alert) return;
     const label = alert || `来电 ${ringing?.c.name || ringing?.c.number || ""}`;
-    const base = document.title;
+    const base = pageTitle(pathname);
     let on = false;
     const id = setInterval(() => {
       on = !on;
@@ -163,7 +176,7 @@ export function CallCenter({ liveUpdates }: { liveUpdates: boolean }) {
       clearInterval(id);
       document.title = base;
     };
-  }, [ringing?.c.recordId, alert]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ringing?.c.recordId, alert, pathname]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Audio follows the call: stop when the call that used it is gone or alone on hold.
   useAudioFollowsCall(audio.phase, audio.deviceId, hasSound(live, audio)); // handoff: see useAudioFollowsCall.ts
@@ -199,6 +212,11 @@ function IncomingCall({ d, c, current, act }: CallLeg & { current?: CallLeg; act
   const sameCard = !!current && current.d.id === d.id;
   const others = d.calls.filter((o) => o.generation !== c.generation);
   const blocked = phoneTalks({ d, c });
+  const rules = useQuery(callRules).data;
+  const assistant = useQuery(assistantQuery).data;
+  const onCard = useQuery(cardAssistant(d.id)).data;
+  // With another call on the card, a declined one just ends.
+  const declineToAI = !others.length && rules?.decline === "assistant" && !!assistant?.enabled && !assistant.problem && !!onCard?.enabled;
   const run = async (key: string, work: () => Promise<unknown>) => {
     setBusy(key);
     await act(work);
@@ -234,42 +252,47 @@ function IncomingCall({ d, c, current, act }: CallLeg & { current?: CallLeg; act
       else await connect();
     });
   const crossCardAI = !!current && !sameCard && withAI(current);
+  const holds = !crossCardAI && current?.c.state === "active";
   return (
     <div className="fixed inset-x-0 top-4 z-[65] flex justify-center px-4" role="alertdialog" aria-label="来电">
       <div className="animate-in max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto rounded-lg bg-panel p-5 shadow-float ring-1 ring-line">
         <div className="flex items-center gap-4">
-          {c.avatar && <PeerAvatar src={c.avatar} size="xl" />}
+          <NameAvatar src={c.avatar} name={c.name} size="xl" />
           <div className="min-w-0">
             <p className="flex items-center gap-1.5 text-[13px] text-muted">
-              {current ? "又有人打来" : "来电"}
+              {current ? "新来电" : "来电"}
               <CardName id={d.id} />
             </p>
-            <p className="truncate text-2xl font-semibold tracking-tight tabular-nums">{c.name || c.number || "未知号码"}</p>
-            {c.name && <p className="truncate text-sm text-muted tabular-nums">{c.number}</p>}
+            <p className="truncate text-2xl font-semibold tracking-tight tabular-nums">{c.name || phoneNumber(c.number) || "未知号码"}</p>
+            {c.name && <p className="truncate text-sm text-muted tabular-nums">{phoneNumber(c.number)}</p>}
             {crossCardAI && !blocked && <p className="mt-0.5 text-xs text-muted">另一张卡上的 AI 会继续说</p>}
+            {sameCard && holds && withAI(current) && !blocked && <p className="mt-0.5 text-xs text-muted">保持后 AI 会退出，原来那通转给你</p>}
             {blocked && <p className="mt-0.5 text-xs text-muted">iPhone 正在用这张卡通话，要在 iPhone 上接</p>}
+            {c.silent && <p className="mt-0.5 text-xs text-muted">按你的设置，没有响铃</p>}
+            {declineToAI && <p className="mt-0.5 text-xs text-muted">拒接后交给 AI</p>}
           </div>
         </div>
         <CallTexts c={c} className="mt-3" />
         {blocked ? (
-          <Button variant="hangup" size="lg" className="mt-5 w-full" icon={PhoneOff} loading={busy === "hangup"} onClick={() => send("hangup")}>
+          <Button variant="hangup" size="lg" className="mt-5 w-full" icon={PhoneOff} loading={busy === "decline"} onClick={() => send("decline")}>
             拒接
           </Button>
         ) : current ? (
-          <div className="mt-5 grid grid-cols-3 gap-2">
-            <Button variant="hangup" size="sm" icon={PhoneOff} loading={busy === "hangup"} onClick={() => send("hangup")}>
+          // The same order as in the app, so that nobody hits the wrong one.
+          <div className="mt-5 grid gap-2">
+            <Button variant="secondary" size="lg" icon={Phone} loading={busy === "answer-end"} onClick={() => answer(false, "answer-end")}>
+              挂断并接听
+            </Button>
+            <Button variant="hangup" size="lg" icon={PhoneOff} loading={busy === "decline"} onClick={() => send("decline")}>
               拒接
             </Button>
-            <Button variant="success" size="sm" icon={Phone} loading={busy === "answer-hold"} onClick={() => answer(true, "answer-hold")}>
-              {crossCardAI ? "直接接听" : "保持并接听"}
-            </Button>
-            <Button variant="secondary" size="sm" icon={Phone} loading={busy === "answer-end"} onClick={() => answer(false, "answer-end")}>
-              {crossCardAI ? "结束 AI 并接听" : "挂断并接听"}
+            <Button variant="success" size="lg" icon={Phone} loading={busy === "answer-hold"} onClick={() => answer(true, "answer-hold")}>
+              {holds ? "保持并接听" : "接听"}
             </Button>
           </div>
         ) : (
           <div className="mt-5 grid grid-cols-2 gap-3">
-            <Button variant="hangup" size="lg" icon={PhoneOff} loading={busy === "hangup"} onClick={() => send("hangup")}>
+            <Button variant="hangup" size="lg" icon={PhoneOff} loading={busy === "decline"} onClick={() => send("decline")}>
               拒接
             </Button>
             <Button variant="success" size="lg" icon={Phone} loading={busy === "answer"} onClick={() => answer()}>
@@ -277,18 +300,20 @@ function IncomingCall({ d, c, current, act }: CallLeg & { current?: CallLeg; act
             </Button>
           </div>
         )}
-        {!others.length && (
+        {!others.length && (answerAt || !declineToAI) && (
           <div className="mt-4 flex items-center justify-between gap-2 border-t border-line pt-2 text-[13px]">
             <span className="text-muted tabular-nums">{answerAt ? (left > 0 ? `${left} 秒后 AI 接` : "AI 正在接…") : ""}</span>
             <span className="-mr-3 flex">
               {answerAt && (
                 <Button size="sm" variant="ghost" loading={busy === "assistant/skip"} onClick={() => send("assistant/skip")}>
-                  别让 AI 接
+                  这次不用 AI
                 </Button>
               )}
-              <Button size="sm" variant="ghost" loading={busy === "assistant"} onClick={() => send("assistant")}>
-                {answerAt ? "AI 现在就接" : "让 AI 接"}
-              </Button>
+              {!declineToAI && (
+                <Button size="sm" variant="ghost" loading={busy === "assistant"} onClick={() => send("assistant")}>
+                  {answerAt ? "让 AI 现在接" : "让 AI 接"}
+                </Button>
+              )}
             </span>
           </div>
         )}
@@ -308,12 +333,14 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
   const [swapping, setSwapping] = useState(""); // to this call
   const [pad, setPad] = useState(false);
   const padAnchor = useRef<HTMLButtonElement>(null);
+  const [offer, setOffer] = useState(false); // to let the AI wait in the queue
+  const offerAnchor = useRef<HTMLSpanElement>(null);
   useTicker(true);
   const mine = audio.deviceId === d.id && audio.generation === c.generation && audio.phase !== "idle";
   const ai = withAI({ d, c }) ? d.assistant : null;
   const taken = cardTaken({ d, c });
   const [taking, setTaking] = useState(false);
-  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueBusy, setQueueBusy] = useState<"" | "start" | "stop">("");
   const { speakOnHuman, pro } = usePrefs();
   const queued = !!c.queue || (mine && audio.queueBlocked);
   const canQueue = !ai && !c.incoming && c.state === "active" && mine && audio.phase === "live" && (queued || d.calls.length === 1);
@@ -323,7 +350,8 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
   const toggleQueue = async () => {
     if (!canQueue || queueBusy) return;
     setPad(false);
-    setQueueBusy(true);
+    setOffer(false);
+    setQueueBusy(queued ? "stop" : "start");
     // Mute before sending anything. A lost response is ambiguous, so keep
     // blocking uplink until the owner explicitly takes over.
     if (!queued) callAudio.setQueueBlocked(c.generation, true);
@@ -341,7 +369,7 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
     } finally {
       // Read the new turn from status before allowing the next toggle.
       await qc.invalidateQueries({ queryKey: ["status"] });
-      setQueueBusy(false);
+      setQueueBusy("");
     }
   };
 
@@ -393,30 +421,33 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
   const dtmf = async (key: string) => {
     try {
       await callAction(d.id, "dtmf", { key }, c);
+      return true;
     } catch (e) {
       toast.error((e as Error).message);
+      return false;
     }
   };
 
+  // handoff: the owner's voice is not reaching the call; a microphone takes a moment to open
+  const unheard = useLasting(mine && !ai && (audio.phase === "error" || (!queued && audio.phase === "live" && !audio.micOk)), 2000);
+
   function audioNote() {
+    if (unheard) return ""; // it has a line of its own
     if (c.onPhone) return "在 iPhone 上";
     if (c.state === "held") return taken ? "这张卡上还有别的通话，结束后再继续" : "声音已暂停";
     if (queued && mine && audio.phase === "live") return "麦克风已静音";
-    if (ai) return mine ? "正在旁听，对方听不到你" : "可以旁听或接过通话";
-    if (!mine) return "声音未接到这个页面";
+    if (!mine) return ai ? "" : "声音不在这个网页";
     if (audio.phase === "connecting") return "正在连接声音…";
     if (audio.phase === "error") return audio.error;
+    if (ai) return "正在旁听，对方听不到你";
     if (d.audio.error) return d.audio.error;
-    if (!d.audio.active) return "等待模组的声音…";
-    if (!audio.rx) return "已连接，还没有收到对方的声音";
-    if (!audio.micOk) return audio.error;
+    if (!d.audio.active) return "正在连接声音…";
+    if (!audio.rx) return "还没听到对方的声音";
+    if (!audio.micOk) return audio.micProblem === "asking" ? "正在打开麦克风…" : "";
     return audio.muted ? "已静音" : ""; // the sound is there: nothing to say
   }
 
   const note = audioNote();
-
-  // handoff: the owner's voice is not reaching the call; a microphone takes a moment to open
-  const unheard = useLasting(mine && !ai && (audio.phase === "error" || (!queued && audio.phase === "live" && !audio.micOk)), 2000);
   // Nothing is said of the way while its sound is cut off, nor from an old status.
   const signal =
     c.state === "active" && !swapping && (!mine || audio.phase === "live")
@@ -424,21 +455,33 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
       : null;
   const signalTone = signal?.bars === 4 ? "ok" : signal?.bars === 2 ? "warn" : "bad";
 
+  // The page and the toasts keep clear of the bar by its height.
+  const bar = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const root = document.documentElement.style;
+    const watch = new ResizeObserver(() => root.setProperty("--call-bar", `${bar.current?.offsetHeight ?? 0}px`));
+    watch.observe(bar.current!);
+    return () => {
+      watch.disconnect();
+      root.setProperty("--call-bar", "0px");
+    };
+  }, []);
+
   return (
-    <div className="fixed inset-x-0 bottom-20 z-[60] flex max-h-[calc(100dvh-6rem)] flex-col items-center gap-2 overflow-y-auto px-4 py-1 lg:bottom-6">
+    <div ref={bar} className="fixed inset-x-0 bottom-20 z-[60] flex max-h-[calc(100dvh-6rem)] flex-col items-center gap-2 overflow-y-auto px-4 py-1 lg:bottom-6">
       {held.map((h) => (
         <div key={h.c.generation} className="animate-in flex w-full max-w-xl shrink-0 items-center gap-3 rounded-lg bg-panel px-4 py-2 shadow-float ring-1 ring-line">
           <Pause className="size-4 shrink-0 text-warn" />
-          <p className="min-w-0 flex-1 truncate text-xs font-medium tabular-nums">
-            已保持 · {h.c.name || h.c.number || "未知号码"}
-            <span className="font-normal text-muted"> · {h.d.name}</span>
+          <p className="flex min-w-0 flex-1 items-center gap-2 text-xs font-medium tabular-nums">
+            <span className="min-w-0 truncate">已保持 · {h.c.name || phoneNumber(h.c.number) || "未知号码"}</span>
+            <CardName id={h.d.id} short />
           </p>
           {isMine(audio, h) && !cardTaken(h) && (
             <Button size="sm" variant="ghost" icon={Repeat2} loading={swapping === h.c.generation} onClick={() => swap(h)}>
               {swapping === h.c.generation ? "切换中…" : "切换"}
             </Button>
           )}
-          <Button size="sm" variant="hangup" icon={PhoneOff} onClick={() => act(() => callAction(h.d.id, "hangup", {}, h.c))}>
+          <Button size="sm" variant="danger" icon={PhoneOff} onClick={() => act(() => callAction(h.d.id, "hangup", {}, h.c))}>
             挂断
           </Button>
         </div>
@@ -446,14 +489,16 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
       {takeable.map((a) => (
         <div key={a.c.generation} className="animate-in flex w-full max-w-xl shrink-0 items-center gap-3 rounded-lg bg-panel px-4 py-2 shadow-float ring-1 ring-line">
           <Bot className="size-4 shrink-0 text-accent" />
-          <p className="min-w-0 flex-1 truncate text-xs font-medium tabular-nums">
-            {withAI(a) ? assistantPhase[a.d.assistant?.phase ?? ""] || "AI 接听中" : "没有人在接听"} · {a.c.name || a.c.number || "未知号码"}
-            <span className="font-normal text-muted"> · {a.d.name}</span>
+          <p className="flex min-w-0 flex-1 items-center gap-2 text-xs font-medium tabular-nums">
+            <span className="min-w-0 truncate">
+              {withAI(a) ? assistantPhase[a.d.assistant?.phase ?? ""] || "AI 在通话" : "没有人在接听"} · {a.c.name || phoneNumber(a.c.number) || "未知号码"}
+            </span>
+            <CardName id={a.d.id} short />
           </p>
           <Button size="sm" variant="success" icon={Hand} loading={taking} onClick={() => (withAI(a) ? take(a, false) : callAudio.start(a.d.id, a.c.generation))}>
             我来接
           </Button>
-          <Button size="sm" variant="hangup" icon={PhoneOff} onClick={() => act(() => callAction(a.d.id, "hangup", {}, a.c, withAI(a) ? "assistant" : "owned"))}>
+          <Button size="sm" variant="danger" icon={PhoneOff} onClick={() => act(() => callAction(a.d.id, "hangup", {}, a.c, withAI(a) ? "assistant" : "owned"))}>
             挂断
           </Button>
         </div>
@@ -463,13 +508,12 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
         {c.avatar ? <PeerAvatar src={c.avatar} /> : ai ? <Bot className="size-5 shrink-0 text-muted" /> : c.state === "active" ? <Phone className="size-5 shrink-0 text-ok" /> : <Loader2 className="size-5 shrink-0 animate-spin text-muted" />}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <p className="min-w-0 truncate text-sm font-semibold tabular-nums">
-              {c.name || c.number || "未知号码"} <span className="font-normal text-muted">· {d.name}</span>
-            </p>
+            <p className="min-w-0 truncate text-sm font-semibold tabular-nums">{c.name || phoneNumber(c.number) || "未知号码"}</p>
+            <CardName id={d.id} short />
             {signal && <SignalBars bars={signal.bars} tone={signalTone} label={signal.label} className="h-3 shrink-0" />}
           </div>
           <p className="truncate text-xs text-muted">
-            {ai && <span className="font-medium text-fg">{assistantPhase[ai.phase] || "AI 接听中"} · </span>}
+            {ai && <span className="font-medium text-fg">{assistantPhase[ai.phase] || "AI 在通话"} · </span>}
             <span className={clsx("font-medium tabular-nums", c.state === "active" && !swapping ? "text-ok" : "text-fg")}>{swapping ? "切换中…" : c.state === "active" ? duration(c.answeredAt) : stateLabel[c.state]}</span>
             {pro && soundLabel(c) && (
               <span className="text-subtle" title="对方声音的编码和采样率">
@@ -480,22 +524,23 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
             {note && <span className="text-subtle"> · {note}</span>}
           </p>
           {unheard && (
-            <p role="alert" className="text-xs font-medium text-bad">
-              对方听不到你：
-              {audio.phase === "error"
-                ? "通话声音没接上，请点「接入声音」重连"
-                : "网页没接上麦克风，请在浏览器地址栏旁允许麦克风，或在“电话”页换一个麦克风"}
-            </p>
+            <div className="text-xs font-medium text-bad">
+              <span role="alert" title={audio.error || undefined}>
+                {audio.phase === "error" ? "声音没接上，你和对方互相听不到" : `对方听不到你：${micTrouble[audio.micProblem || "other"]}`}
+              </span>
+              {audio.phase === "live" && <MicFix problem={audio.micProblem} />}
+            </div>
           )}
           {signal?.note && (
             <p role={signal.gone ? "alert" : "status"} className={clsx("text-xs font-medium", signalTone === "warn" ? "text-warn" : "text-bad")}>
               {signal.note}
             </p>
           )}
-          {mine && audio.micSilent && !queued && (
-            <p className="truncate text-xs font-medium text-warn" title="macOS：系统设置 → 隐私与安全性 → 麦克风，打开浏览器；系统设置 → 声音 → 输入，确认选对麦克风">
-              没有检测到麦克风声音：请检查系统的麦克风权限和输入设备，或在“电话”页换一个麦克风
-            </p>
+          {mine && !ai && audio.micSilent && !queued && !unheard && (
+            <div className="text-xs font-medium text-warn">
+              <span role="status">对方可能听不到你：麦克风没有声音</span>
+              <MicSwitch />
+            </div>
           )}
           {pro && d.audio.active && (
             <p className={clsx("truncate text-[11px] tabular-nums", d.audio.rxPerSecond < 1.6 * d.audio.rate || d.audio.maxGapMs > 200 ? "text-warn" : "text-subtle")} title={`下行字节数（正常约 ${2 * d.audio.rate}/秒）、最长中断、网页麦克风帧数 / 程序补的静音帧数`}>
@@ -517,7 +562,7 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
           <div className="flex flex-wrap items-center justify-end gap-1 max-sm:w-full">
             {c.state !== "held" && (!mine || audio.phase === "error") && !(hanging && progress) && (
               <Button size="sm" icon={Headphones} onClick={() => callAudio.start(d.id, c.generation, !!ai)}>
-                {ai ? "旁听" : "接入声音"}
+                {mine ? "重新连接" : ai ? "旁听" : "连接声音"}
               </Button>
             )}
             {ai && (
@@ -531,7 +576,14 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
                 {c.state === "held" ? "继续" : "保持"}
               </Button>
             )}
-            {c.state === "active" && !queued && <IconButton ref={padAnchor} icon={Grip} label="拨号盘" onClick={() => setPad(!pad)} />}
+            {!ai && c.state === "active" && !queued && <IconButton ref={padAnchor} icon={Grip} label="拨号盘" onClick={() => setPad(!pad)} />}
+            {canQueue && !queued && (
+              <span ref={offerAnchor}>
+                <Button size="sm" variant="ghost" className="max-sm:px-2!" aria-haspopup="menu" aria-expanded={offer} onClick={() => setOffer(!offer)}>
+                  AI 帮我等
+                </Button>
+              </span>
+            )}
             <Button variant="hangup" size="sm" icon={PhoneOff} loading={hanging} onClick={hangup}>
               {progress ? "停止重拨" : "挂断"}
             </Button>
@@ -543,31 +595,26 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
             <Repeat2 className="size-4" />{progress}
           </p>
         )}
-        {canQueue && (
+        {canQueue && queued && (
           <section aria-label="AI 排队" className={clsx("w-full space-y-1.5", alert ? "rounded-md bg-warn/12 px-3 py-2" : "border-t border-line pt-2")}>
-            {!queued && c.queueFeatures && <QueueGreeting />}
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0 text-xs leading-relaxed" role={alert ? "alert" : "status"}>
-                {queued ? (
-                  <>
-                    <p className={clsx("font-semibold", alert && "text-warn")}>
-                      {alert || (c.queue ? queueProgress(c.queue) : queueBusy ? "正在更新排队状态…" : "未能确认排队状态，请接手")}
-                    </p>
-                    <p className="text-muted">
-                      {alert ? "已恢复对方声音。" : c.queue?.state === "waiting" ? "已静音排队声，请保持本页打开。" : ""}
-                      {audio.muted ? "接手后麦克风仍静音。" : audio.micOk ? "接手后可说话和按键。" : "麦克风未连接。"}
-                    </p>
-                    {greetingStatus(c.queue) && <p className="text-fg">{greetingStatus(c.queue)}</p>}
-                  </>
+                <p className={clsx("font-semibold", alert && "text-warn")}>
+                  {alert || (c.queue ? queueProgress(c.queue) : queueBusy ? (queueBusy === "start" ? "正在交给 AI…" : "正在接手…") : "不确定 AI 有没有开始等，可以先接手")}
+                </p>
+                {!alert && c.queue?.state === "waiting" && <p className="text-muted">听不到排队声是正常的，别关这个网页</p>}
+                {!audio.micOk ? (
+                  <div className="text-muted">
+                    麦克风没接上
+                    <MicFix problem={audio.micProblem} />
+                  </div>
                 ) : (
-                  <p className="text-muted">
-                    百炼会听对方说话，可能收费；只在对方明确要求时按键。别关这个页面。
-                    {!c.queueFeatures && speakOnHuman && "这个网关还不会请客服稍等。"}
-                  </p>
+                  audio.muted && <p className="text-muted">接手后还是静音，要自己打开麦克风</p>
                 )}
+                {greetingStatus(c.queue) && <p className="text-fg">{greetingStatus(c.queue)}</p>}
               </div>
-              <Button variant={queued ? "success" : "secondary"} icon={queued ? Hand : undefined} size="sm" className="shrink-0" loading={queueBusy} disabled={holding || !!swapping || hanging} onClick={toggleQueue}>
-                {queued ? "接手" : "AI 帮我等"}
+              <Button variant="success" icon={Hand} size="sm" className="shrink-0" loading={!!queueBusy} disabled={holding || !!swapping || hanging} onClick={toggleQueue}>
+                接手
               </Button>
             </div>
             {allowReplay && alert && c.queueFeatures && c.queue?.canReplay && audio.queueBlocked && !queueBusy && !holding && !swapping && !hanging && (
@@ -576,18 +623,38 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
           </section>
         )}
       </div>
-      <Popover anchor={padAnchor} open={pad && !queued && c.state === "active"} onClose={() => setPad(false)} width={220} align="end">
+      <Popover anchor={padAnchor} open={pad && !ai && !queued && c.state === "active"} onClose={() => setPad(false)} width={220} align="end">
         <div className="p-2">
-          <Keypad small onKey={dtmf} />
+          <TonePad send={dtmf} />
+        </div>
+      </Popover>
+      <Popover anchor={offerAnchor} open={offer && canQueue && !queued} onClose={() => setOffer(false)} width={280} align="end">
+        <div className="space-y-2 p-2">
+          <p className="text-[13px] leading-relaxed text-muted">对方的声音会传给阿里云百炼识别，可能收费。对方要求按键时，AI 会按。别关这个网页。</p>
+          {c.queueFeatures ? <QueueGreeting /> : speakOnHuman && <p className="text-xs text-muted">号码托管更新后才会请客服稍等</p>}
+          <Button variant="primary" className="w-full" disabled={holding || !!swapping || hanging} onClick={toggleQueue}>
+            开始等
+          </Button>
         </div>
       </Popover>
     </div>
   );
 }
 
+// MicFix is the way out of a microphone that is not open, where there is one.
+function MicFix({ problem }: { problem: MicProblem | "" }) {
+  if (problem === "asking" || problem === "insecure") return null;
+  if (problem !== "denied") return <MicSwitch />;
+  return (
+    <button type="button" onClick={() => callAudio.restartMicrophone()} className="ml-2 text-accent hover:underline">
+      再试一次
+    </button>
+  );
+}
+
 const assistantPhase: Record<AssistantLive["phase"], string> = {
   "": "",
-  connecting: "AI 正在接起",
+  connecting: "AI 正在接",
   talking: "AI 在通话",
   ending: "AI 正在道别",
 };
@@ -595,15 +662,23 @@ const assistantPhase: Record<AssistantLive["phase"], string> = {
 // AssistantTranscript shows the live conversation above the call bar.
 function AssistantTranscript({ ai }: { ai: AssistantLive }) {
   const box = useRef<HTMLDivElement>(null);
+  const atEnd = useRef(true); // someone reading further up is left there
   useEffect(() => {
-    box.current?.scrollTo({ top: box.current.scrollHeight });
+    if (atEnd.current) box.current?.scrollTo({ top: box.current.scrollHeight });
   }, [ai.lines.length, ai.lines[ai.lines.length - 1]?.text]);
+  const scrolled = ({ currentTarget: b }: UIEvent<HTMLDivElement>) => {
+    atEnd.current = b.scrollHeight - b.scrollTop - b.clientHeight < 60;
+  };
+  const talk = ai.lines.length > 0 || ai.phase !== "connecting";
+  if (!talk && !ai.error) return null;
   return (
     <div className="w-full">
-      {ai.error && <p className="mb-2 text-[13px] text-bad">{ai.error}</p>}
-      <div ref={box} className="scroll-thin max-h-52 overflow-y-auto border-b border-line pb-3">
-        {ai.lines.length === 0 ? <p className="text-[13px] text-subtle">{ai.phase === "connecting" ? "正在连接 AI…" : "等对方说话…"}</p> : <Transcript lines={ai.lines.map((l) => ({ ...l, final: !!l.final }))} />}
-      </div>
+      {ai.error && <p className={clsx("text-[13px] text-bad", talk && "mb-2")}>{ai.error}</p>}
+      {talk && (
+        <div ref={box} onScroll={scrolled} className="scroll-thin max-h-52 overflow-y-auto border-b border-line pb-3">
+          {ai.lines.length === 0 ? <p className="text-[13px] text-subtle">等对方说话…</p> : <Transcript lines={ai.lines.map((l) => ({ ...l, final: !!l.final }))} />}
+        </div>
+      )}
     </div>
   );
 }

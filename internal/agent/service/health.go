@@ -28,7 +28,7 @@ const (
 
 var (
 	// errHung ends a session whose modem stopped answering AT.
-	errHung = errors.New("模组连续多次不响应 AT 指令，判定为卡死")
+	errHung = errors.New("模组连续多次没反应，可能卡死了")
 	// errRestarting ends a session after the agent rebooted the module.
 	errRestarting = errors.New("模组正在重启")
 )
@@ -126,7 +126,7 @@ func (s *Service) record(ctx context.Context, r Recovery) {
 			snap.Health.Recoveries = snap.Health.Recoveries[:keptRecoveries]
 		}
 	})
-	text := "自动恢复：" + r.Action + "（" + r.Reason + "）"
+	text := "自动修复：" + r.Action + "（" + r.Reason + "）"
 	level := "warn"
 	if r.Err != "" {
 		text += "失败：" + r.Err
@@ -204,7 +204,7 @@ func (s *Service) watchNetwork(ctx context.Context, m *modem.Modem, st modem.Sta
 			return nil
 		}
 		err := m.Reboot(ctx)
-		s.record(ctx, Recovery{Action: "软重启", Reason: "长时间未注册到网络", Err: errText(err)})
+		s.record(ctx, Recovery{Action: "软重启", Reason: "很久没连上运营商网络", Err: errText(err)})
 		if err == nil {
 			return errRestarting
 		}
@@ -215,7 +215,7 @@ func (s *Service) watchNetwork(ctx context.Context, m *modem.Modem, st modem.Sta
 			sleep(ctx, 3*time.Second)
 			err = m.SetFunctionality(ctx, modem.FunFull)
 		}
-		s.record(ctx, Recovery{Action: "重新搜网", Reason: "SIM 卡正常但未注册到网络", Err: errText(err)})
+		s.record(ctx, Recovery{Action: "重新搜网", Reason: "连不上运营商网络", Err: errText(err)})
 	}
 	return nil
 }
@@ -230,7 +230,7 @@ func (s *Service) afterSession(ctx context.Context, err error) {
 			s.rebootNext = true
 		}
 		s.lastHang = now
-		s.record(ctx, Recovery{Action: "重新连接", Reason: "模组连续 3 次不响应 AT 指令"})
+		s.record(ctx, Recovery{Action: "重新连接", Reason: "模组连续 3 次没回应"})
 	case errors.Is(err, modem.ErrNoAnswer):
 		s.initFailures++
 		if s.initFailures >= initFailuresToReset && s.mayDisrupt(ctx, "复位") {

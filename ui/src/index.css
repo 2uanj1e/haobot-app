@@ -191,6 +191,12 @@ body {
   animation: fade-up 0.2s ease-out both;
 }
 
+/* The focused card. Outside the layers, to win over the card's own colour. */
+.sim:focus-visible {
+  --edge: 2px;
+  --sim-line: var(--accent);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-in {
     animation: none;

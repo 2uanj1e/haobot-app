@@ -182,7 +182,7 @@ func (s *Server) testTelegram(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	bot, err := s.Notifier.Telegram.Bot(ctx, cfg)
 	if err == nil {
-		err = s.Notifier.Send(ctx, notify.KindTelegram, notify.Config{Telegram: cfg}, notify.TestNote(notify.KindTelegram))
+		err = s.Notifier.Send(ctx, notify.KindTelegram, notify.Config{Telegram: cfg}, notify.TestNote())
 	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
@@ -328,7 +328,7 @@ func (s *Server) testWebhook(w http.ResponseWriter, r *http.Request) {
 	case notify.KindWeCom:
 		all.WeCom = cfg
 	}
-	if err := s.Notifier.Send(ctx, kind, all, notify.TestNote(kind)); err != nil {
+	if err := s.Notifier.Send(ctx, kind, all, notify.TestNote()); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}

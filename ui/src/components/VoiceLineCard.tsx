@@ -9,12 +9,12 @@ import { Button, Card, CardBody, CardHeader, ConfirmModal, Radio, toneText, useT
 
 const lines: { id: VoiceLine; hint: string }[] = [
   { id: "host", hint: "声音更清楚" },
-  { id: "module", hint: "主机登记不上时先用它" },
+  { id: "module", hint: "主机连不上运营商时用" },
 ];
 
 const cost: Record<VoiceLine, string> = {
-  host: "模组要重启一次，这张卡约 30 秒收不到电话和短信；主机登记还要一两分钟，这段时间电话也打不进来。",
-  module: "模组要重启一次，这张卡约 30 秒收不到电话和短信。",
+  host: "这张卡约 30 秒收不到短信，两分钟左右打不进电话",
+  module: "这张卡约 30 秒收不到电话和短信",
 };
 
 // VoiceLineCard shows which way a device's calls go, whether they can come
@@ -44,8 +44,8 @@ export function VoiceLineCard({ d }: { d: DeviceStatus }) {
 
   return (
     <Card>
-      <CardHeader title="电话由谁接打" />
-      <CardBody className="pt-2">
+      <CardHeader title="通话线路" />
+      <CardBody>
         {now.tone !== "ok" && (
           <div role="status" className="flex items-center gap-3 py-2">
             <div className="min-w-0 flex-1">
@@ -75,13 +75,13 @@ export function VoiceLineCard({ d }: { d: DeviceStatus }) {
             );
           })}
         </div>
-        {v.blocked && <p className="pt-1 text-[13px] text-muted">{v.blocked}。</p>}
+        {v.blocked && <p className="pt-1 text-[13px] text-muted">{v.blocked}</p>}
       </CardBody>
       <ConfirmModal
         open={confirm !== null}
         onClose={() => setConfirm(null)}
         loading={busy}
-        title={`${confirm === v.line ? "再试一次" : "改成"}${lineName[confirm ?? ""]}？`}
+        title={confirm === v.line ? "重启模组再试一次？" : `改成${lineName[confirm ?? ""]}？`}
         description={confirm ? cost[confirm] : ""}
         confirmLabel={confirm === v.line ? "再试一次" : "切换"}
         onConfirm={() => confirm && change(confirm)}

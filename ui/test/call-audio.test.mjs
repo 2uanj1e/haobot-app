@@ -449,6 +449,73 @@ test("taking over reconnects a sound that was lost while listening", async () =>
   callAudio.stop();
 });
 
+// microphones hands out one microphone after another, each open until stopped.
+function microphones(t) {
+  const { mediaDevices } = navigator;
+  const { getUserMedia } = mediaDevices;
+  const all = [];
+  mediaDevices.getUserMedia = async () => {
+    const one = { open: true, stop: () => (one.open = false), getSettings: () => ({ sampleRate: 48000 }), label: "" };
+    all.push(one);
+    return { getTracks: () => [one], getAudioTracks: () => [one] };
+  };
+  t.after(() => (mediaDevices.getUserMedia = getUserMedia));
+  return all;
+}
+
+test("another microphone joins the same socket, and only the last one picked is heard", async (t) => {
+  const used = microphones(t);
+  const { callAudio, socket, recorder } = await call("no");
+  const say = (from) => from.port.onmessage?.({ data: new Int16Array(160).fill(9).buffer });
+  callAudio.restartMicrophone();
+  callAudio.restartMicrophone();
+  await settle();
+  assert.equal(sockets.length, 1);
+  assert.equal(socket.readyState, Socket.OPEN);
+  assert.deepEqual(used.map((m) => m.open), [false, false, true]);
+  assert.notEqual(nodes["pcm-recorder"], recorder);
+  say(recorder);
+  assert.equal(socket.sent.length, 0);
+  say(nodes["pcm-recorder"]);
+  assert.equal(socket.sent.length, 1);
+
+  callAudio.stop();
+  assert.ok(used.every((m) => !m.open));
+  callAudio.restartMicrophone(); // no call: nothing to open one for
+  await settle();
+  assert.equal(used.length, 3);
+});
+
+test("a microphone opened anew while the AI waits in the queue stays shut", async (t) => {
+  microphones(t);
+  const { callAudio } = await call("no");
+  await callAudio.start("dev", "queued");
+  const socket = sockets.at(-1);
+  socket.onopen();
+  await settle();
+  const say = () => nodes["pcm-recorder"].port.onmessage({ data: new Int16Array(160).fill(9).buffer });
+  callAudio.setQueueBlocked("queued", true);
+  callAudio.restartMicrophone();
+  await settle();
+  say();
+  assert.equal(socket.sent.length, 0);
+  callAudio.setQueueBlocked("queued", false);
+  say();
+  assert.equal(socket.sent.length, 1);
+  callAudio.stop();
+  callAudio.syncCalls([]);
+});
+
+test("why there is no microphone", async (t) => {
+  const { micFailure, micTrouble } = await import("../src/lib/callAudio.ts");
+  t.after(() => (window.isSecureContext = true));
+  const why = (name) => micFailure(Object.assign(new Error(), { name }));
+  assert.deepEqual(["NotAllowedError", "NotFoundError", "OverconstrainedError", "NotReadableError"].map(why), ["denied", "missing", "gone", "other"]);
+  window.isSecureContext = false;
+  assert.equal(why("TypeError"), "insecure"); // there is no mediaDevices at all
+  assert.match(micTrouble.insecure, /https/);
+});
+
 test("the audio opened in the click is the one the call uses", async () => {
   const { callAudio } = await call("no");
   contexts = [];

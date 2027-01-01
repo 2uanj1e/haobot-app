@@ -358,7 +358,7 @@ type alertContents struct {
 // alert turns a note into the phone's notification and its interruption
 // level. A ringing call goes out by Ring instead, unless it is quiet.
 func (a *Apple) alert(ctx context.Context, n Note) (alertContents, string, bool) {
-	c := alertContents{V: 1, Body: n.Who, Thread: "calls", Open: "phonehandoff://calls"}
+	c := alertContents{V: 1, Title: n.Who, Thread: "calls", Open: "phonehandoff://calls"}
 	if n.CallID != 0 {
 		c.Open += "?record=" + strconv.FormatInt(n.CallID, 10)
 	}
@@ -368,7 +368,7 @@ func (a *Apple) alert(ctx context.Context, n Note) (alertContents, string, bool)
 	level := "active"
 	switch {
 	case n.Event == EventSMS:
-		c.T, c.Title, c.Body, c.Code, c.Card, c.Peer = "sms", n.Who, n.Body, n.Code, n.CardID, n.Peer
+		c.T, c.Body, c.Code, c.Card, c.Peer = "sms", n.Body, n.Code, n.CardID, n.Peer
 		if n.Code != "" {
 			c.Title += " 验证码 " + n.Code
 		}
@@ -388,21 +388,24 @@ func (a *Apple) alert(ctx context.Context, n Note) (alertContents, string, bool)
 		}
 		c.Thread = "sms:" + n.CardID + ":" + n.Peer
 	case n.Event == EventMissed:
-		c.T, c.Title = "missed", "未接来电"
+		c.T, c.Body = "missed", "未接来电"
 		if n.Quiet {
 			level = "passive"
 		}
 	case n.Event == EventSummary:
-		c.T, c.Title, c.Body = "summary", "AI 接完了 · "+n.Who, cmp.Or(n.Headline, "没有小结")
+		c.T, c.Body = "summary", "AI 接完了，没有小结"
+		if n.Headline != "" {
+			c.Body = "AI 接完了：" + n.Headline
+		}
 		if n.Urgent {
-			c.Title, level = "需要回拨 · "+n.Who, "time-sensitive"
+			c.Title, level = n.Who+" · 待回电", "time-sensitive"
 		} else if n.Quiet {
 			level = "passive"
 		}
 	case n.Event == EventAssistant:
-		c.T, c.Title, c.Open, level = "assistant", "AI 正在替你接", "phonehandoff://assistant", "time-sensitive"
+		c.T, c.Body, c.Open, level = "assistant", "AI 正在替你接。点开可以旁听，或者接过来", "phonehandoff://assistant", "time-sensitive"
 	case n.Event == EventRinging && n.Quiet:
-		c.T, c.Title, level = "quiet", "来电（免打扰）", "passive"
+		c.T, c.Body, level = "quiet", "来电，免打扰中没有响铃", "passive"
 	case n.Event == EventOutage: // handoff: see outage_note.go
 		c = alertContents{V: 1, T: "outage", Title: n.CardName + " " + n.Title, Body: n.Body, Card: n.CardID,
 			Open: "phonehandoff://cards?" + url.Values{"card": {n.CardID}}.Encode(), Thread: "outage"}

@@ -2,7 +2,8 @@ import clsx from "clsx";
 import type { ReactNode } from "react";
 import type { DeviceStatus } from "../lib/api";
 import { useStatus } from "../lib/hooks";
-import { cardMark, deviceHealth, deviceSubtitle, knownDevices } from "../lib/devices";
+import { cardMark, deviceHealth, knownDevices } from "../lib/devices";
+import { phoneNumber } from "../lib/format";
 import { toneText } from "./ui";
 
 // CardDot is a card's number on its colour.
@@ -36,7 +37,7 @@ export function CardName({ id, short, className }: { id: string; short?: boolean
   return (
     <span className={clsx("inline-flex items-center gap-1 text-xs text-muted", short ? "shrink-0" : "min-w-0", className)} title={d?.name}>
       <CardDot id={id} size="sm" />
-      <span className={clsx("truncate", short && "max-sm:sr-only")}>{d?.name ?? (id ? `设备 ${id.slice(-4)}` : "未知设备")}</span>
+      <span className={clsx("truncate", short && "max-sm:sr-only")}>{d?.name ?? (id ? `已移除的卡 ··${id.slice(-4)}` : "不确定哪张卡")}</span>
     </span>
   );
 }
@@ -48,22 +49,6 @@ export function HealthText({ d, className }: { d: DeviceStatus; className?: stri
   return <span className={clsx("shrink-0 text-[13px] font-medium", toneText[health.tone], className)}>{health.label}</span>;
 }
 
-// DeviceIdentity names a device everywhere a setting belongs to one.
-export function DeviceIdentity({ d, extra }: { d: DeviceStatus; extra?: string }) {
-  return (
-    <div className="flex min-w-0 items-center gap-3">
-      <CardDot id={d.id} />
-      <div className="min-w-0">
-        <div className="flex items-baseline gap-2">
-          <span className="truncate text-[15px] font-semibold">{d.name}</span>
-          <HealthText d={d} />
-        </div>
-        <p className="truncate text-xs text-muted tabular-nums">{[deviceSubtitle(d), extra].filter(Boolean).join(" · ")}</p>
-      </div>
-    </div>
-  );
-}
-
 // CardPicker chooses among SIM cards by showing them.
 export function CardPicker({ devices, value, onChange, label, note, className }: { devices: DeviceStatus[]; value: string; onChange: (id: string) => void; label: string; note?: (d: DeviceStatus) => ReactNode; className?: string }) {
   const { data: status } = useStatus();
@@ -72,7 +57,7 @@ export function CardPicker({ devices, value, onChange, label, note, className }:
       {devices.map((d) => {
         const on = d.id === value;
         const health = deviceHealth(d);
-        const extra = health.tone === "ok" ? (note?.(d) ?? d.identity.number) : health.label;
+        const extra = health.tone === "ok" ? (note?.(d) ?? phoneNumber(d.identity.number)) : health.label;
         return (
           <button
             key={d.id}

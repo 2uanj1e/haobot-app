@@ -315,7 +315,7 @@ func (c *AssistantCall) publish(force bool) {
 const assistantReadyWait = 8 * time.Second
 
 // ErrNoAssistant is returned when the assistant is not configured.
-var ErrNoAssistant = errors.New("没有配置 AI 接听助手")
+var ErrNoAssistant = errors.New("AI 代接还没设置好")
 
 // AnswerWithAssistant lets the assistant pick up the ringing call now.
 func (s *Service) AnswerWithAssistant(ctx context.Context) error {

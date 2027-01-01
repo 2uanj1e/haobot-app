@@ -31,7 +31,7 @@ func OutageNote(o service.Outage, quiet bool, now time.Time) Note {
 	n := Note{Event: EventOutage, Ref: "outage-" + o.ID, Quiet: quiet, Tags: []string{card},
 		CardID: o.DeviceID, CardName: card}
 	if !o.Until.IsZero() {
-		n.Icon, n.Title, n.Color = "✅", "电话恢复了", "green"
+		n.Title, n.Color = "电话恢复了", "green"
 		now := "，现在正常了"
 		if o.Left != "" {
 			n.Icon, n.Title, n.Color = "⚠️", "电话可能恢复了", "orange"

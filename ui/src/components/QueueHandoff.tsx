@@ -18,7 +18,7 @@ export function QueueGreeting() {
         <span className="text-sm">{greetingLabel}</span>
         <Switch checked={speakOnHuman} onChange={setSpeakOnHuman} label={greetingLabel} />
       </div>
-      {speakOnHuman && <p className="mt-1 text-xs leading-relaxed text-muted">AI 帮你等到人工时说：「{greetingLine}」</p>}
+      {speakOnHuman && <p className="mt-1 text-xs leading-relaxed text-muted">AI 帮你等到人工时说：“{greetingLine}”</p>}
     </div>
   );
 }
@@ -101,12 +101,12 @@ function Opening({ path, generation }: { path: string; generation: string }) {
   if (!clip && failed) {
     return (
       <div className="flex items-center justify-between gap-2 border-t border-line pt-2 text-xs text-muted">
-        开场白暂时不可用，可直接接手。
+        没取到对方刚才的话
         <Button size="sm" variant="ghost" onClick={() => { setFailed(false); setAttempt((i) => i + 1); }}>重试</Button>
       </div>
     );
   }
-  if (!clip) return <p className="text-xs text-muted">正在读取开场白…</p>;
+  if (!clip) return <p className="text-xs text-muted">正在取对方刚才的话…</p>;
   if (!clip.text && !clip.audio) return null;
   return (
     <div className="space-y-1.5 border-t border-line pt-2 text-xs">
@@ -114,12 +114,12 @@ function Opening({ path, generation }: { path: string; generation: string }) {
         <span className="font-medium text-fg">对方刚才说</span>
         {clip.audio && (
           <Button size="sm" icon={playing ? Square : Ear} onClick={toggle}>
-            {playing ? "停止回听" : "回听开场白"}
+            {playing ? "停止播放" : "听原声"}
           </Button>
         )}
       </div>
       {clip.text && <blockquote className="max-h-20 overflow-y-auto leading-relaxed break-words text-fg">{clip.text}</blockquote>}
-      <p className="text-subtle">{failed ? "回听失败，可直接接手。" : "接手后就清除。"}</p>
+      <p className="text-subtle">{failed ? "放不出来" : "接手后就删掉"}</p>
     </div>
   );
 }

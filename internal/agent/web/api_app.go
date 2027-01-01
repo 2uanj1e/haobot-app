@@ -178,7 +178,7 @@ func (s *Server) patchAssistant(w http.ResponseWriter, r *http.Request) {
 		if cfg.Enabled {
 			state = "已开启"
 		}
-		s.Devices.Note(ctx, "info", "AI 接听助手"+state+"（模型 "+cfg.Model+"）")
+		s.Devices.Note(ctx, "info", "AI 代接"+state+"（模型 "+cfg.Model+"）")
 	}
 	writeJSON(w, http.StatusOK, s.assistantSettings(r, cfg))
 }

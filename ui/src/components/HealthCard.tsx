@@ -3,28 +3,30 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { api, type DeviceStatus, type Status } from "../lib/api";
-import { ago, dateTime, type Tone } from "../lib/format";
+import { ago, dateTime } from "../lib/format";
 import { knownDevices } from "../lib/devices";
+import { usePrefs } from "../lib/prefs";
 import { CardDot } from "./DeviceIdentity";
 import { Alert, Button, Card, Field, Input, Modal, Switch, toneText, useToast } from "./ui";
-
-const levelTone: Record<string, Tone> = { ok: "ok", warn: "warn", bad: "bad" };
 
 // HealthCard shows heartbeat, network watchdog, automatic recovery and the
 // manual send-and-receive self-test of one device.
 export function HealthCard({ d, status }: { d: DeviceStatus; status: Status }) {
   const h = d.health;
+  const { pro } = usePrefs();
   const toast = useToast();
   const qc = useQueryClient();
   const [testing, setTesting] = useState(false);
   const [busy, setBusy] = useState(false);
   const live = d.online && d.connected;
+  // A lost connection and a suspension have a notice of their own.
+  const trouble = live && !h.suspended && h.level !== "ok";
 
   const setRecovery = async (enabled: boolean) => {
     setBusy(true);
     try {
       await api.put(`/api/devices/${encodeURIComponent(d.id)}/recovery`, { enabled });
-      toast.ok(enabled ? "已开启自动恢复" : "已关闭自动恢复");
+      toast.ok(enabled ? "自动修复已打开" : "自动修复已关闭");
       qc.invalidateQueries({ queryKey: ["status"] });
     } catch (e) {
       toast.error((e as Error).message);
@@ -34,20 +36,30 @@ export function HealthCard({ d, status }: { d: DeviceStatus; status: Status }) {
   };
 
   const st = h.selfTest;
-  const tone = live ? (levelTone[h.level] ?? "muted") : "muted";
+  const searching = h.unregisteredSince && h.autoRecover && Date.now() - new Date(h.unregisteredSince).getTime() < 600000;
 
   return (
     <Card className="divide-y divide-line px-5">
-      <div className="py-4">
-        <p className={clsx("text-[17px] font-semibold tracking-tight", tone !== "ok" && toneText[tone])}>{h.summary}</p>
-        {live && (
-          <p className="text-[13px] text-muted tabular-nums">
-            {h.lastPing ? `${ago(h.lastPing)}检查过，${h.pingLatencyMs} 毫秒回应` : "还没检查过"}
-            {h.pingFailures > 0 && <span className="text-bad">，连续 {h.pingFailures} 次没回应，满 3 次算卡死</span>}
-            {h.unregisteredSince && <span className="text-warn">，断网 {ago(h.unregisteredSince).replace("前", "")}，满 10 分钟会重新找网络</span>}
-          </p>
-        )}
-      </div>
+      {(trouble || (pro && live && !h.suspended)) && (
+        <div className="py-4 text-[13px] text-muted tabular-nums">
+          {trouble && (
+            <>
+              <p className={clsx("text-[17px] font-semibold tracking-tight", toneText[h.level])}>{h.summary}</p>
+              {h.pingFailures > 0 && (
+                <p>
+                  连续 {h.pingFailures} 次没回应，满 3 次算卡死
+                </p>
+              )}
+              {h.unregisteredSince && (
+                <p>
+                  {ago(h.unregisteredSince)}断的网{searching && "，满 10 分钟会重新找网络"}
+                </p>
+              )}
+            </>
+          )}
+          {pro && <p>{h.lastPing ? `${ago(h.lastPing)}检查过，${h.pingLatencyMs} 毫秒回应` : "还没检查过"}</p>}
+        </div>
+      )}
 
       {h.suspended && (
         <div className="py-4">
@@ -56,11 +68,11 @@ export function HealthCard({ d, status }: { d: DeviceStatus; status: Status }) {
             title="1 小时内重启了 3 次还没好，不再自动重启"
             action={
               <Button size="sm" variant="primary" loading={busy} onClick={() => setRecovery(true)}>
-                恢复自动处理
+                继续自动修复
               </Button>
             }
           >
-            先检查 SIM 卡是不是欠费、天线和供电是否正常。
+            先检查 SIM 卡是不是欠费、天线和供电是否正常
           </Alert>
         </div>
       )}
@@ -75,7 +87,7 @@ export function HealthCard({ d, status }: { d: DeviceStatus; status: Status }) {
 
       <div className="flex items-center justify-between gap-4 py-3.5">
         <div className="min-w-0">
-          <p className="text-[15px] font-medium">发条短信试试收发</p>
+          <p className="text-[15px] font-medium">试发一条短信</p>
           {st ? (
             <p className={clsx("flex items-center gap-1.5 text-[13px]", st.state === "failed" ? "text-bad" : "text-muted")} title={`${dateTime(st.startedAt)}，发往 ${st.to}`}>
               {st.state === "running" && <Loader2 className="size-3.5 shrink-0 animate-spin" />}
@@ -141,7 +153,7 @@ function SelfTestModal({ d, status, onClose }: { d: DeviceStatus; status: Status
     <Modal
       open
       onClose={onClose}
-      title={`用“${d.name}”发条短信试试`}
+      title={`用“${d.name}”试发一条短信`}
       description="按一条普通短信计费，一般 0.1 元。收到后会自动删掉。"
       footer={
         <>

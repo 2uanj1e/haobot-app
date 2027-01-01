@@ -11,11 +11,11 @@ test("says whose signal is bad", () => {
     [{ line: "good" }, "good", 4, ""],
     [{ line: "good", phone: "poor" }, "fair", 1, "你这边信号很差"],
     [{ line: "fair", side: "peer" }, "good", 2, "对方信号不稳"],
-    [{ line: "poor", side: "home" }, undefined, 1, "家里网关信号很差"],
+    [{ line: "poor", side: "home" }, undefined, 1, "家里信号很差"],
     [{ line: "poor" }, undefined, 1, "线路信号很差"],
     [{ line: "fair", side: "peer" }, "poor", 1, "你这边和对方信号都不好"],
     [{ line: "good", side: "peer", gone: true }, "poor", 0, "听不到对方了，对方可能已断线"],
-    [{ side: "home", gone: true }, undefined, 0, "听不到对方了，家里网关信号很差"],
+    [{ side: "home", gone: true }, undefined, 0, "听不到对方了，家里信号很差"],
     [{ gone: true }, undefined, 0, "听不到对方了，电话可能已断"],
   ]) {
     const r = reception(q, link, "你这边");

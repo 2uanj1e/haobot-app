@@ -196,7 +196,7 @@ func (s *Server) testAPNs(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	results, err := s.Notifier.Apple.Deliver(ctx, notify.TestNote(notify.KindApple))
+	results, err := s.Notifier.Apple.Deliver(ctx, notify.TestNote())
 	switch {
 	case errors.Is(err, notify.ErrAppleNotSet):
 		writeError(w, http.StatusBadRequest, "请先保存苹果推送密钥")

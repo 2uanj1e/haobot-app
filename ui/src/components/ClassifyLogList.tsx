@@ -4,7 +4,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { ScrollText } from "lucide-react";
 import { api, type ClassifyLog, type Page } from "../lib/api";
 import { shortTime } from "../lib/format";
-import { Button, Empty, Modal, Segmented, Spinner } from "./ui";
+import { Button, Empty, LoadError, Modal, Segmented, Spinner } from "./ui";
 import { ClassifyLogDetail, sourceText } from "./ClassifyLog";
 
 type Filter = "all" | "llm" | "manual" | "failed";
@@ -40,16 +40,18 @@ export function ClassifyLogList() {
           onChange={setFilter}
           options={[
             { value: "all", label: "全部" },
-            { value: "llm", label: "大模型" },
+            { value: "llm", label: "AI" },
             { value: "manual", label: "手动" },
-            { value: "failed", label: "失败" },
+            { value: "failed", label: "没分出来" },
           ]}
         />
-        <span className="text-[13px] text-muted tabular-nums">{total} 条</span>
+        {list.data && <span className="text-[13px] text-muted tabular-nums">{total} 条</span>}
       </div>
       <div>
         {list.isPending ? (
           <Spinner />
+        ) : list.isError && !list.data ? (
+          <LoadError query={list} />
         ) : items.length === 0 ? (
           <Empty icon={ScrollText} title="还没有记录" />
         ) : (
@@ -64,7 +66,7 @@ export function ClassifyLogList() {
                       <span className="text-muted"> {l.body ? l.body.replace(/\s+/g, " ") : "（短信已删除）"}</span>
                     </span>
                     <span className={clsx("shrink-0", l.error && "text-bad")} title={l.error || l.rule || sourceText(l)}>
-                      {l.error ? "没分成" : l.category}
+                      {l.error ? "没分出来" : l.category}
                     </span>
                   </button>
                 </li>
@@ -87,15 +89,8 @@ export function ClassifyLogList() {
           onClose={() => setOpen(null)}
           title="分类记录"
           description={open.body ? `${open.sender}：${open.body}` : "对应的短信已删除"}
-          footer={
-            <Button onClick={() => setOpen(null)} data-autofocus>
-              关闭
-            </Button>
-          }
         >
-          <div className="scroll-thin -mx-1 max-h-[60vh] overflow-y-auto px-1">
-            <ClassifyLogDetail l={open} />
-          </div>
+          <ClassifyLogDetail l={open} />
         </Modal>
       )}
     </div>

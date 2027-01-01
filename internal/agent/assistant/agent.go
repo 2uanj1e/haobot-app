@@ -62,12 +62,12 @@ func (a *Agent) AnswerAfter(ctx context.Context, deviceID, number string, rates 
 		case err != nil:
 			a.Log.Warn("count assistant calls", "error", err)
 		case total >= cfg.DailyLimit:
-			a.note(ctx, "warn", fmt.Sprintf("AI 助手没有接听：24 小时内已接听 %d 通，达到上限", total))
+			a.note(ctx, "warn", fmt.Sprintf("AI 没接电话：24 小时内已经替你接了 %d 通，到上限了", total))
 			return 0, false
 		// Withheld numbers share one count, or hiding the number would
 		// get around the limit.
 		case fromNumber >= cfg.PerCallerMax:
-			a.note(ctx, "warn", fmt.Sprintf("AI 助手没有接听 %s：这个号码 24 小时内已由 AI 接听 %d 次，达到上限", cmp.Or(number, "隐藏号码"), fromNumber))
+			a.note(ctx, "warn", fmt.Sprintf("AI 没接 %s 的电话：24 小时内已经替你接了这个号码 %d 次，到上限了", cmp.Or(number, "未知号码"), fromNumber))
 			return 0, false
 		}
 	}

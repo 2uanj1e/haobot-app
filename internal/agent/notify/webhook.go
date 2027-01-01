@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,14 +32,26 @@ type botError struct {
 	text      string
 	permanent bool
 	limited   bool
+	keyword   bool // the message lacks the bot's custom keyword
 }
 
 func (e *botError) Error() string {
 	return fmt.Sprintf("%s 返回 %d：%s", e.kind.Label(), e.code, e.text)
 }
 
-// Send posts a note to a group bot.
+// Send posts a note to a group bot. A bot that still has the old keyword takes
+// the same message with that keyword at its end.
 func (b *Bots) Send(ctx context.Context, kind Kind, w Webhook, n Note) error {
+	err := b.post(ctx, kind, w, n)
+	var refused *botError
+	if errors.As(err, &refused) && refused.keyword {
+		n.botKeyword = oldBotKeyword
+		err = b.post(ctx, kind, w, n)
+	}
+	return err
+}
+
+func (b *Bots) post(ctx context.Context, kind Kind, w Webhook, n Note) error {
 	endpoint, body, err := b.request(kind, w, n)
 	if err != nil {
 		return err
@@ -102,7 +115,8 @@ func explain(kind Kind, code int, msg string) *botError {
 		case 19022:
 			e.text = "IP 不在机器人的白名单里（" + msg + "）"
 		case 19024:
-			e.text = "消息里没有机器人要求的自定义关键词：可以把关键词设为“号小助”，或关闭关键词校验（" + msg + "）"
+			e.keyword = true
+			e.text = "消息里没有机器人要求的自定义关键词：可以把关键词设为“号码托管”，或关闭关键词校验（" + msg + "）"
 		case 9499:
 			e.text = "飞书认为请求格式不对（" + msg + "）"
 		case 11232:
@@ -111,7 +125,8 @@ func explain(kind Kind, code int, msg string) *botError {
 	case KindDingTalk:
 		switch code {
 		case 310000:
-			e.text = "安全设置校验失败：自定义关键词请包含“号小助”，加签请填写“签名密钥”，或检查 IP 白名单（" + msg + "）"
+			e.keyword = strings.Contains(msg, "keyword") || strings.Contains(msg, "关键词")
+			e.text = "安全设置校验失败：自定义关键词请包含“号码托管”，加签请填写“签名密钥”，或检查 IP 白名单（" + msg + "）"
 		case 300001, 400101, 400102:
 			e.text = "Webhook 地址的 access_token 无效，机器人可能已被删除（" + msg + "）"
 		case 130101, 410100:

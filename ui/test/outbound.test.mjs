@@ -6,7 +6,7 @@ test("redial only shows unanswered outgoing legs and never assumes a retry cap",
   const redial = { attempt: 67 };
   for (const state of ["dialing", "alerting"]) {
     assert.equal(redialProgress({ state, redial }), "自动重拨 · 第 67 次");
-    assert.equal(redialProgress({ state, redial: { ...redial, nextAt: "2026-12-25T01:02:03Z" } }), "第 67 次未接通，线路空闲后立即重拨");
+    assert.equal(redialProgress({ state, redial: { ...redial, nextAt: "2026-12-25T01:02:03Z" } }), "第 67 次没打通，马上再拨");
     assert.equal(redialProgress({ state }), "");
     assert.equal(redialProgress({ state, redial, incoming: true }), "");
   }
@@ -15,10 +15,10 @@ test("redial only shows unanswered outgoing legs and never assumes a retry cap",
 
 test("only an active wait is silent, and each exit tells the owner to take over", () => {
   for (const queue of [undefined, { state: "starting" }, { state: "waiting", presses: 4 }]) assert.equal(queueAlert(queue), "");
-  assert.match(queueAlert({ state: "human" }), /可能有人工客服/);
-  for (const state of ["attention", "error", "timeout", "unknown"]) assert.match(queueAlert({ state }), /接手/);
+  assert.match(queueAlert({ state: "human" }), /可能已接通人工客服/);
+  for (const state of ["attention", "error", "timeout", "unknown"]) assert.match(queueAlert({ state }), /没法继续等了，请接手/);
   assert.match(queueProgress({ state: "waiting", presses: 3, lastKey: "#" }), /3 次，最近按了 #/);
-  assert.doesNotMatch(queueProgress({ state: "waiting", presses: 0 }), /按键/);
+  assert.equal(queueProgress({ state: "waiting", presses: 0 }), "AI 正在帮你排队");
 });
 
 test("only an explicit opt-in per supported queue can request the fixed line", () => {

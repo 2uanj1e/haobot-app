@@ -244,7 +244,7 @@ func TestBarkRequestFields(t *testing.T) {
 	cfg, requests := barkServer(t)
 	fields := sendBark(t, cfg, smsForBark(false), requests).fields
 	want := map[string]string{
-		"device_key": barkTestKey, "copy": "654321", "autoCopy": "1", "title": "💬 短信",
+		"device_key": barkTestKey, "copy": "654321", "autoCopy": "1", "title": "短信",
 		"body": "来自 95588 · 01-01 00:00\n\n" + barkTestSMS, "url": barkTestLink + "/messages", "group": "短信",
 	}
 	if !maps.Equal(fields, want) {
@@ -257,8 +257,8 @@ func TestBarkRequestFields(t *testing.T) {
 		t.Errorf("masked body = %q", fields["body"])
 	}
 	cfg.Link = barkTestLink + "/admin/"
-	fields = sendBark(t, cfg, TestNote(KindBark), requests).fields
-	if fields["group"] != "号小助" || !strings.Contains(fields["body"], "Bark") || fields["url"] != cfg.Link {
+	fields = sendBark(t, cfg, TestNote(), requests).fields
+	if fields["group"] != "号码托管" || fields["body"] != "推送正常" || fields["url"] != cfg.Link {
 		t.Errorf("test fields = %#v", fields)
 	}
 	full := Note{Event: EventSMS, Meta: []Span{{Text: "A "}, {Text: "<B>"}}, Headline: "headline", Body: "body", Fields: [][2]string{{"甲", "一"}, {"乙", "二"}}, Footnote: "foot"}
@@ -436,7 +436,7 @@ func TestBarkQuietRinging(t *testing.T) {
 				fields, _ = decryptBark(t, fields, secret)
 				check(fields)
 			}
-			if fields["url"] != "phonehandoff://calls" || fields["title"] != "📞 来电" {
+			if fields["url"] != "phonehandoff://calls" || fields["title"] != "来电" {
 				t.Error("lost call link or title")
 			}
 		}
@@ -585,7 +585,7 @@ func TestBarkErrorsScrubbedAndClassified(t *testing.T) {
 				io.WriteString(w, tc.reply)
 			}))
 			defer srv.Close()
-			err := (&Bark{}).Send(t.Context(), BarkConfig{Server: srv.URL, Key: barkTestKey, Secret: secret}, TestNote(KindBark))
+			err := (&Bark{}).Send(t.Context(), BarkConfig{Server: srv.URL, Key: barkTestKey, Secret: secret}, TestNote())
 			var bot *botError
 			if !errors.As(err, &bot) {
 				t.Fatalf("expected botError, got %v", err)
@@ -604,7 +604,7 @@ func TestBarkErrorsScrubbedAndClassified(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	srv.Close()
 	cfg := BarkConfig{Server: srv.URL + "/%41bCdEfGh12345678ijklMN/" + url.PathEscape(secret), Key: barkTestKey, Secret: secret}
-	err := (&Bark{}).Send(t.Context(), cfg, TestNote(KindBark))
+	err := (&Bark{}).Send(t.Context(), cfg, TestNote())
 	if err == nil || !strings.Contains(err.Error(), "连接 Bark 失败：") || strings.Count(err.Error(), "•••") < 2 || strings.Contains(err.Error(), barkTestKey) || strings.Contains(err.Error(), url.PathEscape(secret)) {
 		t.Fatalf("connection error = %v", err)
 	}
@@ -618,7 +618,7 @@ func TestBarkErrorsScrubbedAndClassified(t *testing.T) {
 		return nil, errors.New("gateway: " + cfg.Key + " " + url.QueryEscape(cfg.Secret))
 	})}}
 	cfg.Server = ""
-	err = b.Send(t.Context(), cfg, TestNote(KindBark))
+	err = b.Send(t.Context(), cfg, TestNote())
 	if err == nil || !strings.Contains(err.Error(), "gateway: ••• •••") {
 		t.Errorf("wrapped transport error = %v", err)
 	}

@@ -1,37 +1,53 @@
-import { useMemo, useRef, useState } from "react";
+import clsx from "clsx";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { BookUser, MessageSquare, Pencil, Phone, Plus, RotateCcw, Search, Trash2, UserPlus, X } from "lucide-react";
-import { api, type Contact, type ImportResult, type YellowOrg, type YellowPages } from "../lib/api";
+import { api, type Contact, type Conversation, type ImportResult, type Page, type YellowOrg, type YellowPages } from "../lib/api";
 import { useStatus } from "../lib/hooks";
 import { knownDevices, sendState } from "../lib/devices";
-import { Button, Card, ConfirmModal, Empty, IconButton, Input, Modal, PeerAvatar, Segmented, Spinner, Switch, useToast } from "../components/ui";
+import { phoneNumber } from "../lib/format";
+import { contactsQuery, yellowPagesQuery } from "../lib/queries";
+import { peerKey } from "../lib/sms";
+import { useSearchText } from "../lib/useSearchText";
+import { Button, Card, ConfirmModal, Empty, IconButton, Input, LoadError, Modal, NameAvatar, Segmented, Spinner, Switch, useToast } from "../components/ui";
 import { ContactModal, type ContactDraft } from "../components/ContactModal";
 import { OrgModal } from "../components/OrgModal";
+import { NewMessageModal } from "../components/NewMessage";
 import { MoreMenu } from "../components/Popover";
 
 type Tab = "mine" | "yellow";
 
+// byName sorts by pinyin.
+const byName = new Intl.Collator("zh-CN").compare;
+
 export function Contacts() {
-  const [tab, setTab] = useState<Tab>("mine");
-  const [q, setQ] = useState("");
+  const [params, setParams] = useSearchParams();
+  const tab: Tab = params.get("tab") === "yellow" ? "yellow" : "mine";
+  const update = (key: "tab" | "q", value: string) => {
+    const next = new URLSearchParams(params);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    setParams(next, { replace: true });
+  };
+  const [q, setQ] = useSearchText(params.get("q") ?? "", (text) => update("q", text));
   const [editing, setEditing] = useState<ContactDraft | null>(null);
   const [editingOrg, setEditingOrg] = useState<YellowOrg | null>(null);
   const [importing, setImporting] = useState<string | null>(null);
   const picker = useRef<HTMLInputElement>(null);
-  const yellow = useQuery({ queryKey: ["yellowpages"], queryFn: () => api.get<YellowPages>("/api/yellowpages") });
-  const categories = useMemo(() => [...new Set(yellow.data?.orgs.map((o) => o.category))], [yellow.data]);
+  const yellow = useQuery(yellowPagesQuery);
+  const categories = useMemo(() => [...new Set(yellow.data?.orgs.map((o) => o.category))].sort(byName), [yellow.data]);
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
         <h1 className="mr-auto text-[28px] font-semibold tracking-tight">通讯录</h1>
         <div className="flex">
-          <Button variant="ghost" className="px-3" onClick={() => picker.current?.click()}>
+          <Button variant="ghost" className="px-3!" onClick={() => picker.current?.click()}>
             导入
           </Button>
           {/* The server answers with a file to save, so the page stays. */}
-          <Button variant="ghost" className="px-3" onClick={() => (window.location.href = tab === "mine" ? "/api/contacts/export" : "/api/yellowpages/export")}>
+          <Button variant="ghost" className="px-3!" onClick={() => (window.location.href = tab === "mine" ? "/api/contacts/export" : "/api/yellowpages/export")}>
             导出
           </Button>
         </div>
@@ -43,7 +59,7 @@ export function Contacts() {
         <Segmented
           label="通讯录"
           value={tab}
-          onChange={setTab}
+          onChange={(t) => update("tab", t === "yellow" ? t : "")}
           options={[
             { value: "mine", label: "我的" },
             { value: "yellow", label: "黄页" },
@@ -58,7 +74,17 @@ export function Contacts() {
       {tab === "mine" ? <MyContacts q={q} onEdit={setEditing} /> : <Yellow q={q} pages={yellow} onSave={setEditing} onEdit={setEditingOrg} />}
       {editing && <ContactModal initial={editing} onClose={() => setEditing(null)} />}
       {editingOrg && <OrgModal initial={editingOrg} categories={categories} onClose={() => setEditingOrg(null)} />}
-      {importing !== null && <ImportModal kind={tab} text={importing} onClose={() => setImporting(null)} />}
+      {importing !== null && (
+        <ImportModal
+          kind={tab}
+          text={importing}
+          onClose={() => setImporting(null)}
+          onAgain={() => {
+            setImporting(null);
+            picker.current?.click();
+          }}
+        />
+      )}
       <input
         ref={picker}
         type="file"
@@ -84,21 +110,56 @@ function useActions() {
   const devices = knownDevices(status);
   const device = devices.find((d) => sendState(d).ok) ?? devices[0];
   return {
+    status,
+    devices,
     call: (n: string) => navigate(`/calls?to=${encodeURIComponent(n.replace(/[^\d+*#]/g, ""))}${device ? `&d=${encodeURIComponent(device.id)}` : ""}`),
-    message: device ? (n: string) => navigate(`/messages?d=${encodeURIComponent(device.id)}&peer=${encodeURIComponent(n.replace(/[\s()-]/g, ""))}`) : undefined,
+    thread: (deviceId: string, peer: string) => navigate(`/messages?d=${encodeURIComponent(deviceId)}&peer=${encodeURIComponent(peer)}`),
   };
 }
 
 function MyContacts({ q, onEdit }: { q: string; onEdit: (c: ContactDraft) => void }) {
   const qc = useQueryClient();
   const toast = useToast();
-  const actions = useActions();
+  const { status, devices, call, thread } = useActions();
   const [confirm, setConfirm] = useState<Contact | null>(null);
-  const list = useQuery({ queryKey: ["contacts"], queryFn: () => api.get<{ items: Contact[] }>("/api/contacts") });
-  const items = (list.data?.items ?? []).filter((c) => matches(q, c.name, c.number, c.note));
+  const [writing, setWriting] = useState<string | null>(null); // the number a new message goes to
+  const [finding, setFinding] = useState<string | null>(null);
+  const here = useRef(false);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
+  const list = useQuery(contactsQuery);
+  const items = (list.data?.items ?? []).filter((c) => matches(q, c.name, c.number, c.note)).sort((a, b) => byName(a.name, b.name));
 
-  if (list.isPending) return <Spinner />;
-  if (!list.data?.items.length)
+  // Of several cards it takes the one last used with this number; if none was,
+  // the user picks one.
+  const message = async (number: string) => {
+    if (finding) return;
+    const peer = peerKey(number);
+    if (devices.length === 1) return thread(devices[0].id, peer);
+    setFinding(number);
+    const last = await api
+      .get<Page<Conversation>>(`/api/conversations?q=${encodeURIComponent(peer)}&pageSize=30`)
+      .then((r) => r.items.find((c) => c.peer === peer && devices.some((d) => d.id === c.deviceId)))
+      .catch(() => undefined);
+    if (!here.current) return;
+    setFinding(null);
+    if (last) thread(last.deviceId, peer);
+    else setWriting(peer);
+  };
+
+  if (!list.data)
+    return list.isError ? (
+      <LoadError query={list} />
+    ) : (
+      <div className="flex h-40 items-center justify-center">
+        <Spinner />
+      </div>
+    );
+  if (!list.data.items.length)
     return (
       <Empty icon={BookUser} title="还没有联系人">
         存了名字，来电和短信就会显示是谁
@@ -111,17 +172,17 @@ function MyContacts({ q, onEdit }: { q: string; onEdit: (c: ContactDraft) => voi
         <ul>
           {items.map((c) => (
             <li key={c.id} className="group flex items-center gap-3 pl-4">
-              {c.avatar ? <PeerAvatar src={c.avatar} /> : <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-line text-base font-medium text-muted">{[...c.name][0]}</span>}
+              <NameAvatar src={c.avatar} name={c.name} />
               <div className="flex min-w-0 flex-1 items-center gap-1 border-line py-2.5 pr-2 group-not-last:border-b">
                 <div className="min-w-0 flex-1">
                   <p className="flex items-baseline gap-2">
                     <span className="truncate text-[15px] font-medium">{c.name}</span>
                     {c.note && <span className="truncate text-[13px] text-subtle">{c.note}</span>}
                   </p>
-                  <p className="truncate text-[13px] text-muted tabular-nums">{c.number}</p>
+                  <p className="truncate text-[13px] text-muted tabular-nums">{phoneNumber(c.number)}</p>
                 </div>
-                {actions.message && <IconButton icon={MessageSquare} label="发短信" onClick={() => actions.message!(c.number)} accent />}
-                <IconButton icon={Phone} label="打电话" onClick={() => actions.call(c.number)} accent />
+                {devices.length > 0 && <IconButton icon={MessageSquare} label="发短信" aria-busy={finding === c.number || undefined} onClick={() => message(c.number)} accent className={clsx(finding === c.number && "opacity-40")} />}
+                <IconButton icon={Phone} label="打电话" onClick={() => call(c.number)} accent />
                 <MoreMenu
                   items={[
                     { icon: Pencil, label: "编辑", run: () => onEdit(c) },
@@ -133,12 +194,13 @@ function MyContacts({ q, onEdit }: { q: string; onEdit: (c: ContactDraft) => voi
           ))}
         </ul>
       </Card>
+      {writing && <NewMessageModal status={status} defaultDevice="" number={writing} onClose={() => setWriting(null)} onSent={(m) => thread(m.deviceId, m.peer)} />}
       <ConfirmModal
         open={!!confirm}
         onClose={() => setConfirm(null)}
         danger
-        title={`删除联系人「${confirm?.name}」？`}
-        description="短信和通话记录还在，只是不再显示这个名字。"
+        title={`删除联系人“${confirm?.name}”？`}
+        description="短信和通话记录还在，只是不再显示这个名字"
         confirmLabel="删除"
         onConfirm={async () => {
           try {
@@ -165,7 +227,8 @@ function Yellow({ q, pages, onSave, onEdit }: { q: string; pages: UseQueryResult
       if (!matches(q, o.name, o.category, ...o.numbers.map((n) => n.number))) continue;
       out.set(o.category, [...(out.get(o.category) ?? []), o]);
     }
-    return [...out];
+    for (const orgs of out.values()) orgs.sort((a, b) => byName(a.name, b.name));
+    return [...out].sort(([a], [b]) => byName(a, b));
   }, [pages.data, q]);
 
   const run = async (p: Promise<unknown>, done: string) => {
@@ -178,8 +241,15 @@ function Yellow({ q, pages, onSave, onEdit }: { q: string; pages: UseQueryResult
     }
   };
 
-  if (pages.isPending) return <Spinner />;
-  const hidden = pages.data?.hidden.length ?? 0;
+  if (!pages.data)
+    return pages.isError ? (
+      <LoadError query={pages} />
+    ) : (
+      <div className="flex h-40 items-center justify-center">
+        <Spinner />
+      </div>
+    );
+  const hidden = pages.data.hidden.length;
   return (
     <div className="space-y-5">
       {groups.length === 0 && <Empty icon={Search} title="黄页里没有找到" />}
@@ -190,7 +260,7 @@ function Yellow({ q, pages, onSave, onEdit }: { q: string; pages: UseQueryResult
             <ul>
               {orgs.map((o) => (
                 <li key={o.builtin ?? `own-${o.id}`} className="group flex items-center gap-3 pl-4">
-                  {o.logo ? <PeerAvatar src={o.logo} size="sm" /> : <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-line text-[13px] font-medium text-muted">{[...o.name][0]}</span>}
+                  <NameAvatar src={o.logo} name={o.name} size="sm" />
                   <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 border-line py-2 pr-2 group-not-last:border-b">
                     <span className="flex min-w-32 flex-1 items-baseline gap-2">
                       <span className="truncate text-[15px]">{o.name}</span>
@@ -200,7 +270,7 @@ function Yellow({ q, pages, onSave, onEdit }: { q: string; pages: UseQueryResult
                       {o.numbers.map((n) => (
                         <span key={n.number} className="group/n inline-flex items-center text-[13px] tabular-nums">
                           <button type="button" title="打电话" onClick={() => actions.call(n.number)} className="py-1 text-accent hover:underline">
-                            {n.number}
+                            {phoneNumber(n.number)}
                           </button>
                           {n.label && <span className="ml-1 text-subtle">{n.label}</span>}
                           <button
@@ -251,8 +321,8 @@ function Yellow({ q, pages, onSave, onEdit }: { q: string; pages: UseQueryResult
         open={!!confirm}
         onClose={() => setConfirm(null)}
         danger={!confirm?.restore}
-        title={confirm?.restore ? `把「${confirm.org.name}」恢复成内置的样子？` : `从黄页删除「${confirm?.org.name}」？`}
-        description={confirm?.restore ? "你对名称、分类、号码和 logo 的修改都会丢掉。" : confirm?.org.builtin ? "这些号码不再显示机构名称。可以在列表底部恢复。" : "这些号码不再显示机构名称。"}
+        title={confirm?.restore ? `把“${confirm.org.name}”恢复成内置的样子？` : `从黄页删除“${confirm?.org.name}”？`}
+        description={confirm?.restore ? "你对名称、分类、号码和图标的修改都会丢掉" : confirm?.org.builtin ? "这些号码不再显示机构名称。可以在列表底部恢复。" : "这些号码不再显示机构名称"}
         confirmLabel={confirm?.restore ? "恢复" : "删除"}
         onConfirm={() => {
           const o = confirm!.org;
@@ -266,7 +336,7 @@ function Yellow({ q, pages, onSave, onEdit }: { q: string; pages: UseQueryResult
 
 // ImportModal confirms an import of a picked file: a vCard file into the
 // contacts, or an exported yellow pages file.
-function ImportModal({ kind, text, onClose }: { kind: Tab; text: string; onClose: () => void }) {
+function ImportModal({ kind, text, onClose, onAgain }: { kind: Tab; text: string; onClose: () => void; onAgain: () => void }) {
   const qc = useQueryClient();
   const toast = useToast();
   const [overwrite, setOverwrite] = useState(false);
@@ -287,7 +357,9 @@ function ImportModal({ kind, text, onClose }: { kind: Tab; text: string; onClose
     setError("");
     try {
       const r = await (kind === "mine" ? api.post<ImportResult>("/api/contacts/import", { vcf: text, overwrite }) : api.post<ImportResult>("/api/yellowpages/import", yellow));
-      toast.ok(`新增 ${r.added}，更新 ${r.updated}${r.skipped ? `，跳过 ${r.skipped}` : ""}`);
+      const done = [r.added && `新加了 ${r.added} 个`, r.updated && `更新了 ${r.updated} 个`, r.skipped && `跳过 ${r.skipped} 个`].filter(Boolean).join("，");
+      if (done) toast.ok(done);
+      else toast.info("没有可导入的");
       qc.invalidateQueries();
       onClose();
     } catch (e) {
@@ -304,25 +376,31 @@ function ImportModal({ kind, text, onClose }: { kind: Tab; text: string; onClose
       title={kind === "mine" ? "导入联系人" : "导入黄页"}
       description={
         kind === "mine"
-          ? "一个人有几个号码，就存成几个联系人。"
-          : "同名机构会改成文件里的样子，其他的不动。"
+          ? "一个人有几个号码，就存成几个联系人"
+          : "同名机构会改成文件里的样子，其他的不动"
       }
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
             取消
           </Button>
-          <Button variant="primary" loading={busy} disabled={!count} onClick={start} data-autofocus>
-            导入
-          </Button>
+          {count ? (
+            <Button variant="primary" loading={busy} onClick={start} data-autofocus>
+              导入
+            </Button>
+          ) : (
+            <Button variant="primary" onClick={onAgain} data-autofocus>
+              重新选文件
+            </Button>
+          )}
         </>
       }
     >
-      <p className="text-sm">{count ? `文件里有 ${count} 个${kind === "mine" ? "联系人" : "机构"}。` : kind === "mine" ? "文件里没有联系人。请选 iPhone、安卓或 Google 通讯录导出的 .vcf 文件。" : "这不是号小助导出的黄页文件。"}</p>
+      <p className="text-sm">{count ? `文件里有 ${count} 个${kind === "mine" ? "联系人" : "机构"}` : kind === "mine" ? "文件里没有联系人。请选 iPhone、安卓或 Google 通讯录导出的 .vcf 文件。" : "这不是号码托管导出的黄页文件"}</p>
       {kind === "mine" && count > 0 && (
         <div className="flex items-center justify-between gap-4 text-sm">
-          已有的号码，用文件里的名字、备注和头像覆盖
-          <Switch checked={overwrite} onChange={setOverwrite} label="已有的号码，用文件里的名字、备注和头像覆盖" />
+          存过的号码，名字、备注、头像都换成文件里的
+          <Switch checked={overwrite} onChange={setOverwrite} label="存过的号码，名字、备注、头像都换成文件里的" />
         </div>
       )}
       {error && <p className="text-sm text-bad">{error}</p>}

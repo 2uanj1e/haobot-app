@@ -7,6 +7,7 @@ import {
   Shapes,
   Check,
   ChevronDown,
+  ChevronRight,
   Database,
   FlaskConical,
   HeartPulse,
@@ -21,16 +22,19 @@ import {
   SignalHigh,
   Usb,
 } from "lucide-react";
-import { api, type Activity, type ActivityBucket, type AssistantSettings, type Callback, type CallRecord, type Conversation, type DeviceStatus, type LogEvent, type Page, type Status } from "../lib/api";
-import { AssistantNote, callBackText, Recording } from "./Calls";
-import { useNow, useStatus } from "../lib/hooks";
+import { api, type Activity, type ActivityBucket, type Callback, type CallRecord, type Conversation, type DeviceStatus, type LogEvent, type Page, type Status } from "../lib/api";
+import { AssistantNote, callBackText, noteState, spamCall } from "./Calls";
+import { useNow, useOutdated, useStatus } from "../lib/hooks";
 import { usePrefs } from "../lib/prefs";
+import { assistantQuery } from "../lib/queries";
 import { ago, generation, operatorName, phoneNumber, shortTime, signal, type Tone } from "../lib/format";
 import { spamCategories } from "../lib/categories";
-import { cardMark, lineName } from "../lib/devices";
-import { Badge, Button, Card, Count, IconButton, PeerAvatar, Segmented, Spinner, toneText, useToast } from "../components/ui";
+import { cardMark, inService, lineName, restarting } from "../lib/devices";
+import { routine, technical } from "../lib/logLines";
+import { Badge, Button, Card, Count, IconButton, LoadError, PeerAvatar, Segmented, Spinner, toneText, useToast } from "../components/ui";
 import { Shares, SignalBars } from "../components/Visuals";
-import { CategoryMark, SenderAvatar, preview } from "../components/MessageParts";
+import { CategoryMark, SenderAvatar, displayPeer, preview } from "../components/MessageParts";
+import { MoreMenu } from "../components/Popover";
 import { SimDialogs, type SimDialog } from "../components/SimDialogs";
 import { activeChannels, useNotify } from "../components/NotifySettings";
 import { CardDot, CardName, HealthText } from "../components/DeviceIdentity";
@@ -41,21 +45,24 @@ interface Issue {
   icon: typeof AlertTriangle;
   title: string;
   detail: string;
-  action?: { label: string; run: () => void };
+  action?: { label: string; run: () => void; loading?: boolean };
 }
 
 export function Dashboard() {
-  const { data: status, isPending } = useStatus();
+  const gateway = useStatus();
+  const { data: status } = gateway;
   const { data: activity } = useQuery({ queryKey: ["activity"], queryFn: () => api.get<Activity>("/api/activity"), refetchInterval: 60000 });
   const { data: callbacks } = useQuery({ queryKey: ["callbacks"], queryFn: () => api.get<{ items: Callback[] }>("/api/calls/callbacks"), refetchInterval: 60000 });
-  const [dialog, setDialog] = useState<{ device: DeviceStatus; kind: SimDialog } | null>(null);
+  const [dialog, setDialog] = useState<{ id: string; kind: SimDialog } | null>(null);
+  const [radioBusy, setRadioBusy] = useState("");
   const { pro } = usePrefs();
   const navigate = useNavigate();
   const toast = useToast();
   const qc = useQueryClient();
   useNow(15000);
 
-  if (isPending || !status) {
+  if (!status) {
+    if (gateway.isError) return <LoadError query={gateway} page />;
     return (
       <div className="flex h-64 items-center justify-center">
         <Spinner />
@@ -64,88 +71,98 @@ export function Dashboard() {
   }
 
   const radioOn = async (d: DeviceStatus) => {
+    setRadioBusy(d.id);
     try {
       await api.post(`/api/devices/${encodeURIComponent(d.id)}/radio`, { on: true });
       toast.ok("已关闭飞行模式");
       qc.invalidateQueries({ queryKey: ["status"] });
     } catch (e) {
       toast.error((e as Error).message);
+    } finally {
+      setRadioBusy("");
     }
   };
 
   const issues = findIssues(status, {
-    sim: (device, kind) => setDialog({ device, kind }),
+    sim: (d, kind) => setDialog({ id: d.id, kind }),
     open: (d) => navigate(`/device?d=${encodeURIComponent(d.id)}`),
     line: (d) => navigate(`/device?d=${encodeURIComponent(d.id)}&tab=calls`),
     settings: () => navigate("/settings#classifier"),
     radioOn,
+    radioBusy,
   });
   const urgent = issues.filter((i) => i.tone === "bad");
   const later = issues.filter((i) => i.tone !== "bad");
   const waiting = callbacks?.items ?? [];
+  const usable = status.devices.some((d) => inService(d) && d.modem.sim === "READY");
 
   return (
     <div className="space-y-6">
       <header>
-        <Headline status={status} urgent={urgent} waiting={waiting} />
+        <Headline status={status} usable={usable} urgent={urgent} waiting={callbacks?.items} />
         <Setup status={status} />
       </header>
       {/* What cannot wait comes first; the cards follow on the right, or below on a phone. */}
       <div className="grid gap-x-8 gap-y-6 lg:grid-cols-[minmax(0,1fr)_18rem] lg:items-start">
         <div className="min-w-0 space-y-6">
-          <Issues issues={urgent} />
-          <Callbacks items={waiting} titled={urgent.length > 0} />
-          <Issues issues={later} />
-          <Today activity={activity} />
+          <Issues issues={urgent} titled={urgent.length > 1} />
+          <Callbacks items={waiting} titled={urgent.length > 0 || !usable} />
+          <Issues issues={later} titled />
           <Recent />
+          <Today activity={activity} />
         </div>
         <div className="min-w-0 space-y-6">
           <SimCards status={status} />
-          <AssistantNotes />
-          <Categories status={status} />
+          <AssistantNotes waiting={waiting} />
           {pro && <SystemLog />}
         </div>
       </div>
-      {dialog && <SimDialogs deviceId={dialog.device.id} dialog={dialog.kind} onClose={() => setDialog(null)} pinRetries={dialog.device.modem.pinRetries} pukRetries={dialog.device.modem.pukRetries} />}
+      {dialog && <SimDialogs deviceId={dialog.id} dialog={dialog.kind} onClose={() => setDialog(null)} />}
     </div>
   );
 }
 
 // Headline says the one thing its owner came to find out.
-function Headline({ status, urgent, waiting }: { status: Status; urgent: Issue[]; waiting: Callback[] }) {
-  let text: ReactNode = "没有漏掉什么";
-  if (!status.devices.some((d) => d.enabled && d.online && d.connected)) text = "现在收不到短信和电话";
+function Headline({ status, usable, urgent, waiting }: { status: Status; usable: boolean; urgent: Issue[]; waiting: Callback[] | undefined }) {
+  const outdated = useOutdated();
+  // Not said before everything is known.
+  let text: ReactNode = waiting && !outdated ? "没有漏掉什么" : "首页";
+  if (urgent.length === 1) text = urgent[0].title;
+  else if (!usable) text = "现在收不到短信和电话";
   else if (urgent.length) text = `${urgent.length} 件事要先处理`;
-  else if (waiting.length) text = `${waiting.length} 个电话等你回`;
+  else if (waiting?.length) text = `${waiting.length} 个电话等你回`;
+  else if (status.missedCalls)
+    text = (
+      <Link to="/calls" className="hover:text-accent">
+        {status.missedCalls} 个电话没看
+        <ChevronRight className="inline size-6 text-subtle" aria-hidden />
+      </Link>
+    );
   else if (status.messages.unread)
     text = (
       <Link to="/messages?unread=1" className="hover:text-accent">
         {status.messages.unread} 条短信没看
+        <ChevronRight className="inline size-6 text-subtle" aria-hidden />
       </Link>
     );
   return <h1 className="text-[28px] leading-tight font-semibold tracking-tight">{text}</h1>;
 }
 
-// Setup says who picks up and where the news goes, each part a link to change it.
+// Setup names what is off or broken, each part a link to change it.
 function Setup({ status }: { status: Status }) {
   const { data: notify } = useNotify();
-  const { data: assistant } = useQuery({ queryKey: ["assistant"], queryFn: () => api.get<AssistantSettings>("/api/settings/assistant") });
-  if (!notify || !assistant) return <p className="mt-1.5 h-5" />;
-  const channels = activeChannels(notify);
-  const parts: { to: string; text: string; warn?: boolean }[] = [
-    !assistant.enabled
-      ? { to: "/settings#assistant", text: "AI 代接关着" }
-      : assistant.problem
-        ? { to: "/settings#assistant", text: "AI 现在接不了电话", warn: true }
-        : { to: "/settings#assistant", text: assistant.ringDelaySec ? `响 ${assistant.ringDelaySec} 秒没人接就由 AI 接` : "来电都由 AI 接" },
-    { to: "/settings#notify", text: channels ? `新消息推送到 ${channels} 个地方` : "新消息不推送" },
-    // Waiting messages have a row of their own below.
-    ...(status.classifier.ready || status.messages.pending > 0 ? [] : [{ to: "/settings#classifier", text: "短信不分类" }]),
-  ];
+  const { data: assistant } = useQuery(assistantQuery);
+  if (!notify || !assistant) return null;
+  const parts: { to: string; text: string; warn?: boolean }[] = [];
+  if (!assistant.enabled) parts.push({ to: "/settings#assistant", text: "AI 代接关着" });
+  else if (assistant.problem) parts.push({ to: "/settings#assistant", text: "AI 现在接不了电话", warn: true });
+  if (activeChannels(notify) === 0) parts.push({ to: "/settings#notify", text: "新消息不推送" });
+  if (!status.classifier.enabled) parts.push({ to: "/settings#classifier", text: "短信不分类" });
+  if (parts.length === 0) return null;
   return (
-    <p className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted">
+    <p className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-sm">
       {parts.map((p) => (
-        <Link key={p.to} to={p.to} className={clsx("hover:text-accent hover:underline", p.warn && "font-medium text-warn")}>
+        <Link key={p.to} to={p.to} className={clsx("hover:underline", p.warn ? "font-medium text-warn" : "text-accent")}>
           {p.text}
         </Link>
       ))}
@@ -153,31 +170,41 @@ function Setup({ status }: { status: Status }) {
   );
 }
 
+const registrationHint: Record<string, string> = {
+  注册被拒绝: "运营商拒绝了这张卡，先查是不是欠费或停机",
+  搜网中: "正在找网络。一直不好就检查天线，或重启模组。",
+};
+
 function findIssues(
   s: Status,
-  h: { sim: (d: DeviceStatus, kind: SimDialog) => void; open: (d: DeviceStatus) => void; line: (d: DeviceStatus) => void; settings: () => void; radioOn: (d: DeviceStatus) => void },
+  h: { sim: (d: DeviceStatus, kind: SimDialog) => void; open: (d: DeviceStatus) => void; line: (d: DeviceStatus) => void; settings: () => void; radioOn: (d: DeviceStatus) => void; radioBusy: string },
 ): Issue[] {
   const out: Issue[] = [];
   const devices = s.devices.filter((d) => d.id && d.enabled);
-  if (s.devices.filter((d) => d.online).length === 0) {
+  const found = devices.some((d) => d.online || restarting(d));
+  if (devices.length ? !found : !s.devices.some((d) => d.online)) {
     out.push({
       key: "none",
       tone: "bad",
       icon: Usb,
-      title: devices.length ? "模组都没连上" : "还没有找到模组",
+      title: devices.length > 1 ? "模组都没找到" : "没找到模组",
       detail: "检查 USB 线和供电，插好后会自动连上",
     });
   }
   const off = s.devices.find((d) => d.id && d.online);
   if (off && devices.length === 0) {
-    out.push({ key: "off", tone: "bad", icon: PhoneOff, title: "SIM 卡都停用了", detail: "启用以后才收短信和电话", action: { label: "去启用", run: () => h.open(off) } });
+    out.push({ key: "off", tone: "bad", icon: PhoneOff, title: "SIM 卡都停用了", detail: "启用以后才收短信，也才能发短信、打电话", action: { label: "去启用", run: () => h.open(off) } });
   }
   const multi = devices.length > 1;
   for (const d of devices) {
-    if (!d.online) continue;
     const who = multi ? `${d.name}：` : "";
+    if (restarting(d)) continue;
+    if (!d.online) {
+      if (found) out.push({ key: d.id + "gone", tone: "bad", icon: Usb, title: `${who}没找到模组`, detail: "检查 USB 线和供电，插好后会自动连上", action: { label: "查看这张卡", run: () => h.open(d) } });
+      continue;
+    }
     if (!d.connected) {
-      out.push({ key: d.id + "conn", tone: "bad", icon: Usb, title: `${who}模组断开了`, detail: d.lastError || "正在重连" });
+      out.push({ key: d.id + "conn", tone: "bad", icon: Usb, title: `${who}模组断开了`, detail: `正在重连${d.lastError && `（${d.lastError}）`}` });
       continue;
     }
     switch (d.modem.sim) {
@@ -199,34 +226,34 @@ function findIssues(
         break;
     }
     if (d.modem.functionality === 4) {
-      out.push({ key: d.id + "air", tone: "bad", icon: PlaneTakeoff, title: `${who}开着飞行模式`, detail: "收不到短信和电话", action: { label: "关闭飞行模式", run: () => h.radioOn(d) } });
-    } else if (d.modem.sim === "READY" && !d.modem.registered) {
-      out.push({ key: d.id + "reg", tone: "bad", icon: SignalHigh, title: `${who}没有信号`, detail: `${d.modem.registration || "状态未知"}。一直不好就检查天线，或重启模组。`, action: { label: "查看设备", run: () => h.open(d) } });
+      out.push({ key: d.id + "air", tone: "bad", icon: PlaneTakeoff, title: `${who}开着飞行模式`, detail: "收不到短信和电话", action: { label: "关闭飞行模式", run: () => h.radioOn(d), loading: h.radioBusy === d.id } });
+    } else if (d.modem.sim === "READY" && !d.modem.registered && d.voice.state !== "switching") {
+      out.push({ key: d.id + "reg", tone: "bad", icon: SignalHigh, title: `${who}无服务`, detail: registrationHint[d.modem.registration] ?? "一直不好就检查天线，或重启模组", action: { label: "查看这张卡", run: () => h.open(d) } });
     }
     // What keeps calls out while the SIM and the network are fine.
     if (d.modem.sim === "READY" && d.modem.registered && d.voice.state === "down") {
       out.push({ key: d.id + "line", tone: "bad", icon: PhoneOff, title: `${who}接不到电话`, detail: `${d.voice.detail}。${d.voice.since ? `${ago(d.voice.since)}开始的。` : ""}`, action: { label: "查看线路", run: () => h.line(d) } });
     } else if (d.voice.state === "ok" && d.voice.using !== d.voice.line) {
-      out.push({ key: d.id + "line", tone: "warn", icon: PhoneOff, title: `${who}电话暂时走模组`, detail: `${d.voice.detail}。`, action: { label: "查看线路", run: () => h.line(d) } });
+      out.push({ key: d.id + "line", tone: "warn", icon: PhoneOff, title: `${who}电话暂时走模组`, detail: d.voice.detail, action: { label: "查看线路", run: () => h.line(d) } });
     }
     const health = d.health;
     if (health.suspended) {
-      out.push({ key: d.id + "suspend", tone: "bad", icon: ShieldAlert, title: `${who}重启了 3 次还没好`, detail: "不再自动重启。检查是不是欠费、天线和供电。", action: { label: "查看设备", run: () => h.open(d) } });
+      out.push({ key: d.id + "suspend", tone: "bad", icon: ShieldAlert, title: `${who}模组重启了 3 次还没好`, detail: "不再自动重启。检查是不是欠费、天线和供电。", action: { label: "查看这张卡", run: () => h.open(d) } });
     } else if (health.pingFailures >= 2) {
-      out.push({ key: d.id + "hang", tone: "bad", icon: HeartPulse, title: `${who}模组可能卡死了`, detail: health.autoRecover ? "再没回应就自动重连，不行会重启" : "自动修复关着，要手动重启模组", action: { label: "查看设备", run: () => h.open(d) } });
+      out.push({ key: d.id + "hang", tone: "bad", icon: HeartPulse, title: `${who}模组没反应`, detail: health.autoRecover ? "再没回应就自动重连，不行会重启" : "自动修复关着，要手动重启模组", action: { label: health.autoRecover ? "查看这张卡" : "去重启", run: () => h.open(d) } });
     } else if (health.level === "bad" && health.selfTest?.state === "failed") {
-      out.push({ key: d.id + "selftest", tone: "bad", icon: FlaskConical, title: `${who}试收发没通过`, detail: health.selfTest.detail, action: { label: "查看设备", run: () => h.open(d) } });
+      out.push({ key: d.id + "selftest", tone: "bad", icon: FlaskConical, title: `${who}短信试发没通过`, detail: health.selfTest.detail, action: { label: "查看这张卡", run: () => h.open(d) } });
     } else if (health.recoveries[0] && Date.now() - new Date(health.recoveries[0].at).getTime() < 3600000) {
       const r = health.recoveries[0];
-      out.push({ key: d.id + "recovered", tone: "warn", icon: RotateCcw, title: `${who}1 小时内自动${r.action}过`, detail: `因为${r.reason}${r.error ? `，没成功：${r.error}` : ""}。经常这样就检查供电和 USB 线。`, action: { label: "查看设备", run: () => h.open(d) } });
+      out.push({ key: d.id + "recovered", tone: "warn", icon: RotateCcw, title: `${who}1 小时内自动修复过`, detail: `${r.action}，因为${r.reason}${r.error ? `，没成功：${r.error}` : ""}。经常这样就检查供电和 USB 线。`, action: { label: "查看这张卡", run: () => h.open(d) } });
     }
     const { storageUsed: used, storageTotal: total } = d.modem;
     if (total > 0 && used / total >= 0.8) {
-      out.push({ key: d.id + "store", tone: "warn", icon: Database, title: `${who}模组里的短信快满了（${used}/${total}）`, detail: "满了就收不到新短信。确认“入库后从模组删除”开着。" });
+      out.push({ key: d.id + "store", tone: "warn", icon: Database, title: `${who}模组里的短信快满了（${used}/${total}）`, detail: "满了就收不到新短信。号码托管的启动参数里有 -delete-after-save=false 就去掉。" });
     }
   }
-  if (!s.classifier.ready && s.messages.pending > 0) {
-    out.push({ key: "nollm", tone: "warn", icon: Shapes, title: `${s.messages.pending} 条短信没分类`, detail: "要先选好用哪家的大模型", action: { label: "去设置", run: h.settings } });
+  if (s.classifier.enabled && !s.classifier.ready && s.messages.pending > 0) {
+    out.push({ key: "nollm", tone: "warn", icon: Shapes, title: `${s.messages.pending} 条短信没分类`, detail: "要先选好用哪家的 AI", action: { label: "去设置", run: h.settings } });
   } else if (s.classifier.enabled && s.classifier.lastError) {
     out.push({ key: "llm", tone: "warn", icon: Shapes, title: "短信分类出错了", detail: s.classifier.lastError, action: { label: "检查设置", run: h.settings } });
   }
@@ -254,20 +281,22 @@ function More({ to, children = "全部" }: { to: string; children?: ReactNode })
   );
 }
 
-function Issues({ issues }: { issues: Issue[] }) {
+// Issues lists what is wrong. A single urgent one has its title in the page's
+// headline, so its row goes untitled.
+function Issues({ issues, titled }: { issues: Issue[]; titled: boolean }) {
   if (issues.length === 0) return null;
   return (
     <Card>
       <ul className="divide-y divide-line">
-        {issues.map((i) => (
+        {issues.map((i, index) => (
           <li key={i.key} className="flex items-center gap-3 px-4 py-3">
-            <i.icon className={clsx("size-5 shrink-0 self-start", toneText[i.tone])} />
+            <i.icon className={clsx("size-5 shrink-0", titled && "self-start", toneText[i.tone])} />
             <div className="min-w-0 flex-1">
-              <p className="text-[15px] font-medium">{i.title}</p>
-              <p className="text-[13px] text-muted">{i.detail}</p>
+              {titled && <p className="text-[15px] font-medium">{i.title}</p>}
+              <p className={titled ? "text-[13px] text-muted" : "text-[15px]"}>{i.detail}</p>
             </div>
             {i.action && (
-              <Button size="sm" variant={i.tone === "bad" ? "primary" : "ghost"} onClick={i.action.run}>
+              <Button size="sm" variant={i.tone !== "bad" ? "ghost" : index === 0 ? "primary" : "secondary"} loading={i.action.loading} onClick={i.action.run}>
                 {i.action.label}
               </Button>
             )}
@@ -281,13 +310,14 @@ function Issues({ issues }: { issues: Issue[] }) {
 // ---------------- Call backs ----------------
 
 // Callbacks lists calls still waiting for a call back, so nothing the
-// assistant took down gets forgotten. Calling back takes a row off the list.
-// Callbacks are the calls to return. The page's headline names them, unless it
-// has something more pressing to say.
+// assistant took down gets forgotten; a call it took opens to the full note.
+// Calling back takes a row off the list. The page's headline names them, unless
+// it has something more pressing to say.
 function Callbacks({ items, titled }: { items: Callback[]; titled: boolean }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const toast = useToast();
+  const [open, setOpen] = useState<number | null>(null);
   if (items.length === 0) return null;
   const done = async (c: Callback) => {
     try {
@@ -300,38 +330,52 @@ function Callbacks({ items, titled }: { items: Callback[]; titled: boolean }) {
   const list = (
     <Card>
       <ul className="divide-y divide-line">
-        {items.map((c) => (
-          <li key={c.id} className="flex items-center gap-3 px-4 py-3">
-            {c.avatar && <PeerAvatar src={c.avatar} className="self-start" />}
-            <div className="min-w-0 flex-1">
-              <p className="flex items-baseline gap-2">
-                <span className="truncate text-[15px] font-semibold tabular-nums">{c.name || c.number}</span>
+        {items.map((c) => {
+          const ai = c.handledBy === "assistant";
+          const expanded = open === c.id;
+          const text = (
+            <span className="min-w-0 flex-1">
+              <span className="flex items-baseline gap-2">
+                <span className="truncate text-[15px] font-semibold tabular-nums">{c.name || phoneNumber(c.number)}</span>
                 {c.urgency === "高" && <Badge tone="bad">急</Badge>}
+                {spamCall.test(c.summary?.category ?? "") && <Badge>{c.summary!.category}</Badge>}
                 <span className="shrink-0 text-xs text-subtle tabular-nums">{shortTime(c.startedAt)}</span>
                 <CardName id={c.deviceId} short className="self-center" />
-              </p>
-              <p className="line-clamp-2 text-sm">{c.reason}</p>
-              {callBackText(c.callback) && <p className="truncate text-[13px] text-muted">{callBackText(c.callback)}</p>}
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
-              <IconButton icon={Check} label="不用回了" onClick={() => done(c)} />
-              <IconButton icon={MessageSquare} label="发短信" onClick={() => navigate(`/messages?d=${encodeURIComponent(c.deviceId)}&peer=${encodeURIComponent(c.peer)}`)} />
-              <button
-                type="button"
-                aria-label={`回拨 ${c.name || c.number}`}
-                title="回拨"
-                onClick={() => navigate(`/calls?to=${encodeURIComponent(c.number)}&d=${encodeURIComponent(c.deviceId)}`)}
-                className="ml-1 flex size-10 items-center justify-center rounded-full bg-ok-fill text-white transition hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-              >
-                <Phone className="size-[18px]" fill="currentColor" strokeWidth={0} />
-              </button>
-            </div>
-          </li>
-        ))}
+              </span>
+              <span className="line-clamp-2 text-sm">{!ai && c.status === "rejected" ? "已拒接" : c.reason}</span>
+              {!expanded && callBackText(c.callback) && <span className="block truncate text-[13px] text-muted">{callBackText(c.callback)}</span>}
+            </span>
+          );
+          return (
+            <li key={c.id} className="px-4 py-3">
+              <div className="flex items-center gap-3">
+                {c.avatar && <PeerAvatar src={c.avatar} className="self-start" />}
+                {ai ? (
+                  <button type="button" aria-expanded={expanded} onClick={() => setOpen(expanded ? null : c.id)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                    {text}
+                    <ChevronDown className={clsx("size-4 shrink-0 text-subtle transition", expanded && "rotate-180")} />
+                  </button>
+                ) : (
+                  text
+                )}
+                <div className="flex shrink-0 items-center gap-1">
+                  <IconButton icon={Phone} label={`回拨 ${c.name || c.number}`} accent onClick={() => navigate(`/calls?to=${encodeURIComponent(c.number)}&d=${encodeURIComponent(c.deviceId)}`)} />
+                  <MoreMenu
+                    items={[
+                      { icon: MessageSquare, label: "发短信", run: () => navigate(`/messages?d=${encodeURIComponent(c.deviceId)}&peer=${encodeURIComponent(c.peer)}`) },
+                      { icon: Check, label: "不用回了", run: () => done(c) },
+                    ]}
+                  />
+                </div>
+              </div>
+              {expanded && <AssistantNote name={c.name} summary={c.summary} transcript={c.transcript} endedAt={c.endedAt} recording={c.hasRecording ? c.id : undefined} brief={false} className="pt-1" />}
+            </li>
+          );
+        })}
       </ul>
     </Card>
   );
-  return titled ? <Section title="等你回的电话">{list}</Section> : list;
+  return titled ? <Section title="待回电">{list}</Section> : list;
 }
 
 // ---------------- Today ----------------
@@ -376,7 +420,7 @@ function Today({ activity }: { activity?: Activity }) {
             empty="还没有短信"
             parts={[
               { label: "验证码", value: t.codes, className: "bg-accent-fill/50" },
-              { label: "其他", value: Math.max(0, t.sms - t.codes - t.spam), className: "bg-accent-fill" },
+              { label: "其他", value: Math.max(0, t.sms - t.codes - t.spam), className: "bg-accent-fill", rest: true },
               { label: muted ? "营销骚扰，没推送" : "营销骚扰", value: t.spam, className: "bg-subtle", onClick: () => navigate(`/messages?category=${encodeURIComponent(spamCategories.join(","))}&since=today`) },
             ]}
           />
@@ -397,8 +441,11 @@ function Timeline({ activity }: { activity: Activity }) {
   const step = peak <= 4 ? 2 : peak <= 10 ? 5 : peak <= 20 ? 10 : Math.ceil(peak / 20) * 10;
   const max = Math.max(step * 2, Math.ceil(peak / step) * step);
   const sum = data.reduce((acc, b) => ({ sms: acc.sms + b.sms, calls: acc.calls + b.calls }), { sms: 0, calls: 0 });
+  const quiet = sum.calls + sum.sms === 0;
   const at = hover !== null ? data[hover] : undefined;
-  const shown = at ?? sum;
+  // The last 24 hours are not the day counted above: a total here would only
+  // look like another answer to the same question.
+  const shown = at ?? (hourly ? undefined : sum);
   const bar = "w-1/2 max-w-2.5 rounded-t-[3px]";
   return (
     <div className="border-t border-line px-5 pt-3 pb-3">
@@ -412,64 +459,71 @@ function Timeline({ activity }: { activity: Activity }) {
             setHover(null);
           }}
           options={[
-            { value: "hours", label: "24 小时" },
-            { value: "days", label: "7 天" },
+            { value: "hours", label: "最近 24 小时" },
+            { value: "days", label: "最近 7 天" },
           ]}
         />
-        <span className="ml-auto tabular-nums">{at && (hourly ? `${bucketLabel(at, true)} 起一小时` : bucketLabel(at, false))}</span>
-        <span className="flex items-center gap-1.5">
-          <span className="size-2 rounded-[2px] bg-ok-fill" />
-          来电 <b className="font-medium text-fg tabular-nums">{shown.calls}</b>
-        </span>
-        <span className="flex items-center gap-1.5">
-          <span className="size-2 rounded-[2px] bg-accent-fill" />
-          短信 <b className="font-medium text-fg tabular-nums">{shown.sms}</b>
-        </span>
+        {/* A row of its own on a phone, so naming a bar does not push the chart down. */}
+        {!quiet && (
+          <div className="flex items-center gap-x-4 max-sm:w-full sm:ml-auto">
+            <span className="tabular-nums max-sm:order-last max-sm:ml-auto">{at && (hourly ? `${bucketLabel(at, true)} 起一小时` : bucketLabel(at, false))}</span>
+            <span className="flex items-center gap-1.5">
+              <span className="size-2 rounded-[2px] bg-ok-fill" />
+              来电 {shown && <b className="font-medium text-fg tabular-nums">{shown.calls}</b>}
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="size-2 rounded-[2px] bg-accent-fill" />
+              短信 {shown && <b className="font-medium text-fg tabular-nums">{shown.sms}</b>}
+            </span>
+          </div>
+        )}
       </div>
-      <div onMouseLeave={() => setHover(null)} className="pl-6">
-        <div className="relative flex h-32 items-end gap-[2px]">
-          <div className="pointer-events-none absolute inset-0">
-            {[max, max / 2, 0].map((v) => (
-              <div key={v} className="absolute inset-x-0 border-t border-line" style={{ top: `${(1 - v / max) * 100}%` }}>
-                <span className="absolute -top-2 -left-6 w-4 text-right text-[11px] text-subtle tabular-nums">{v}</span>
+      {quiet ? (
+        <p className="pb-1 text-[13px] text-subtle">这段时间没有来电和短信</p>
+      ) : (
+        <div onMouseLeave={() => setHover(null)} className="pl-6">
+          <div className="relative flex h-32 items-end gap-[2px]">
+            <div className="pointer-events-none absolute inset-0">
+              {[max, max / 2, 0].map((v) => (
+                <div key={v} className="absolute inset-x-0 border-t border-line" style={{ top: `${(1 - v / max) * 100}%` }}>
+                  <span className="absolute -top-2 -left-6 w-4 text-right text-[11px] text-subtle tabular-nums">{v}</span>
+                </div>
+              ))}
+            </div>
+            {data.map((b, i) => (
+              <div
+                key={b.start}
+                role="img"
+                aria-label={`${bucketLabel(b, hourly)}：来电 ${b.calls}，短信 ${b.sms}`}
+                onMouseEnter={() => setHover(i)}
+                onClick={() => setHover(i)}
+                className={clsx("relative flex h-full min-w-0 flex-1 items-end justify-center gap-[2px]", hover === i && "bg-line")}
+              >
+                <div className={clsx(bar, "bg-ok-fill")} style={{ height: `${(b.calls / max) * 100}%`, minHeight: b.calls ? 3 : 0 }} />
+                <div className={clsx(bar, "bg-accent-fill")} style={{ height: `${(b.sms / max) * 100}%`, minHeight: b.sms ? 3 : 0 }} />
               </div>
             ))}
           </div>
-          {data.map((b, i) => (
-            <div
-              key={b.start}
-              role="img"
-              aria-label={`${bucketLabel(b, hourly)}：来电 ${b.calls}，短信 ${b.sms}`}
-              onMouseEnter={() => setHover(i)}
-              onClick={() => setHover(i)}
-              className={clsx("relative flex h-full min-w-0 flex-1 items-end justify-center gap-[2px]", hover === i && "bg-line")}
-            >
-              <div className={clsx(bar, "bg-ok-fill")} style={{ height: `${(b.calls / max) * 100}%`, minHeight: b.calls ? 3 : 0 }} />
-              <div className={clsx(bar, "bg-accent-fill")} style={{ height: `${(b.sms / max) * 100}%`, minHeight: b.sms ? 3 : 0 }} />
-            </div>
-          ))}
+          <div className="mt-1.5 flex gap-[2px] text-[11px] text-subtle tabular-nums">
+            {data.map((b, i) => (
+              <span key={b.start} className="flex min-w-0 flex-1 justify-center">
+                <span className="whitespace-nowrap">{i === data.length - 1 ? (hourly ? "现在" : "今天") : !hourly || (i % 6 === 0 && i < data.length - 3) ? bucketLabel(b, hourly) : ""}</span>
+              </span>
+            ))}
+          </div>
         </div>
-        <div className="mt-1.5 flex gap-[2px] text-[11px] text-subtle tabular-nums">
-          {data.map((b, i) => (
-            <span key={b.start} className="flex min-w-0 flex-1 justify-center">
-              <span className="whitespace-nowrap">{i === data.length - 1 ? (hourly ? "现在" : "今天") : !hourly || (i % 6 === 0 && i < data.length - 3) ? bucketLabel(b, hourly) : ""}</span>
-            </span>
-          ))}
-        </div>
-      </div>
+      )}
     </div>
   );
 }
 
 // ---------------- SIM cards ----------------
 
-// signalAdvice explains a weak signal in plain words, or returns "".
+// signalAdvice says what a bad signal leads to and what helps, or returns "".
 function signalAdvice(bars: number, sinr: number | null): string {
-  const noisy = sinr !== null && sinr < 0;
-  if (bars >= 3 && !noisy) return "";
-  if (bars <= 1) return "信号很弱，来电和短信可能收不到。建议把天线移到窗边、远离金属和其他电器。";
-  if (noisy) return "信号一般，干扰较大（SINR 低于 0），通话可能断续。可以调整天线方向或换个位置。";
-  return "信号一般，可以调整天线位置让信号更稳定。";
+  if (bars <= 1) return "信号很弱，可能漏掉来电和短信。把天线挪到窗边试试。";
+  if (sinr !== null && sinr < 0) return "信号受干扰，通话可能断断续续。把天线换个位置试试。";
+  return "";
 }
 
 function SimCards({ status }: { status: Status }) {
@@ -488,8 +542,9 @@ function SimCard({ d, line, onClick }: { d: DeviceStatus; line?: string; onClick
   const { pro } = usePrefs();
   const sig = signal(d.modem);
   const live = d.online && d.connected;
+  const service = inService(d);
   const cell = d.modem.cell;
-  const weak = live ? signalAdvice(sig.bars, cell?.valid ? cell.sinr : null) : "";
+  const weak = service ? signalAdvice(sig.bars, cell?.valid ? cell.sinr : null) : "";
   const number = phoneNumber(d.identity.number);
   return (
     <button type="button" onClick={onClick} className={clsx("sim block w-full px-4 pt-3.5 pb-3 text-left outline-none [--cut:1.625rem] [--edge:1.5px] hover:bg-panel-2 focus-visible:bg-panel-2", line, !d.enabled && "opacity-60")}>
@@ -499,15 +554,18 @@ function SimCard({ d, line, onClick }: { d: DeviceStatus; line?: string; onClick
         <HealthText d={d} />
       </div>
       {number && <p className="mt-3 text-xl font-medium tracking-tight tabular-nums">{number}</p>}
-      <p className={clsx("flex items-center gap-2 text-[13px] text-muted", number ? "mt-1" : "mt-3")}>
-        <span className="truncate">{live ? operatorName(d.modem.operator) || "没有注册到网络" : d.lastSeen ? `最后在线 ${ago(d.lastSeen)}` : d.endpoint}</span>
-        {live && (
-          <>
-            <span className="ml-auto">{generation(d.modem.accessTech)}</span>
-            <SignalBars bars={sig.bars} tone={sig.tone} label={`信号${sig.label}`} className="h-3" />
-          </>
-        )}
-      </p>
+      {/* Without service the word next to the name says why. */}
+      {(service || !live) && (
+        <p className={clsx("flex items-center gap-2 text-[13px] text-muted", number ? "mt-1" : "mt-3")}>
+          <span className="truncate">{service ? operatorName(d.modem.operator) : d.lastSeen ? `最后在线 ${ago(d.lastSeen)}` : d.endpoint}</span>
+          {service && (
+            <>
+              <span className="ml-auto">{generation(d.modem.accessTech)}</span>
+              <SignalBars bars={sig.bars} tone={sig.tone} label={`信号${sig.label}`} className="h-3" />
+            </>
+          )}
+        </p>
+      )}
       {weak && <p className="mt-2 text-xs leading-relaxed text-warn">{weak}</p>}
       {pro && live && (
         <p className="mt-2 flex flex-wrap gap-x-3 border-t border-line pt-2 text-xs text-muted tabular-nums">
@@ -523,40 +581,11 @@ function SimCard({ d, line, onClick }: { d: DeviceStatus; line?: string; onClick
   );
 }
 
-// ---------------- Categories ----------------
-
-function Categories({ status }: { status: Status }) {
-  const entries = Object.entries(status.messages.categories)
-    .filter(([, n]) => n > 0)
-    .sort((a, b) => b[1] - a[1]);
-  if (entries.length < 2) return null;
-  const most = entries[0][1];
-  return (
-    <Section title="短信分类">
-      <ul className="space-y-1">
-        {entries.slice(0, 8).map(([name, n]) => (
-          <li key={name}>
-            <Link to={`/messages?category=${encodeURIComponent(name)}`} className="group grid grid-cols-[4.5rem_minmax(0,1fr)_2.5rem] items-center gap-2 py-0.5 text-[13px]">
-              <span className="truncate text-muted group-hover:text-accent">{name}</span>
-              <span className="h-2 rounded-r-[3px] bg-accent-fill" style={{ width: `${Math.max(2, (n / most) * 100)}%` }} />
-              <span className="text-right tabular-nums">{n}</span>
-            </Link>
-          </li>
-        ))}
-      </ul>
-    </Section>
-  );
-}
-
 // ---------------- System log ----------------
-
-// routine are log lines left to the 日志 page: reconnects, and notes already
-// shown as calls.
-const routine = /^【[^】]+】(已连接模组|AI 语音：|AI 助手通话小结)/;
 
 function SystemLog() {
   const { data } = useQuery({ queryKey: ["events", "feed"], queryFn: () => api.get<LogEvent[]>("/api/events?limit=40") });
-  const shown = (data ?? []).filter((e) => e.level !== "info" || !routine.test(e.text)).slice(0, 6);
+  const shown = (data ?? []).filter((e) => e.level !== "info" || !(routine.test(e.text) || technical.test(e.text))).slice(0, 6);
   if (shown.length === 0) return null;
   return (
     <Section title="系统日志" action={<More to="/logs" />}>
@@ -584,17 +613,17 @@ function Recent() {
           {data.items.map((c) => (
             <li key={c.deviceId + c.peer} className="group">
               <Link to={`/messages?d=${encodeURIComponent(c.deviceId)}&peer=${encodeURIComponent(c.peer)}`} className="flex min-w-0 items-center gap-3 pl-4 hover:bg-panel-2">
-                <SenderAvatar message={{ ...c.last, category: c.last.direction === "out" ? "个人消息" : c.last.category, avatar: c.avatar }} />
+                <SenderAvatar c={c} />
                 <div className="min-w-0 flex-1 border-line py-2.5 pr-4 group-not-last:border-b">
                   <div className="flex items-center gap-2">
-                    <span className={clsx("truncate text-[15px]", c.unread ? "font-semibold" : "font-medium")}>{c.name || (c.last.direction === "in" ? c.last.sender || c.peer : c.peer)}</span>
+                    <span className={clsx("truncate text-[15px]", c.unread ? "font-semibold" : "font-medium")}>{displayPeer(c)}</span>
                     {c.last.direction === "in" && <CategoryMark name={c.last.category} />}
                     <CardName id={c.deviceId} className="ml-auto" />
                     <span className="shrink-0 text-xs text-subtle tabular-nums">{shortTime(c.lastAt)}</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <p className="min-w-0 flex-1 truncate text-sm text-muted">
-                      {c.last.direction === "out" && "我："}
+                      {c.last.direction === "out" && "你："}
                       {preview(c.last)}
                     </p>
                     {c.unread > 0 && <Count n={c.unread} />}
@@ -612,39 +641,37 @@ function Recent() {
 // ---------------- AI notes ----------------
 
 // AssistantNotes lists the calls the AI assistant took lately, one line each;
-// a row opens to the full note.
-function AssistantNotes() {
+// a row opens to the full note. Callbacks already has those waiting for a call
+// back.
+function AssistantNotes({ waiting }: { waiting: Callback[] }) {
   const [open, setOpen] = useState<number | null>(null);
   const { data } = useQuery({ queryKey: ["calls", "dashboard"], queryFn: () => api.get<Page<CallRecord>>("/api/calls?page=1&pageSize=30") });
-  // Only notes from the last three days; older ones live on the 电话 page.
+  // Only notes from the last three days; older ones live on the 通话 page.
   const since = Date.now() - 3 * 86400_000;
-  const notes = (data?.items ?? []).filter((c) => c.handledBy === "assistant" && new Date(c.startedAt).getTime() > since).slice(0, 5);
+  const notes = (data?.items ?? []).filter((c) => c.handledBy === "assistant" && new Date(c.startedAt).getTime() > since && !waiting.some((w) => w.id === c.id)).slice(0, 5);
   if (notes.length === 0) return null;
   return (
     <Section title="AI 接的电话" action={<More to="/calls?kind=assistant" />}>
       <ul className="divide-y divide-line border-y border-line">
         {notes.map((c) => {
           const s = c.summary;
-          const expanded = open === c.id;
+          const more = !!c.transcript?.length || c.hasRecording || !!s?.error || !!callBackText(s?.callback) || (!!s?.caller && s.caller !== "未说明" && s.caller !== c.name);
+          const expanded = more && open === c.id;
           return (
             <li key={c.id}>
-              <button type="button" aria-expanded={expanded} onClick={() => setOpen(expanded ? null : c.id)} className="group flex w-full items-start gap-2 py-2.5 text-left">
+              <button type="button" disabled={!more} aria-expanded={more ? expanded : undefined} onClick={() => setOpen(expanded ? null : c.id)} className="group flex w-full items-start gap-2 py-2.5 text-left">
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-2">
-                    <span className="truncate text-sm font-medium tabular-nums group-hover:text-accent">{c.name || c.number || "未知号码"}</span>
+                    <span className={clsx("truncate text-sm font-medium tabular-nums", more && "group-hover:text-accent")}>{c.name || phoneNumber(c.number) || "未知号码"}</span>
                     {s?.urgency === "高" && <Badge tone="bad">急</Badge>}
+                    {spamCall.test(s?.category ?? "") && <Badge>{s!.category}</Badge>}
                     <span className="shrink-0 text-xs text-subtle tabular-nums">{shortTime(c.startedAt)}</span>
                   </span>
-                  <span className="line-clamp-2 text-[13px] text-muted">{s?.brief || s?.purpose || (c.endedAt ? "正在生成小结…" : "通话进行中")}</span>
+                  <span className="line-clamp-2 text-[13px] text-muted">{s?.brief || s?.purpose || noteState(c.endedAt)}</span>
                 </span>
-                <ChevronDown className={clsx("mt-1 size-4 shrink-0 text-subtle transition", expanded && "rotate-180")} />
+                {more && <ChevronDown className={clsx("mt-1 size-4 shrink-0 text-subtle transition", expanded && "rotate-180")} />}
               </button>
-              {expanded && (
-                <div className="pb-3">
-                  <AssistantNote summary={c.summary} transcript={c.transcript} pending={!c.summary && !!c.endedAt} brief={false} />
-                  {c.hasRecording && <Recording id={c.id} />}
-                </div>
-              )}
+              {expanded && <AssistantNote name={c.name} summary={c.summary} transcript={c.transcript} endedAt={c.endedAt} recording={c.hasRecording ? c.id : undefined} brief={false} className="pb-3" />}
             </li>
           );
         })}

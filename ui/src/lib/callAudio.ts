@@ -8,6 +8,18 @@ import { ArrivalMeter, type Level } from "./callQuality.ts";
 
 export type AudioPhase = "idle" | "connecting" | "live" | "error";
 
+// Why the microphone is not open. gone: the one that was chosen is not there.
+export type MicProblem = "asking" | "denied" | "missing" | "gone" | "insecure" | "other";
+
+export const micTrouble: Record<MicProblem, string> = {
+  asking: "浏览器在问能不能用麦克风，点“允许”",
+  denied: "浏览器没允许用麦克风，在地址栏旁边打开",
+  missing: "没找到麦克风",
+  gone: "上次选的麦克风不在了",
+  insecure: "这个网址用不了麦克风，要用 https:// 开头的地址",
+  other: "麦克风打不开",
+};
+
 export interface AudioSnapshot {
   phase: AudioPhase;
   deviceId: string;
@@ -16,7 +28,8 @@ export interface AudioSnapshot {
   muted: boolean;
   queueBlocked: boolean;
   micOk: boolean; // false: listening only
-  error: string;
+  micProblem: MicProblem | ""; // why not, where a microphone is wanted
+  error: string; // of phase "error"
   level: number; // 0..1 microphone level, for the meter
   rx: number; // frames received from the call, to tell silence from no audio
   // micSilent is set when the microphone delivered only silence for a few
@@ -63,7 +76,7 @@ window.addEventListener("pageshow", (e) => {
 // independent of the temporary queue gate until this generation ends.
 const mutes = new Map<string, { muted: boolean; queueBlocked: boolean }>();
 const openMic = { muted: false, queueBlocked: false };
-let state: AudioSnapshot = { phase: "idle", deviceId: "", generation: "", operation: "", ...openMic, micOk: false, error: "", level: 0, rx: 0, micSilent: false, micInfo: "", had: page.had };
+let state: AudioSnapshot = { phase: "idle", deviceId: "", generation: "", operation: "", ...openMic, micOk: false, micProblem: "", error: "", level: 0, rx: 0, micSilent: false, micInfo: "", had: page.had };
 let rx = 0;
 // Before the answer and between two attempts of a redial there are gaps which
 // are nobody's fault, so only the sound of a call that is up counts.
@@ -165,17 +178,18 @@ function setRate(now: number) {
   recorder?.port.postMessage(rate);
 }
 
-function micError(e: unknown): string {
-  if (!window.isSecureContext) return "浏览器只允许在 HTTPS 或 localhost 下使用麦克风，当前只能听不能说";
+export function micFailure(e: unknown): MicProblem {
+  if (!window.isSecureContext) return "insecure";
   const name = (e as DOMException)?.name;
-  if (name === "NotAllowedError") return "麦克风权限被拒绝，当前只能听不能说（可在浏览器地址栏旁重新授权）";
-  if (name === "NotFoundError") return "没有找到麦克风，当前只能听不能说";
-  return "无法打开麦克风，当前只能听不能说";
+  if (name === "NotAllowedError") return "denied";
+  if (name === "NotFoundError") return "missing";
+  if (name === "OverconstrainedError") return "gone";
+  return "other";
 }
 
 const inputKey = "haobot.mic";
 
-// The microphone chosen on the 电话 page; "" means the system default.
+// The microphone chosen in a MicPicker; "" means the system default.
 export function preferredInput(): string {
   try {
     return localStorage.getItem(inputKey) ?? "";
@@ -200,39 +214,55 @@ export function micConstraints(): MediaTrackConstraints {
 // Below this peak level (about -54 dBFS) a microphone is delivering silence.
 const silentPeak = 0.002;
 
+let micTurn = 0; // counts the openings of the microphone; only the last one goes on
+
+function dropMic() {
+  if (recorder) recorder.port.onmessage = null;
+  mic?.getTracks().forEach((t) => t.stop());
+  captureCtx?.close().catch(() => {});
+  mic = null;
+  captureCtx = null;
+  micSource = null;
+  recorder = null;
+}
+
 async function attachMic(socket: WebSocket) {
+  const turn = ++micTurn;
+  const wanted = () => ws === socket && turn === micTurn;
+  set({ micOk: false, micProblem: "asking", level: 0, micSilent: false, micInfo: "" });
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
-    if (ws !== socket || !ctx) {
+    if (!wanted() || !ctx) {
       stream.getTracks().forEach((t) => t.stop()); // the call ended meanwhile
       return;
     }
     mic = stream;
     const track = stream.getAudioTracks()[0];
     const micRate = track?.getSettings().sampleRate;
+    let capture: AudioContext;
     try {
-      captureCtx = micRate ? new AudioContext({ sampleRate: micRate }) : new AudioContext();
+      capture = micRate ? new AudioContext({ sampleRate: micRate }) : new AudioContext();
     } catch {
-      captureCtx = new AudioContext(); // the browser refused that rate
+      capture = new AudioContext(); // the browser refused that rate
     }
-    await captureCtx.audioWorklet.addModule("/pcm-worklet.js");
-    if (ws !== socket) return;
-    recorder = new AudioWorkletNode(captureCtx, "pcm-recorder");
+    captureCtx = capture;
+    await capture.audioWorklet.addModule("/pcm-worklet.js");
+    if (!wanted()) return;
+    recorder = new AudioWorkletNode(capture, "pcm-recorder");
     recorder.port.postMessage(rate);
-    micSource = captureCtx.createMediaStreamSource(stream);
+    micSource = capture.createMediaStreamSource(stream);
     micSource.connect(recorder);
     // The recorder must be pulled by the graph; route it to a muted sink.
-    const sink = captureCtx.createGain();
+    const sink = capture.createGain();
     sink.gain.value = 0;
-    recorder.connect(sink).connect(captureCtx.destination);
-    await captureCtx.resume();
-    if (ws !== socket) return;
-    set({ micInfo: `${track?.label || "麦克风"} · ${micRate ?? "?"} Hz → ${captureCtx.sampleRate} Hz` });
+    recorder.connect(sink).connect(capture.destination);
+    await capture.resume();
+    if (!wanted()) return;
     let peak = 0;
     let frames = 0;
     let quietFrames = 0;
     recorder.port.onmessage = (e) => {
-      if (ws !== socket) return;
+      if (!wanted()) return;
       if (state.muted || state.queueBlocked) {
         quietFrames = peak = 0;
         return;
@@ -251,9 +281,11 @@ async function attachMic(socket: WebSocket) {
       if (opus) speakOpus(socket, pcm);
       else socket.send(e.data);
     };
-    set({ micOk: true, error: "" });
+    set({ micOk: true, micProblem: "", micInfo: `${track?.label || "麦克风"} · ${micRate ?? "?"} Hz → ${capture.sampleRate} Hz` });
   } catch (e) {
-    if (ws === socket) set({ micOk: false, error: micError(e) });
+    if (!wanted()) return;
+    dropMic();
+    set({ micProblem: micFailure(e) });
   }
 }
 
@@ -300,7 +332,7 @@ export const callAudio = {
   async start(deviceId: string, generation = "", listening = false, operation = "") {
     if (state.phase !== "idle" && state.phase !== "error" && state.deviceId === deviceId && state.generation === generation) return;
     callAudio.stop();
-    set({ phase: "connecting", deviceId, generation, operation, error: "", ...(mutes.get(generation) ?? openMic), micOk: false, rx: 0, micSilent: false, micInfo: "" });
+    set({ phase: "connecting", deviceId, generation, operation, error: "", ...(mutes.get(generation) ?? openMic), micOk: false, micProblem: "", rx: 0, micSilent: false, micInfo: "" });
     let starting: AudioContext | null = null;
     try {
       ctx = starting = spare ?? new AudioContext({ latencyHint: "interactive" });
@@ -340,7 +372,7 @@ export const callAudio = {
         if (++rx === 1 || rx % 25 === 0) set({ rx });
       };
       socket.onclose = () => {
-        if (ws === socket && (state.phase === "live" || state.phase === "connecting")) set({ phase: "error", error: "通话音频连接已断开" });
+        if (ws === socket && (state.phase === "live" || state.phase === "connecting")) set({ phase: "error", error: "声音断了" });
       };
       // The speaker works as soon as the socket is open; the microphone
       // joins when the permission prompt is answered, so an unanswered
@@ -348,14 +380,14 @@ export const callAudio = {
       socket.onopen = () => {
         // Only now is it known that the call is this page's: the gateway
         // refuses the sound of another one's.
-        if (ws === socket) set({ phase: "live", error: state.micOk ? "" : "正在请求麦克风权限…", ...(listening ? {} : { had: withHad(state.generation) }) });
+        if (ws === socket) set({ phase: "live", ...(listening ? {} : { had: withHad(state.generation) }) });
       };
       if (!listening) void attachMic(socket);
       await ctx.resume();
     } catch (e) {
       if (ctx !== starting) return;
       callAudio.stop();
-      set({ phase: "error", deviceId, generation, operation, error: `无法启动通话音频：${(e as Error).message}` });
+      set({ phase: "error", deviceId, generation, operation, error: `声音没打开：${(e as Error).message}` });
     }
   },
 
@@ -363,6 +395,15 @@ export const callAudio = {
   takeMicrophone() {
     if (state.phase === "error") void callAudio.start(state.deviceId, state.generation);
     else if (ws && !mic) void attachMic(ws);
+  },
+
+  // restartMicrophone opens the microphone anew on the call that is up: the one
+  // just chosen, or after the browser was told to allow it. The call's own
+  // sound goes on, and so do the mute and the queue's gate.
+  restartMicrophone() {
+    if (!ws || state.phase !== "live") return;
+    dropMic();
+    void attachMic(ws);
   },
 
   stopRedial(operation?: string, generation?: string) {
@@ -380,18 +421,13 @@ export const callAudio = {
       ws.close();
     }
     for (const c of [decoder, encoder]) if (c && c.state !== "closed") c.close();
-    mic?.getTracks().forEach((t) => t.stop());
+    dropMic();
     ctx?.close().catch(() => {});
-    captureCtx?.close().catch(() => {});
     ws = null;
     decoder = null;
     encoder = null;
-    mic = null;
     ctx = null;
-    captureCtx = null;
-    micSource = null;
     player = null;
-    recorder = null;
     if (state.phase !== "idle") set({ phase: "idle", generation: "", operation: "", level: 0, error: "" });
   },
 

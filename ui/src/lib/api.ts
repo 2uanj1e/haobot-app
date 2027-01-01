@@ -23,18 +23,28 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
   try {
     resp = await fetch(path, init);
   } catch {
-    throw new ApiError(0, "无法连接到号小助服务，请检查服务是否在运行");
+    throw new ApiError(0, "连不上号码托管，请检查网络，或看看它有没有在运行", "unreachable");
   }
   const text = await resp.text();
-  const data = text ? JSON.parse(text) : {};
+  let data = null;
+  let readable = true;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    readable = false; // a proxy's error page, not an answer from the gateway
+  }
   if (!resp.ok) {
     if (resp.status === 401 && path !== "/api/login") {
       window.dispatchEvent(new Event("haobot:unauthorized"));
     }
-    throw new ApiError(resp.status, data.error ?? `请求失败（${resp.status}）`, data.code);
+    if (!readable) throw new ApiError(resp.status, `连不上号码托管（${resp.status}）`, "unreachable");
+    throw new ApiError(resp.status, data?.error ?? failed(resp.status), data?.code);
   }
+  if (!readable) throw new ApiError(resp.status, failed(resp.status));
   return data as T;
 }
+
+const failed = (status: number) => `没成功，等一会儿再试（${status}）`;
 
 export const api = {
   get: <T>(path: string) => request<T>("GET", path),
@@ -241,7 +251,7 @@ export interface CallRecord extends Named, CallSound {
   endedAt: string | null;
   durationSec: number;
   seen: boolean;
-  handledBy: "" | "assistant";
+  handledBy: "" | "assistant" | "rule";
   hasRecording: boolean;
   summary: CallSummary | null;
   transcript: TranscriptLine[] | null;

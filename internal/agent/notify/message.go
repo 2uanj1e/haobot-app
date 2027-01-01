@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/f0rmatting/haobot/internal/agent/classify"
@@ -48,7 +50,7 @@ type Note struct {
 	Quiet bool
 	// Urgent reports whether the assistant rated the call's urgency high.
 	Urgent   bool
-	Icon     string
+	Icon     string // a warning sign when calls cannot come in, else empty
 	Title    string
 	Tags     []string // shown after the title: category, device
 	Meta     []Span   // sender or caller, time
@@ -64,6 +66,8 @@ type Note struct {
 	// and the call record.
 	CardID, CardName, Peer, Who string
 	CallID                      int64
+
+	botKeyword string // what ends a group-bot message, if not BotKeyword
 }
 
 // heading is the plain title line used where a separate title is needed.
@@ -90,10 +94,10 @@ func who(num, name string) []Span {
 // ""); a verification code is set apart so it can be copied with one tap,
 // or hidden when maskCodes is set.
 func MessageNote(m store.Message, name, device string, maskCodes bool) Note {
-	n := Note{Event: EventSMS, Icon: "💬", Title: "短信", Color: "blue",
+	n := Note{Event: EventSMS, Title: "短信", Color: "blue",
 		CardID: m.DeviceID, CardName: device, Peer: m.Peer, Who: cmp.Or(name, number(m.Sender))}
 	if m.Kind == store.KindMMS {
-		n.Icon, n.Title = "🖼", "彩信通知"
+		n.Title = "彩信"
 	}
 	if m.Category != "" {
 		n.Tags = append(n.Tags, m.Category)
@@ -112,7 +116,7 @@ func MessageNote(m store.Message, name, device string, maskCodes bool) Note {
 	}
 	n.Body = body
 	if !m.Complete {
-		n.Footnote = "（短信不完整，部分分段没有收到）"
+		n.Footnote = "（这条短信没收全）"
 	}
 	if code != "" && !maskCodes {
 		n.Code = code
@@ -142,33 +146,67 @@ func CallNote(e service.CallEvent, name string) Note {
 	n := callNote(e, name)
 	switch e.Kind {
 	case service.CallEventRinging:
-		n.Event, n.Ref, n.Quiet, n.Icon, n.Title, n.Tags, n.Color = EventRinging, ref, e.Quiet, "📞", "来电", tags, "orange"
-		n.Meta = append(who(r.Number, name), Span{Text: " 正在呼入" + at})
+		n.Event, n.Ref, n.Quiet, n.Title, n.Tags, n.Color = EventRinging, ref, e.Quiet, "来电", tags, "orange"
+		n.Meta = append(who(r.Number, name), Span{Text: " 正在打来" + at})
 		return n
 	case service.CallEventMissed:
-		n.Event, n.Ref, n.Quiet, n.Icon, n.Title, n.Tags, n.Color = EventMissed, ref, e.Quiet, "📵", "未接来电", tags, "red"
+		n.Event, n.Ref, n.Quiet, n.Title, n.Tags, n.Color = EventMissed, ref, e.Quiet, "未接来电", tags, "red"
 		n.Meta = append(who(r.Number, name), Span{Text: at})
 		return n
 	}
 	var s summary
 	json.Unmarshal([]byte(r.Summary), &s)
-	// What the caller said about themselves is all the note knows.
-	n.Event, n.Ref, n.Quiet, n.Icon, n.Title, n.Tags, n.Color = EventSummary, ref, e.Quiet, "🤖", "AI 接听", tags, "blue"
-	n.Headline, n.Footnote = s.Brief, cmp.Or(s.Error, "来电者的身份和说法未经核实")
+	n.Event, n.Ref, n.Quiet, n.Title, n.Tags, n.Color = EventSummary, ref, e.Quiet, "AI 代接", tags, "blue"
+	n.Headline, n.Footnote = s.Brief, s.Error
 	n.Meta = append(who(r.Number, name), Span{Text: at})
 	if !r.AnsweredAt.IsZero() && !r.EndedAt.IsZero() {
-		n.Meta = append(n.Meta, Span{Text: fmt.Sprintf(" · 通话 %d 秒", int(r.EndedAt.Sub(r.AnsweredAt).Seconds()))})
+		n.Meta = append(n.Meta, Span{Text: " · 通话 " + talkTime(r.EndedAt.Sub(r.AnsweredAt))})
 	}
+	var urgency string
 	if s.Urgency == "高" {
 		n.Urgent = true
 		n.Color = "red"
+		urgency = "急"
 	}
-	for _, row := range [][2]string{{"来电者", s.Caller}, {"来意", s.Purpose}, {"紧急程度", s.Urgency}, {"回电", s.Callback}, {"类别", s.Category}} {
+	if s.Caller == "未说明" {
+		s.Caller = ""
+	}
+	if s.Error != "" || noCallback.MatchString(s.Callback) {
+		s.Callback = ""
+	}
+	if !spamCall.MatchString(s.Category) {
+		s.Category = ""
+	}
+	for _, row := range [][2]string{{"对方", s.Caller}, {"来意", s.Purpose}, {"急不急", urgency}, {"回电", s.Callback}, {"类别", s.Category}} {
 		if row[1] != "" {
 			n.Fields = append(n.Fields, row)
 		}
 	}
 	return n
+}
+
+// What a summary says that is not worth a line, and the categories that are:
+// the same rules as callBackText and spamCall in ui/src/pages/Calls.tsx.
+var (
+	noCallback = regexp.MustCompile(`^(不需要|不用|无需|不必)[^急，,。；;、\s]{0,6}[。.！!]?$|^(无|否|没有)[。.！!]?$`)
+	spamCall   = regexp.MustCompile(`推销|骚扰|诈骗`)
+)
+
+// talkTime is the length of a call, worded as in the app and on the web page.
+func talkTime(d time.Duration) string {
+	s := max(0, int(d.Seconds()))
+	m := s / 60
+	switch {
+	case m == 0:
+		return fmt.Sprintf("%d 秒", s)
+	case m < 60 && s%60 == 0:
+		return fmt.Sprintf("%d 分钟", m)
+	case m < 60:
+		return fmt.Sprintf("%d 分 %d 秒", m, s%60)
+	case m%60 == 0:
+		return fmt.Sprintf("%d 小时", m/60)
+	}
+	return fmt.Sprintf("%d 小时 %d 分", m/60, m%60)
 }
 
 // callNote fills in what the 号码托管 app needs about a call.
@@ -178,9 +216,8 @@ func callNote(e service.CallEvent, name string) Note {
 }
 
 // TestNote is sent by the settings page's test button.
-func TestNote(kind Kind) Note {
-	return Note{Event: EventTest, Icon: "✅", Title: "号小助测试消息", Color: "green",
-		Body: "收到这条消息，说明新短信、来电和 AI 接听小结会推送到" + kind.Label() + "。"}
+func TestNote() Note {
+	return Note{Event: EventTest, Title: "号码托管测试消息", Color: "green", Body: "推送正常"}
 }
 
 // ---- Telegram HTML ----
@@ -202,7 +239,10 @@ func (n Note) HTML() string {
 
 func (n Note) html() string {
 	var b strings.Builder
-	b.WriteString(n.Icon + " <b>" + esc(n.Title) + "</b>")
+	if n.Icon != "" {
+		b.WriteString(n.Icon + " ")
+	}
+	b.WriteString("<b>" + esc(n.Title) + "</b>")
 	for _, t := range n.Tags {
 		b.WriteString(" · " + esc(t))
 	}
@@ -240,8 +280,11 @@ func (n Note) html() string {
 // ---- Markdown (飞书, 钉钉, 企业微信) ----
 
 // BotKeyword ends every group-bot message, so it can be the bot's custom
-// keyword.
-const BotKeyword = "号小助"
+// keyword. Bots set up before the product was renamed have oldBotKeyword.
+const (
+	BotKeyword    = "号码托管"
+	oldBotKeyword = "号小助"
+)
 
 // mdSafe keeps message text from being read as markup by swapping the
 // characters these dialects use for full-width look-alikes.
@@ -288,6 +331,6 @@ func (n Note) markdown(newline string, code func(string) string) string {
 	}
 	// Bots set up with a custom keyword only take messages that contain it;
 	// the setup guide suggests this one.
-	lines = append(lines, "", "— "+BotKeyword)
+	lines = append(lines, "", "— "+cmp.Or(n.botKeyword, BotKeyword))
 	return strings.Join(lines, newline)
 }

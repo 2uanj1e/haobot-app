@@ -352,7 +352,7 @@ func TestQuietRing(t *testing.T) {
 		if p.VoIP || p.Priority != 5 || aps["interruption-level"] != "passive" || aps["sound"] != nil {
 			t.Fatalf("push %+v, aps %v", p, aps)
 		}
-		want := map[string]any{"v": 1.0, "t": "quiet", "title": "来电（免打扰）", "subtitle": "主号", "body": "张师傅",
+		want := map[string]any{"v": 1.0, "t": "quiet", "title": "张师傅", "subtitle": "主号", "body": "来电，免打扰中没有响铃",
 			"open": "phonehandoff://calls?record=42", "thread": "calls"}
 		if !reflect.DeepEqual(plain, want) {
 			t.Fatalf("contents = %v\nwant %v", plain, want)
@@ -464,22 +464,22 @@ func alertCases(t *testing.T) []alertCase {
 			"card": testCard, "peer": "95588", "open": sms, "thread": "sms:" + testCard + ":95588",
 		}, "active", "glass.caf", ""},
 		{"missed", CallNote(event(service.CallEventMissed, call), "张师傅"), map[string]any{
-			"v": 1.0, "t": "missed", "title": "未接来电", "subtitle": "主号", "body": "张师傅", "open": calls, "thread": "calls",
+			"v": 1.0, "t": "missed", "title": "张师傅", "subtitle": "主号", "body": "未接来电", "open": calls, "thread": "calls",
 		}, "active", "default", "call-42"},
 		{"missed, number hidden", CallNote(event(service.CallEventMissed, hidden), ""), map[string]any{
-			"v": 1.0, "t": "missed", "title": "未接来电", "subtitle": "主号", "body": "未知号码", "open": calls, "thread": "calls",
+			"v": 1.0, "t": "missed", "title": "未知号码", "subtitle": "主号", "body": "未接来电", "open": calls, "thread": "calls",
 		}, "active", "default", "call-42"},
 		{"urgent summary", CallNote(event(service.CallEventNote, summary(`{"brief":"孩子在学校发烧了","urgency":"高"}`)), "张师傅"), map[string]any{
-			"v": 1.0, "t": "summary", "title": "需要回拨 · 张师傅", "subtitle": "主号", "body": "孩子在学校发烧了", "open": calls, "thread": "calls",
+			"v": 1.0, "t": "summary", "title": "张师傅 · 待回电", "subtitle": "主号", "body": "AI 接完了：孩子在学校发烧了", "open": calls, "thread": "calls",
 		}, "time-sensitive", "default", "call-42"},
 		{"summary", CallNote(event(service.CallEventNote, summary(`{"brief":"快递放门口了","urgency":"低"}`)), ""), map[string]any{
-			"v": 1.0, "t": "summary", "title": "AI 接完了 · 13800001001", "subtitle": "主号", "body": "快递放门口了", "open": calls, "thread": "calls",
+			"v": 1.0, "t": "summary", "title": "13800001001", "subtitle": "主号", "body": "AI 接完了：快递放门口了", "open": calls, "thread": "calls",
 		}, "active", "default", "call-42"},
 		{"summary without a brief", CallNote(event(service.CallEventNote, summary(`{}`)), "张师傅"), map[string]any{
-			"v": 1.0, "t": "summary", "title": "AI 接完了 · 张师傅", "subtitle": "主号", "body": "没有小结", "open": calls, "thread": "calls",
+			"v": 1.0, "t": "summary", "title": "张师傅", "subtitle": "主号", "body": "AI 接完了，没有小结", "open": calls, "thread": "calls",
 		}, "active", "default", "call-42"},
 		{"assistant picking up", assistant, map[string]any{
-			"v": 1.0, "t": "assistant", "title": "AI 正在替你接", "subtitle": "主号", "body": "张师傅", "open": "phonehandoff://assistant", "thread": "calls",
+			"v": 1.0, "t": "assistant", "title": "张师傅", "subtitle": "主号", "body": "AI 正在替你接。点开可以旁听，或者接过来", "open": "phonehandoff://assistant", "thread": "calls",
 		}, "time-sensitive", "default", "call-42"},
 		{"outage", OutageNote(testOutage(at, false), false, at.Add(5*time.Minute)), map[string]any{
 			"v": 1.0, "t": "outage", "title": "主号 接不到电话", "card": testCard, "open": "phonehandoff://cards?card=" + testCard, "thread": "outage",
@@ -489,7 +489,7 @@ func alertCases(t *testing.T) []alertCase {
 			"v": 1.0, "t": "outage", "title": "主号 电话恢复了", "card": testCard, "open": "phonehandoff://cards?card=" + testCard, "thread": "outage",
 			"body": "10:00 到 11:05 接不到电话（1 小时 5 分钟），现在正常了。这期间的来电不会有记录。",
 		}, "active", "default", "outage-k7"},
-		{"test", TestNote(KindApple), map[string]any{
+		{"test", TestNote(), map[string]any{
 			"v": 1.0, "t": "test", "title": "号码托管", "body": "推送正常", "open": "phonehandoff://home",
 		}, "active", "default", ""},
 	}
@@ -577,7 +577,7 @@ func TestTokenGoneForgotten(t *testing.T) {
 	if err := a.Ring(t.Context(), r); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Send(t.Context(), TestNote(KindApple)); err != nil {
+	if err := a.Send(t.Context(), TestNote()); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{fmt.Sprint(1, true, gone.VoIPToken), fmt.Sprint(1, false, gone.AlertToken)}
@@ -608,7 +608,7 @@ func TestPartialFailure(t *testing.T) {
 		return nil
 	}}
 	a, l := newApple(f, testPhone(1), testPhone(2))
-	if err := a.Send(t.Context(), TestNote(KindApple)); err != nil {
+	if err := a.Send(t.Context(), TestNote()); err != nil {
 		t.Fatalf("one phone got it, yet %v", err)
 	}
 	if err, _ := l.failure(1); err == nil {
@@ -619,18 +619,18 @@ func TestPartialFailure(t *testing.T) {
 	}
 
 	f.setFail(func(apns.Push) error { return down })
-	err := a.Send(t.Context(), TestNote(KindApple))
+	err := a.Send(t.Context(), TestNote())
 	if _, retry := retryable(err, 0); err == nil || !retry || !strings.Contains(err.Error(), "手机1") || !strings.Contains(err.Error(), "手机2") {
 		t.Fatalf("both down: %v, retry %v", err, retry)
 	}
 
 	f.setFail(func(apns.Push) error { return &apns.Error{Status: 400, Reason: "BadTopic"} })
-	if _, retry := retryable(a.Send(t.Context(), TestNote(KindApple)), 0); retry {
+	if _, retry := retryable(a.Send(t.Context(), TestNote()), 0); retry {
 		t.Fatal("retrying a push Apple refused")
 	}
 
 	a.Credentials = func(context.Context) (apns.Credentials, bool, error) { return apns.Credentials{}, false, nil }
-	if _, retry := retryable(a.Send(t.Context(), TestNote(KindApple)), 0); retry {
+	if _, retry := retryable(a.Send(t.Context(), TestNote()), 0); retry {
 		t.Fatal("retrying without a key")
 	}
 }
@@ -724,7 +724,7 @@ func TestAppleChannel(t *testing.T) {
 		t.Fatal("Apple not ready with a key")
 	}
 	n := &Notifier{}
-	if _, retry := retryable(n.Send(t.Context(), KindApple, cfg, TestNote(KindApple)), 0); retry {
+	if _, retry := retryable(n.Send(t.Context(), KindApple, cfg, TestNote()), 0); retry {
 		t.Fatal("retrying with Apple not wired up")
 	}
 }

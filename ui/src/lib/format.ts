@@ -8,14 +8,15 @@ export function dateTime(iso: string | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-// Short, list-friendly time: "14:05", "昨天", "10月3日", "2025/10/3".
+// Short, list-friendly time: "14:05", "昨天", "周六", "10月3日", "2025/10/3".
 export function shortTime(iso: string): string {
   const d = new Date(iso);
   const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const t = d.getTime();
-  if (t >= startOfToday) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  if (t >= startOfToday - 86400000) return "昨天";
+  const midnight = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((midnight(now) - midnight(d)) / 86400000);
+  if (days <= 0) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (days === 1) return "昨天";
+  if (days <= 6) return `周${"日一二三四五六"[d.getDay()]}`;
   if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日`;
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
 }
@@ -37,11 +38,11 @@ export function signal(m: ModemStatus): { bars: number; label: string; tone: Ton
   if (m.cell?.valid && m.cell.rsrp < 0) {
     const r = m.cell.rsrp;
     const bars = r >= -85 ? 4 : r >= -95 ? 3 : r >= -105 ? 2 : r >= -115 ? 1 : 0;
-    return { bars, label: ["极差", "较差", "一般", "良好", "极好"][bars], tone: bars >= 3 ? "ok" : bars === 2 ? "warn" : "bad", dbm: r };
+    return { bars, label: ["极差", "较差", "一般", "良好", "极好"][bars], tone: bars >= 2 ? "ok" : "warn", dbm: r };
   }
   if (m.csq === 99 || m.csq < 0) return { bars: 0, label: "无信号", tone: "muted", dbm: null };
   const bars = m.csq >= 20 ? 4 : m.csq >= 15 ? 3 : m.csq >= 10 ? 2 : m.csq >= 5 ? 1 : 0;
-  return { bars, label: ["极差", "较差", "一般", "良好", "极好"][bars], tone: bars >= 3 ? "ok" : bars === 2 ? "warn" : "bad", dbm: m.signalDbm };
+  return { bars, label: ["极差", "较差", "一般", "良好", "极好"][bars], tone: bars >= 2 ? "ok" : "warn", dbm: m.signalDbm };
 }
 
 export function simLabel(sim: string): { label: string; tone: Tone } {
@@ -49,7 +50,7 @@ export function simLabel(sim: string): { label: string; tone: Tone } {
     case "READY":
       return { label: "正常", tone: "ok" };
     case "SIM PIN":
-      return { label: "需要 PIN 解锁", tone: "warn" };
+      return { label: "需要 PIN 解锁", tone: "bad" };
     case "SIM PUK":
       return { label: "已锁定，需要 PUK", tone: "bad" };
     case "NOT INSERTED":
@@ -98,10 +99,29 @@ export function operatorName(raw: string): string {
   return operators.find(([re]) => re.test(raw))?.[1] ?? raw;
 }
 
-// phoneNumber spaces a mainland mobile number the way it is read aloud.
+// bareNumber is a number without spacing and +86, to compare.
+export const bareNumber = (raw: string) => raw.replace(/[\s()-]/g, "").replace(/^\+?86(?=1\d{10}$)|^\+86/, "");
+
+// phoneNumber spaces a mainland number the way it is read aloud, as phoneText
+// does in the app: mobile, landline with its area code, 400 and 800. It is only
+// for showing: dial, copy and search with the number as it came.
 export function phoneNumber(raw: string): string {
-  const m = raw.match(/^(?:\+?86)?(1\d{2})(\d{4})(\d{4})$/);
-  return m ? `${m[1]} ${m[2]} ${m[3]}` : raw;
+  const digits = bareNumber(raw);
+  const m =
+    digits.match(/^(1\d{2})(\d{4})(\d{4})$/) ??
+    digits.match(/^(010|02\d|0(?!10|2)\d{3})(\d{3,4})(\d{4})$/) ??
+    digits.match(/^([48]00)(\d{3})(\d{4})$/);
+  return m ? m.slice(1).join(" ") : raw;
+}
+
+// durationText is how long a call lasted: "45 秒", "2 分 13 秒", "1 小时 15 分".
+export function durationText(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(s / 60);
+  if (!minutes) return `${s} 秒`;
+  if (minutes < 60) return s % 60 ? `${minutes} 分 ${s % 60} 秒` : `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  return minutes % 60 ? `${hours} 小时 ${minutes % 60} 分` : `${hours} 小时`;
 }
 
 export function bytes(n: number): string {

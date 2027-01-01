@@ -43,7 +43,7 @@ func TestEchoGate(t *testing.T) {
 				} else {
 					g.heard(make([]byte, n))
 				}
-				out = append(out, g.pass(bytes.Clone(near[i:i+n]))...)
+				out = append(out, g.pass(bytes.Clone(near[i:i+n]), 0)...)
 			}
 			return out
 		}
@@ -67,6 +67,19 @@ func TestEchoGate(t *testing.T) {
 			}
 			if l := peak(got[(11+late)*n:]); l > -68 {
 				t.Errorf("%d Hz: an echo %d ms late is still at %.0f dB", rate, 20*late, l)
+			}
+		}
+
+		// One that waited 500 ms longer in the queue is found all the same.
+		var slow echoGate
+		for i := range 110 {
+			slow.heard(voice(rate, 1, map[bool]float64{true: -12, false: -90}[i >= 10 && i < 35]))
+			if i >= 55 && i < 80 {
+				if f := slow.pass(chirp(rate, 1, -46), 25); i > 56 && loudness(f) > -68 {
+					t.Errorf("%d Hz: frame %d of a late echo is at %.0f dB", rate, i, loudness(f))
+				}
+			} else {
+				slow.pass(silence(rate, 1), 25)
 			}
 		}
 
@@ -108,11 +121,11 @@ func TestEchoGate(t *testing.T) {
 			g.heard(voice(rate, 1, map[bool]float64{true: -12, false: -90}[i%100 > 50]))
 			if i < 100 {
 				g.from(nil)
-				g.pass(silence(rate, 1))
+				g.pass(silence(rate, 1), 0)
 				continue
 			}
 			g.from(other)
-			if f := g.pass(bytes.Clone(noise)); !bytes.Equal(f, noise) {
+			if f := g.pass(bytes.Clone(noise), 0); !bytes.Equal(f, noise) {
 				t.Errorf("%d Hz: frame %d of another microphone's noise was changed", rate, i)
 				break
 			}

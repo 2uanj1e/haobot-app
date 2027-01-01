@@ -128,7 +128,7 @@ func TestQueueGatingReplayAndConfirmedKey(t *testing.T) {
 				l.Write(voice)
 				s.audioMu.Lock()
 				b := s.audio
-				queued := len(b.up)
+				queued := len(b.up.waiting)
 				g := s.greetingFrameLocked(b)
 				s.audioMu.Unlock()
 				if queued != 0 || (g != nil) != tc.speak {

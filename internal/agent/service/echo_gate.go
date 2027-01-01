@@ -35,10 +35,10 @@ const (
 // echoGate is one call's. The two directions use it from their own goroutines.
 type echoGate struct {
 	mu   sync.Mutex
-	far  [echoLast + 1]float64 // how loud the far end's last frames were
-	seen int                   // frames in all
-	mic  *AudioStream          // whose voice pass gets
-	anew bool                  // that is someone else's than before
+	far  [echoLast + micMost + 1]float64 // how loud the far end's last frames were
+	seen int                             // frames in all
+	mic  *AudioStream                    // whose voice pass gets
+	anew bool                            // that is someone else's than before
 
 	// Only for pass.
 	hold  int
@@ -79,13 +79,14 @@ func (g *echoGate) from(mic *AudioStream) {
 }
 
 // source is how loud the far end was when it said what may now come back, and
-// whether the microphone is another one now.
-func (g *echoGate) source() (l float64, anew bool) {
+// whether the microphone is another one now. Our voice waited here late frames
+// longer than usual, see mic_queue.go.
+func (g *echoGate) source(late int) (l float64, anew bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	anew, g.anew = g.anew, false
 	l = math.Inf(-1)
-	for ago := echoFirst; ago <= min(echoLast, g.seen-1); ago++ {
+	for ago := echoFirst + late; ago <= min(echoLast+late, g.seen-1); ago++ {
 		l = max(l, g.far[(g.seen-1-ago)%len(g.far)])
 	}
 	return l, anew
@@ -104,8 +105,8 @@ func (g *echoGate) floor() float64 {
 }
 
 // pass returns our frame, turned down in place if all it holds is echo.
-func (g *echoGate) pass(frame []byte) []byte {
-	far, anew := g.source()
+func (g *echoGate) pass(frame []byte, late int) []byte {
+	far, anew := g.source(late)
 	if anew {
 		g.hold, g.sent, g.low = 0, 0, lowPass{}
 	}

@@ -504,9 +504,9 @@ func (s *Service) SetForwarding(ctx context.Context, reason int, enabled bool, n
 // ---- audio ----
 
 const (
-	// uplinkQueue holds up to 200 ms of microphone audio for the pacer.
-	uplinkQueue = 10
-	frameTime   = 20 * time.Millisecond
+	// monitorQueue holds up to 200 ms of the assistant's speech for the owner.
+	monitorQueue = 10
+	frameTime    = 20 * time.Millisecond
 )
 
 // audioStats measure the audio stream, to tell a starved or misaligned
@@ -542,7 +542,7 @@ type audioBridge struct {
 	toAI        rateChange // used by pumpAudio
 	fromAI      rateChange // used by paceUplink
 	done        chan struct{}
-	up          chan []byte
+	up          micQueue // guarded by audioMu, handoff: see mic_queue.go
 	// monitor carries the assistant's speech to the browsers, mixed into
 	// the caller's audio so the owner hears both sides.
 	monitor chan []byte
@@ -590,32 +590,19 @@ func (a *AudioStream) Write(voice []byte) error {
 		return nil // no call audio yet, another browser holds the mic, or the assistant talks
 	}
 	b.echo.from(a) // handoff: see echo_gate.go
-	frame := a.rates.toCall(b.rate, voice)
-	missing := 0
-	select {
-	case b.up <- frame:
-	default:
-		// Full: the browser runs ahead of the modem. Drop the oldest frame
-		// so the delay does not grow.
-		select {
-		case <-b.up:
-		default:
-		}
-		b.up <- frame
-		b.mu.Lock()
+	full, missing := b.up.add(a.rates.toCall(b.rate, voice))
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if full {
 		b.stats.Dropped++
-		b.mu.Unlock()
-		missing = 1
 	}
 	// The way here was blocked, and now all comes at once; unless it is the
 	// modem that takes nothing.
-	b.mu.Lock()
-	now := time.Now()
 	if now.Sub(b.paced) > 5*frameTime {
 		missing = 0
 	}
 	b.phone.Add(now, 1, missing)
-	b.mu.Unlock()
 	return nil
 }
 
@@ -834,6 +821,11 @@ func (s *Service) paceUplink(b *audioBridge) {
 		blocked := b.queue != nil || s.media.Queue != nil
 		g := b.greeting
 		greeting := s.greetingFrameLocked(b)
+		var voice []byte
+		late := 0
+		if ai == nil && greeting == nil && !blocked {
+			voice, late = b.up.next()
+		}
 		s.audioMu.Unlock()
 		if ai != nil {
 			if f := ai.next(); f != nil {
@@ -846,12 +838,8 @@ func (s *Service) paceUplink(b *audioBridge) {
 			}
 		} else if greeting != nil {
 			frame, speech = greeting, true
-		} else if !blocked {
-			select {
-			case f := <-b.up:
-				frame, mic = b.echo.pass(f), true // handoff: see echo_gate.go
-			default:
-			}
+		} else if voice != nil {
+			frame, mic = b.echo.pass(voice, late), true // handoff: see echo_gate.go
 		}
 		// A frame the modem does not take in time is skipped; the pacing
 		// must go on, since the downlink stalls without an uplink. Only the
@@ -928,13 +916,17 @@ func (s *Service) noteAudioStats(ctx context.Context, b *audioBridge) {
 	b.mu.Lock()
 	st := b.stats
 	b.mu.Unlock()
+	s.audioMu.Lock()
+	lumps, most, cut := b.up.lumps, b.up.most, b.up.cut
+	s.audioMu.Unlock()
 	secs := time.Since(st.Started).Seconds()
 	if secs < 1 {
 		return
 	}
 	rate, right := float64(st.RxBytes)/secs, float64(2*b.rate)
-	text := fmt.Sprintf("通话音频统计：时长 %.0f 秒；下行平均 %.0f 字节/秒（正常约 %d），共读取 %d 次，奇数长度 %d 次，最长中断 %d 毫秒；上行麦克风 %d 帧，AI 语音 %d 帧，补静音 %d 帧，丢弃 %d 帧，写入超时 %d 帧；字节对齐修正 %d 次",
-		secs, rate, 2*b.rate, st.Reads, st.OddReads, st.MaxGap.Milliseconds(), st.MicFrames, st.AIFrames, st.FillFrames, st.Dropped, st.WriteFails, st.Realigned)
+	text := fmt.Sprintf("通话音频统计：时长 %.0f 秒；下行平均 %.0f 字节/秒（正常约 %d），共读取 %d 次，奇数长度 %d 次，最长中断 %d 毫秒；上行麦克风 %d 帧，AI 语音 %d 帧，补静音 %d 帧，丢弃 %d 帧，为追上时间剪掉 %d 帧，写入超时 %d 帧，麦克风声音每批平均 %.1f 帧、最多 %d 帧；字节对齐修正 %d 次",
+		secs, rate, 2*b.rate, st.Reads, st.OddReads, st.MaxGap.Milliseconds(), st.MicFrames, st.AIFrames, st.FillFrames, st.Dropped, cut, st.WriteFails,
+		float64(st.MicFrames+st.Dropped+int64(cut))/float64(max(1, lumps)), most, st.Realigned)
 	level := "info"
 	if rate < right*0.8 || rate > right*1.2 || st.MaxGap > 200*time.Millisecond || st.WriteFails > 0 {
 		level = "warn"

@@ -137,6 +137,7 @@
 
 ## 开发环境备注
 
+- 手机麦克风的声音不是匀着来的：iOS 一次给 App 100 毫秒，戴耳机时更多、也不准时。网关在 `internal/agent/service/mic_queue.go` 里排队，最多 640 毫秒：来晚一次就补一次静音，之后自然多等这么久；网络断过以后多等的部分，几秒内从最安静的地方剪掉。App 里的两个队列（`AudioLink.backlog`）要比它长，否则丢了网关看不见。每通电话结束时，「通话音频统计」里有每批平均几帧（5 帧是 100 毫秒）、丢了和剪掉多少。测试在 `mic_queue_test.go`。
 - 每次新克隆仓库后，运行一次 `echo .cache/ >> .git/info/exclude` 以忽略本地 Go 缓存，这条规则未纳入版本控制。
 - 上游远程仓库 `upstream` 指向 `https://github.com/f0rmatting/haobot.git`。从该地址新克隆后，运行 `git remote rename origin upstream`。
 - 修改 `ui/` 下的任何文件后，将整个 `internal/agent/web/dist` 目录与界面源码一并提交。

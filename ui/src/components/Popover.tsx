@@ -1,5 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import clsx from "clsx";
+import { Ellipsis, type LucideIcon } from "lucide-react";
+import { IconButton } from "./ui";
 
 const margin = 8;
 
@@ -64,11 +67,46 @@ export function Popover({ anchor, open, onClose, children, width = 256, align = 
     <div
       ref={panel}
       role="menu"
-      className="animate-in scroll-thin fixed z-[70] overflow-y-auto rounded-2xl bg-panel-solid p-2 shadow-2xl ring-1 ring-line"
+      className="animate-in scroll-thin fixed z-[70] overflow-y-auto rounded-lg bg-panel p-1.5 shadow-float ring-1 ring-line"
       style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999, width: Math.min(width, window.innerWidth - 2 * margin), maxHeight: pos?.maxHeight, visibility: pos ? "visible" : "hidden" }}
     >
       {children}
     </div>,
     document.body,
+  );
+}
+
+export interface MenuItem {
+  icon: LucideIcon;
+  label: string;
+  run: () => void;
+  danger?: boolean;
+}
+
+// MoreMenu keeps what is seldom done to a row behind one button.
+export function MoreMenu({ items, label = "更多" }: { items: MenuItem[]; label?: string }) {
+  const anchor = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <IconButton ref={anchor} icon={Ellipsis} label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} />
+      <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} width={168} align="end">
+        {items.map((it) => (
+          <button
+            key={it.label}
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              it.run();
+            }}
+            className={clsx("flex h-10 w-full items-center gap-2.5 rounded-md px-3 text-left text-sm hover:bg-panel-2", it.danger && "text-bad")}
+          >
+            <it.icon className="size-4" />
+            {it.label}
+          </button>
+        ))}
+      </Popover>
+    </>
   );
 }

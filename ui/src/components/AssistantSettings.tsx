@@ -1,54 +1,52 @@
-import clsx from "clsx";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, CheckCircle2, Cpu, FlaskConical, Mic, Save, ShieldAlert, ShieldCheck } from "lucide-react";
 import { api, type AssistantConfig, type AssistantSettings } from "../lib/api";
-import { Alert, Button, Card, CardBody, CardHeader, Collapsible, ConfirmModal, Field, Input, Segmented, Select, Spinner, Switch, Textarea, useToast } from "./ui";
+import { usePrefs } from "../lib/prefs";
+import { Alert, Button, Card, CardBody, CardHeader, Choices, Collapsible, ConfirmModal, Field, Input, Outcome, Segmented, Spinner, Switch, SwitchRow, Textarea, useToast, type Choice } from "./ui";
 import { RecordingRetention, deletionMessage, forever, previewRetention, recordingQuery, type RecordingPlan } from "./RecordingRetention";
 
 // Realtime speech models on Model Studio, best first.
-const models = [
-  { id: "qwen3.8-omni-flash-realtime", name: "Qwen3.8 Omni Flash", note: "推荐 · 最新，反应快，能听懂“嗯”“喂”不打断" },
-  { id: "qwen3.5-omni-plus-realtime", name: "Qwen3.5 Omni Plus", note: "理解和表达更好，费用更高" },
-  { id: "qwen3.5-omni-flash-realtime", name: "Qwen3.5 Omni Flash", note: "便宜、快" },
-  { id: "qwen3-omni-flash-realtime", name: "Qwen3 Omni Flash", note: "旧版，按声音停顿断句" },
+const models: Choice[] = [
+  { value: "qwen3.8-omni-flash-realtime", label: "Qwen3.8 Omni Flash", note: "推荐，不会被“嗯”打断" },
+  { value: "qwen3.5-omni-plus-realtime", label: "Qwen3.5 Omni Plus", note: "更会说话，更贵" },
+  { value: "qwen3.5-omni-flash-realtime", label: "Qwen3.5 Omni Flash", note: "便宜" },
+  { value: "qwen3-omni-flash-realtime", label: "Qwen3 Omni Flash", note: "旧版" },
 ];
 
-type Voice = { id: string; name: string };
 // Mandarin voices of each model family.
-const voices38: Voice[] = [
-  { id: "Tina", name: "甜甜 Tina（温暖女声）" },
-  { id: "Liora Mira", name: "清欢 Liora Mira（温柔女声）" },
-  { id: "Mia", name: "舒然 Mia（温柔女声）" },
-  { id: "Katerina", name: "卡捷琳娜 Katerina（成熟女声）" },
-  { id: "Raymond", name: "林川野 Raymond（清亮男声）" },
-  { id: "Ryan", name: "甜茶 Ryan（男声）" },
-  { id: "Cindy", name: "林欣宜 Cindy（台湾口音女声）" },
+const voices38: Choice[] = [
+  { value: "Tina", label: "甜甜", note: "温暖女声" },
+  { value: "Liora Mira", label: "清欢", note: "温柔女声" },
+  { value: "Mia", label: "舒然", note: "温柔女声" },
+  { value: "Katerina", label: "卡捷琳娜", note: "成熟女声" },
+  { value: "Cindy", label: "林欣宜", note: "台湾口音女声" },
+  { value: "Raymond", label: "林川野", note: "清亮男声" },
+  { value: "Ryan", label: "甜茶", note: "男声" },
 ];
-const voices35: Voice[] = [
-  { id: "Tina", name: "甜甜 Tina（温暖女声）" },
-  { id: "Serena", name: "苏瑶 Serena（女声）" },
-  { id: "Liora Mira", name: "清欢 Liora Mira（温柔女声）" },
-  { id: "Mia", name: "舒然 Mia（温柔女声）" },
-  { id: "Maia", name: "四月 Maia（女声）" },
-  { id: "Katerina", name: "卡捷琳娜 Katerina（成熟女声）" },
-  { id: "Ethan", name: "晨煦 Ethan（男声）" },
-  { id: "Theo Calm", name: "予安 Theo Calm（沉稳男声）" },
-  { id: "Raymond", name: "林川野 Raymond（清亮男声）" },
-  { id: "Evan", name: "江晨 Evan（男声）" },
-  { id: "Cindy", name: "林欣宜 Cindy（台湾口音女声）" },
+const voices35: Choice[] = [
+  { value: "Tina", label: "甜甜", note: "温暖女声" },
+  { value: "Serena", label: "苏瑶", note: "女声" },
+  { value: "Liora Mira", label: "清欢", note: "温柔女声" },
+  { value: "Mia", label: "舒然", note: "温柔女声" },
+  { value: "Maia", label: "四月", note: "女声" },
+  { value: "Katerina", label: "卡捷琳娜", note: "成熟女声" },
+  { value: "Cindy", label: "林欣宜", note: "台湾口音女声" },
+  { value: "Ethan", label: "晨煦", note: "男声" },
+  { value: "Theo Calm", label: "予安", note: "沉稳男声" },
+  { value: "Raymond", label: "林川野", note: "清亮男声" },
+  { value: "Evan", label: "江晨", note: "男声" },
 ];
-const voices3: Voice[] = [
-  { id: "Cherry", name: "Cherry（女声，默认）" },
-  { id: "Jennifer", name: "Jennifer（女声）" },
-  { id: "Katerina", name: "Katerina（成熟女声）" },
-  { id: "Ethan", name: "Ethan（男声）" },
-  { id: "Ryan", name: "Ryan（男声）" },
-  { id: "Elias", name: "Elias（男声）" },
+const voices3: Choice[] = [
+  { value: "Cherry", label: "Cherry", note: "女声" },
+  { value: "Jennifer", label: "Jennifer", note: "女声" },
+  { value: "Katerina", label: "Katerina", note: "成熟女声" },
+  { value: "Ethan", label: "Ethan", note: "男声" },
+  { value: "Ryan", label: "Ryan", note: "男声" },
+  { value: "Elias", label: "Elias", note: "男声" },
 ];
 
-function voicesFor(model: string): Voice[] {
+function voicesFor(model: string): Choice[] {
   if (model.startsWith("qwen3-omni")) return voices3;
   if (model.startsWith("qwen3.5")) return voices35;
   return voices38;
@@ -89,6 +87,7 @@ const fields = (d: AssistantConfig): AssistantConfig => ({
 const num = (v: string) => Math.max(0, Math.round(Number(v) || 0));
 
 export function AssistantSection() {
+  const { pro } = usePrefs();
   const toast = useToast();
   const qc = useQueryClient();
   const { data } = useQuery({ queryKey: ["assistant"], queryFn: () => api.get<AssistantSettings>("/api/settings/assistant") });
@@ -106,7 +105,7 @@ export function AssistantSection() {
       setForm(fields(data));
       setMode(endpointMode(data.url));
       setWorkspace(data.url.match(regionURL)?.[1] ?? data.workspaceId);
-      setCustomModel(!models.some((m) => m.id === data.model));
+      setCustomModel(!models.some((m) => m.value === data.model));
     }
   }, [data, form]);
 
@@ -124,7 +123,7 @@ export function AssistantSection() {
   const pickModel = (model: string) => {
     const list = voicesFor(model);
     // Voices differ between model families; keep the voice when it exists.
-    set({ model, voice: list.some((v) => v.id === form.voice) ? form.voice : list[0].id });
+    set({ model, voice: list.some((v) => v.value === form.voice) ? form.voice : list[0].value });
   };
   const pickMode = (m: EndpointMode) => {
     setMode(m);
@@ -140,14 +139,15 @@ export function AssistantSection() {
   const payload = () => ({ ...form, apiKey: apiKey === null ? undefined : apiKey });
   const dirty = apiKey !== null || JSON.stringify(form) !== JSON.stringify(fields(data));
   const effective = (form.url || data.derivedEndpoint.split("?")[0]) + (form.url.includes("model=") ? "" : `?model=${form.model}`);
-  const voices = voicesFor(form.model);
+  const known = voicesFor(form.model);
+  const voices = known.some((v) => v.value === form.voice) ? known : [...known, { value: form.voice, label: form.voice }];
 
   const save = async (confirmed?: RecordingPlan) => {
     if (busy) return;
     setBusy("save");
     try {
       if (confirmed && confirmed.keepDays !== form.keepDays) {
-        throw new Error("录音保留期限已变，请重新保存");
+        throw new Error("录音保留天数变了，请再保存一次");
       }
       if (!confirmed) {
         const plan = await previewRetention(data.keepDays, form.keepDays);
@@ -164,7 +164,7 @@ export function AssistantSection() {
       qc.setQueryData(["assistant"], next);
       setForm(fields(next));
       setApiKey(null);
-      toast.ok(next.enabled ? "AI 接听助手已开启" : "AI 接听设置已保存");
+      toast.ok(next.enabled ? "保存了，没人接的电话由 AI 接" : "已保存");
     } catch (e) {
       setPreview(null);
       void qc.invalidateQueries({ queryKey: ["assistant"] });
@@ -178,8 +178,8 @@ export function AssistantSection() {
     setBusy("test");
     setTestResult(null);
     try {
-      const r = await api.post<{ latencyMs: number; format: string }>("/api/settings/assistant/test", payload());
-      setTestResult({ ok: true, text: `连接成功：${form.model}，音频格式 ${r.format}，建立会话耗时 ${r.latencyMs} ms` });
+      const r = await api.post<{ latencyMs: number }>("/api/settings/assistant/test", payload());
+      setTestResult({ ok: true, text: `连上了，${r.latencyMs} 毫秒` });
     } catch (e) {
       setTestResult({ ok: false, text: (e as Error).message });
     } finally {
@@ -188,60 +188,34 @@ export function AssistantSection() {
   };
 
   return (
-    <Card glow={form.enabled}>
-      <CardHeader
-        icon={Bot}
-        title="AI 接听助手"
-        subtitle="来电响铃一会儿没人接时，由 AI 接听、问清楚对方是谁和来意，挂断后在通话记录里留下小结"
-        action={<Switch checked={form.enabled} onChange={(v) => set({ enabled: v })} label="自动接听来电" />}
-      />
-      <CardBody className="space-y-4">
+    <Card>
+      <CardHeader title="没人接的电话，让 AI 接" action={<Switch checked={form.enabled} onChange={(v) => set({ enabled: v })} label="没人接的电话，让 AI 接" />} />
+      <CardBody className="space-y-5 pt-2">
+        <p className="text-[13px] text-muted">它会问清是谁、什么事，挂断后把小结记在通话里。通话声音实时传给阿里云百炼，没法先去掉敏感信息，按用量收费；小结由短信分类用的模型写，另外计费。</p>
         {data.problem && !dirty && (
           <Alert tone="warn" title="还不能接听">
             {data.problem}
           </Alert>
         )}
 
-        <div className="grid gap-4 sm:grid-cols-3">
-          <Field label="响铃多久后接听" hint="这段时间里你可以先在网页上接听，或者点“不用 AI”">
-            <Select value={String(form.ringDelaySec)} onChange={(e) => set({ ringDelaySec: Number(e.target.value) })}>
-              {[...new Set([0, 5, 10, 15, 20, 30, form.ringDelaySec])]
-                .sort((a, b) => a - b)
-                .map((s) => (
-                  <option key={s} value={s}>
-                    {s === 0 ? "立即接听" : `${s} 秒`}
-                  </option>
-                ))}
-            </Select>
-          </Field>
-          <Field label="声音">
-            <Select value={form.voice} onChange={(e) => set({ voice: e.target.value })}>
-              {voices.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.name}
-                </option>
-              ))}
-              {!voices.some((v) => v.id === form.voice) && <option value={form.voice}>{form.voice}</option>}
-            </Select>
-          </Field>
-          <Field label="语速" hint="在本机加快播放，音调不变">
-            <Select value={String(form.speechRate)} onChange={(e) => set({ speechRate: Number(e.target.value) })}>
-              {[...new Set([1, 1.1, 1.2, 1.3, form.speechRate])]
-                .sort((a, b) => a - b)
-                .map((r) => (
-                  <option key={r} value={r}>
-                    {r === 1 ? "原速" : `${r} 倍${r === 1.1 ? "（默认）" : ""}`}
-                  </option>
-                ))}
-            </Select>
-          </Field>
+        <RingDelay seconds={form.ringDelaySec} onChange={(ringDelaySec) => set({ ringDelaySec })} />
+
+        <div className="space-y-1.5">
+          <p className="text-[13px] font-medium">声音</p>
+          <Choices label="声音" options={voices} value={form.voice} onChange={(voice) => set({ voice })} />
         </div>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="怎么称呼你" hint="AI 会说“我会转告张先生”；留空就不提名字">
-            <Input value={form.ownerName} onChange={(e) => set({ ownerName: e.target.value })} maxLength={20} placeholder="例如 张先生、王姐" />
+        <div className="flex flex-wrap gap-x-10 gap-y-5">
+          <Field label="语速">
+            <Segmented
+              label="语速"
+              value={String(form.speechRate)}
+              onChange={(v) => set({ speechRate: Number(v) })}
+              options={[...new Set([1, 1.1, 1.2, 1.3, form.speechRate])].sort((a, b) => a - b).map((v) => ({ value: String(v), label: v === 1 ? "原速" : `${v} 倍` }))}
+            />
           </Field>
           <Field label="说话风格">
             <Segmented
+              label="说话风格"
               value={form.style}
               onChange={(v) => set({ style: v })}
               options={[
@@ -252,176 +226,136 @@ export function AssistantSection() {
             />
           </Field>
         </div>
-        <Field
-          label="开场白"
-          hint={
-            form.discloseAI
-              ? "接通后 AI 先说的话，例如“喂，您好，请问是哪位呀？”。说完它会接着表明自己是 AI 助手"
-              : "接通后 AI 先说的话。像平常接电话一样就好，例如“喂，您好，请问是哪位呀？”。不用介绍自己是谁；对方认真问是不是 AI 时，它会如实回答"
-          }
-        >
-          <Input value={form.greeting} onChange={(e) => set({ greeting: e.target.value })} maxLength={200} />
-        </Field>
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <p className="text-sm font-medium">接通后主动说明自己是 AI</p>
-            <p className="mt-0.5 text-xs text-muted">有些地方的法规要求 AI 接听电话时主动表明身份，请按你所在地区的要求设置</p>
-          </div>
-          <Switch checked={form.discloseAI} onChange={(v) => set({ discloseAI: v })} label="接通后主动说明自己是 AI" />
-        </div>
-        <Field label="补充说明（可选）" hint="告诉 AI 怎么应对常见来电，例如：快递外卖请放门口；工作的事请发邮件。来电者可能套出这里写的内容，不要写住址、行程、证件号这类信息">
-          <Textarea rows={3} value={form.instructions} onChange={(e) => set({ instructions: e.target.value })} maxLength={2000} placeholder="快递请放在门口，不用等我。" />
-        </Field>
-        <Collapsible
-          icon={Cpu}
-          title="模型与接口"
-          subtitle={`${models.find((m) => m.id === form.model)?.name ?? form.model} · ${{ auto: "跟随智能分类", "ap-southeast-1": "新加坡", "cn-beijing": "北京", custom: "自定义地址" }[mode]}${apiKey === null && data.hasOwnKey ? " · 单独的 API Key" : ""}`}
-          defaultOpen={!!data.problem}
-        >
-          <div className="space-y-2">
-            <div className="text-[13px] font-medium">实时语音模型</div>
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
-              {models.map((m) => {
-                const active = !customModel && form.model === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => {
-                      setCustomModel(false);
-                      pickModel(m.id);
-                    }}
-                    className={clsx("rounded-2xl px-3.5 py-3 text-left ring-1 transition", active ? "bg-accent/10 ring-accent/50" : "bg-panel-2 ring-line hover:ring-line-strong")}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-sm font-medium">
-                      {m.name}
-                      {active && <CheckCircle2 className="size-4 shrink-0 text-accent" />}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-muted">{m.note}</div>
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                onClick={() => setCustomModel(true)}
-                className={clsx("rounded-2xl px-3.5 py-3 text-left ring-1 transition", customModel ? "bg-accent/10 ring-accent/50" : "bg-panel-2 ring-line hover:ring-line-strong")}
-              >
-                <div className="flex items-center justify-between gap-2 text-sm font-medium">
-                  自定义
-                  {customModel && <CheckCircle2 className="size-4 shrink-0 text-accent" />}
-                </div>
-                <div className="mt-0.5 text-[11px] text-muted">填写其他实时模型或快照版本</div>
-              </button>
-            </div>
-            {customModel && <Input value={form.model} onChange={(e) => pickModel(e.target.value.trim())} placeholder="qwen3.8-omni-flash-realtime-2026-xx-xx" className="font-mono" />}
-          </div>
-
-          <div className="space-y-2">
-            <div className="text-[13px] font-medium">接口地址</div>
-            <Segmented
-              size="sm"
-              value={mode}
-              onChange={pickMode}
-              options={[
-                { value: "auto", label: "跟随智能分类" },
-                { value: "ap-southeast-1", label: "新加坡" },
-                { value: "cn-beijing", label: "北京" },
-                { value: "custom", label: "自定义" },
-              ]}
-            />
-            {(mode === "ap-southeast-1" || mode === "cn-beijing") && (
-              <Field label="业务空间 ID" hint="在百炼控制台的“业务空间”里查看，形如 ws-xxxxxxxx。北京和新加坡的业务空间和 API Key 不通用">
-                <Input value={workspace} onChange={(e) => changeWorkspace(e.target.value.trim())} placeholder="ws-xxxxxxxx" className="font-mono" />
-              </Field>
-            )}
-            {mode === "custom" && <Input value={form.url} onChange={(e) => set({ url: e.target.value.trim() })} placeholder="wss://…/api-ws/v1/realtime" className="font-mono text-xs" />}
-            {mode === "auto" && !data.derivedEndpoint && <p className="text-xs text-warn">“智能分类”里还没有百炼的 Base URL，请选择地域并填写业务空间 ID。</p>}
-            {(form.url || data.derivedEndpoint) && (
-              <p className="font-mono text-[11px] break-all text-subtle">
-                实际连接：{effective}
-              </p>
-            )}
-          </div>
-
-          <Field
-            label="API Key"
-            hint={
-              apiKey === null && data.hasOwnKey
-                ? `已单独保存：${data.ownKeyHint}。只保存在本机（加密）。`
-                : data.hasSharedKey
-                  ? "留空则使用“智能分类”里的 API Key。接口地域不同时需要填写对应地域的 Key。"
-                  : "“智能分类”里也没有 Key，请在这里填写。"
-            }
-          >
-            {apiKey === null && data.hasOwnKey ? (
-              <div className="flex gap-2">
-                <Input value={data.ownKeyHint} disabled className="font-mono" />
-                <Button onClick={() => setApiKey("")}>更换</Button>
-              </div>
-            ) : (
-              <div className="flex gap-2">
-                <Input type="password" value={apiKey ?? ""} onChange={(e) => setApiKey(e.target.value)} placeholder={data.hasSharedKey ? "留空：使用智能分类的 Key" : "sk-..."} className="font-mono" autoComplete="off" />
-                {apiKey !== null && (
-                  <Button variant="ghost" onClick={() => setApiKey(null)}>
-                    取消
-                  </Button>
-                )}
-              </div>
-            )}
+        <div className="grid gap-4 sm:grid-cols-[1fr_2fr]">
+          <Field label="怎么称呼你" htmlFor="ai-owner">
+            <Input id="ai-owner" value={form.ownerName} onChange={(e) => set({ ownerName: e.target.value })} maxLength={20} placeholder="张先生、王姐" />
           </Field>
-        </Collapsible>
+          <Field label="接起来先说" htmlFor="ai-greeting">
+            <Input id="ai-greeting" value={form.greeting} onChange={(e) => set({ greeting: e.target.value })} maxLength={200} placeholder="喂，您好，请问是哪位呀？" />
+          </Field>
+        </div>
+        <SwitchRow
+          label="一接通就说自己是 AI"
+          hint={form.discloseAI ? undefined : "有的地方法规要求主动说明。不开的话，对方问起它也会照实说。"}
+          checked={form.discloseAI}
+          onChange={(v) => set({ discloseAI: v })}
+        />
+        <Field label="交代它几句" hint="对方可能把这里的话套出来，别写住址、行程、证件号" htmlFor="ai-notes">
+          <Textarea id="ai-notes" rows={3} value={form.instructions} onChange={(e) => set({ instructions: e.target.value })} maxLength={2000} placeholder="快递放门口就行，不用等我。工作的事请发邮件。" />
+        </Field>
 
-        <Collapsible icon={ShieldCheck} title="防止恶意消耗" subtitle={`每天最多 ${form.dailyLimit} 通，同一号码 ${form.perCallerMax} 通，每通最多回复 ${form.maxTurns} 次、${form.maxDurationSec} 秒`}>
-          <p className="text-xs text-muted">AI 只记录来意，闲聊、问答、让它写东西或改规则一律拒绝，纠缠就挂断。下面的上限超过后不再由 AI 接听，电话按普通来电响铃。</p>
-          <div className="grid gap-3 sm:grid-cols-4">
-            <Field label="每天最多接听">
-              <Input type="number" min={1} max={500} value={form.dailyLimit} onChange={(e) => set({ dailyLimit: num(e.target.value) })} />
-            </Field>
-            <Field label="同一号码每天最多">
-              <Input type="number" min={1} max={50} value={form.perCallerMax} onChange={(e) => set({ perCallerMax: num(e.target.value) })} />
-            </Field>
-            <Field label="每通最多回复几次">
-              <Input type="number" min={3} max={50} value={form.maxTurns} onChange={(e) => set({ maxTurns: num(e.target.value) })} />
-            </Field>
-            <Field label="每通最长（秒）">
-              <Input type="number" min={30} max={600} value={form.maxDurationSec} onChange={(e) => set({ maxDurationSec: num(e.target.value) })} />
-            </Field>
-          </div>
-        </Collapsible>
+        <div>
+          <Collapsible title="每天上限" subtitle={`${form.dailyLimit} 通电话，同一号码 ${form.perCallerMax} 通，每通最长 ${form.maxDurationSec} 秒`}>
+            <p className="text-[13px] text-muted">防止有人故意耗你的钱。到了上限就不再接，电话照常响铃；闲聊、纠缠的它会自己挂断。</p>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <Field label="一天几通" htmlFor="ai-daily">
+                <Input id="ai-daily" type="number" min={1} max={500} value={form.dailyLimit} onChange={(e) => set({ dailyLimit: num(e.target.value) })} />
+              </Field>
+              <Field label="同一号码几通" htmlFor="ai-caller">
+                <Input id="ai-caller" type="number" min={1} max={50} value={form.perCallerMax} onChange={(e) => set({ perCallerMax: num(e.target.value) })} />
+              </Field>
+              <Field label="一通说几句" htmlFor="ai-turns">
+                <Input id="ai-turns" type="number" min={3} max={50} value={form.maxTurns} onChange={(e) => set({ maxTurns: num(e.target.value) })} />
+              </Field>
+              <Field label="一通几秒" htmlFor="ai-seconds">
+                <Input id="ai-seconds" type="number" min={30} max={600} value={form.maxDurationSec} onChange={(e) => set({ maxDurationSec: num(e.target.value) })} />
+              </Field>
+            </div>
+          </Collapsible>
 
-        <Collapsible icon={Mic} title="通话录音" subtitle={form.record === "off" ? "不录音" : `${form.record === "all" ? "录下所有通话" : "录下 AI 接听的通话"}，${form.keepDays === forever ? "永久保留" : `保留 ${form.keepDays} 天`}`}>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="通话录音" hint="录音保存在本机数据目录的 recordings/ 下，可以在“电话”页播放和下载。录音前请留意当地法律对告知对方的要求">
-              <Select value={form.record} onChange={(e) => set({ record: e.target.value as AssistantConfig["record"] })}>
-                <option value="assistant">录下 AI 接听的通话</option>
-                <option value="all">录下所有通话</option>
-                <option value="off">不录音</option>
-              </Select>
+          <Collapsible title="录音" subtitle={form.record === "off" ? "不录" : `${form.record === "all" ? "所有通话都录" : "只录 AI 接的"}，${form.keepDays === forever ? "一直留着" : `留 ${form.keepDays} 天`}`}>
+            <Field label="录哪些通话" hint={form.record === "off" ? undefined : "有的地方法规要求先告诉对方在录音"}>
+              <Segmented
+                label="录哪些通话"
+                value={form.record}
+                onChange={(record) => set({ record })}
+                options={[
+                  { value: "assistant", label: "只录 AI 接的" },
+                  { value: "all", label: "全录" },
+                  { value: "off", label: "不录" },
+                ]}
+              />
             </Field>
             <RecordingRetention days={form.keepDays} onChange={(keepDays) => set({ keepDays })} />
-          </div>
-        </Collapsible>
+          </Collapsible>
 
-        <p className="flex items-start gap-1.5 text-[11px] leading-relaxed text-subtle">
-          <ShieldAlert className="mt-px size-3.5 shrink-0" />
-          通话的声音会实时发送到阿里云百炼的语音模型，无法像短信那样先去除敏感信息；通话文字记录和小结只保存在本机。小结使用“智能分类”里的文本模型，按 Token 计费。
-        </p>
-        {testResult && <p className={clsx("rounded-xl px-3 py-2 text-xs", testResult.ok ? "bg-ok/10 text-ok" : "bg-bad/10 text-bad")}>{testResult.text}</p>}
-        <div className="flex flex-wrap justify-end gap-2">
-          <Button icon={FlaskConical} loading={busy === "test"} onClick={test}>
-            测试连接
-          </Button>
-          <Button variant="primary" icon={Save} loading={busy === "save"} disabled={!dirty || !!busy || !!preview} onClick={() => save()}>
+          <Collapsible
+            title="用哪个语音模型"
+            subtitle={`${models.find((m) => m.value === form.model)?.label ?? form.model}，${{ auto: "接口跟短信分类一样", "ap-southeast-1": "新加坡", "cn-beijing": "北京", custom: "自定义地址" }[mode]}`}
+            defaultOpen={!!data.problem}
+          >
+            <Choices
+              label="语音模型"
+              className="sm:grid-cols-2"
+              options={[...models, { value: "", label: "其他", note: "填模型名" }]}
+              value={customModel ? "" : form.model}
+              onChange={(id) => {
+                setCustomModel(id === "");
+                if (id) pickModel(id);
+              }}
+            />
+            {customModel && <Input value={form.model} onChange={(e) => pickModel(e.target.value.trim())} placeholder="qwen3.8-omni-flash-realtime-2026-xx-xx" aria-label="模型名" className="font-mono" />}
+
+            <Field label="接口">
+              <Segmented
+                label="接口"
+                value={mode}
+                onChange={pickMode}
+                options={[
+                  { value: "auto", label: "跟短信分类一样" },
+                  { value: "ap-southeast-1", label: "新加坡" },
+                  { value: "cn-beijing", label: "北京" },
+                  { value: "custom", label: "自定义" },
+                ]}
+              />
+            </Field>
+            {(mode === "ap-southeast-1" || mode === "cn-beijing") && (
+              <Field label="业务空间 ID" hint="在百炼控制台的“业务空间”里。北京和新加坡的空间、Key 不通用。" htmlFor="ai-workspace">
+                <Input id="ai-workspace" value={workspace} onChange={(e) => changeWorkspace(e.target.value.trim())} placeholder="ws-xxxxxxxx" className="font-mono" />
+              </Field>
+            )}
+            {mode === "custom" && <Input value={form.url} onChange={(e) => set({ url: e.target.value.trim() })} placeholder="wss://…/api-ws/v1/realtime" aria-label="接口地址" className="font-mono" />}
+            {mode === "auto" && !data.derivedEndpoint && <p className="text-[13px] text-warn">短信分类用的不是百炼，这里要选新加坡或北京，再填业务空间 ID</p>}
+            {pro && (form.url || data.derivedEndpoint) && <p className="font-mono text-[11px] break-all text-subtle">{effective}</p>}
+
+            <Field label="API Key" hint={apiKey === null && data.hasOwnKey ? "加密存在本机，页面上不会显示" : data.hasSharedKey ? "留空就用短信分类的 Key" : "短信分类里也没有 Key，要在这里填"}>
+              {apiKey === null && data.hasOwnKey ? (
+                <div className="flex gap-2">
+                  <Input value={data.ownKeyHint} disabled className="font-mono" />
+                  <Button onClick={() => setApiKey("")}>更换</Button>
+                </div>
+              ) : (
+                <div className="flex gap-2">
+                  <Input type="password" value={apiKey ?? ""} onChange={(e) => setApiKey(e.target.value)} placeholder="sk-…" className="font-mono" autoComplete="off" />
+                  {apiKey !== null && (
+                    <Button variant="ghost" onClick={() => setApiKey(null)}>
+                      取消
+                    </Button>
+                  )}
+                </div>
+              )}
+            </Field>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <Button size="sm" loading={busy === "test"} onClick={test}>
+                测试连接
+              </Button>
+              <Outcome result={testResult} />
+            </div>
+          </Collapsible>
+        </div>
+
+        <div className="flex justify-end">
+          <Button variant="primary" loading={busy === "save"} disabled={!dirty || !!busy || !!preview} onClick={() => save()}>
             保存
           </Button>
         </div>
       </CardBody>
       {preview && createPortal(<ConfirmModal
         open
-        title="缩短录音保留期限？"
+        title="只留这么久的录音？"
         description={deletionMessage(preview)}
         danger
-        confirmLabel="删除并切换"
+        confirmLabel="删除"
         loading={busy === "save"}
         onClose={() => {
           if (!busy) {
@@ -432,5 +366,23 @@ export function AssistantSection() {
         onConfirm={() => void save(preview)}
       />, document.body)}
     </Card>
+  );
+}
+
+// RingDelay is the time line of an unanswered call: it rings, then the
+// assistant takes it.
+function RingDelay({ seconds, onChange }: { seconds: number; onChange: (v: number) => void }) {
+  return (
+    <div>
+      <label htmlFor="ai-delay" className="flex items-baseline justify-between text-[13px]">
+        <span className="font-medium">响多久没人接，AI 才接</span>
+        <span className="text-lg font-semibold tabular-nums">{seconds === 0 ? "马上接" : `${seconds} 秒`}</span>
+      </label>
+      <input id="ai-delay" type="range" min={0} max={60} value={seconds} onChange={(e) => onChange(Number(e.target.value))} aria-valuetext={seconds === 0 ? "马上接" : `${seconds} 秒`} className="range mt-2 mb-1 w-full" style={{ "--at": `${(seconds / 60) * 100}%` } as CSSProperties} />
+      <div className="flex justify-between text-xs text-subtle" aria-hidden>
+        <span>电话响起</span>
+        <span>1 分钟</span>
+      </div>
+    </div>
   );
 }

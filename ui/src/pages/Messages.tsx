@@ -2,16 +2,17 @@ import clsx from "clsx";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { AlertCircle, ArrowLeft, Check, Copy, Download, Inbox, Loader2, MessageSquarePlus, MessagesSquare, MoreHorizontal, Paperclip, Phone, RotateCw, ScrollText, Search, Send, ShieldCheck, Tags, Trash2, UserPlus, X } from "lucide-react";
+import { AlertCircle, ArrowLeft, Copy, Download, Inbox, Loader2, MoreHorizontal, Paperclip, Phone, RotateCw, ScrollText, Search, ShieldCheck, SquarePen, Trash2, UserPlus, X } from "lucide-react";
 import { api, type ClassifierSettings, type Conversation, type Finding, type Message, type MMSPart, type Page, type Status } from "../lib/api";
 import { useStatus } from "../lib/hooks";
 import { bytes, dateTime, shortTime } from "../lib/format";
-import { categoryStyle, sourceLabel } from "../lib/categories";
-import { deviceName, knownDevices, sendState } from "../lib/devices";
+import { sourceLabel } from "../lib/categories";
+import { knownDevices, sendState } from "../lib/devices";
 import { isPersonalNumber, smsParts } from "../lib/sms";
 import { usePrefs } from "../lib/prefs";
-import { Badge, Button, Card, ConfirmModal, Empty, IconButton, Input, Select, Spinner, Textarea, useToast } from "../components/ui";
-import { CategoryChip, CodePill, SenderAvatar, preview } from "../components/MessageParts";
+import { Badge, Button, Card, ConfirmModal, Count, Empty, IconButton, Input, Segmented, Spinner, Textarea, useToast } from "../components/ui";
+import { CardDot, CardName } from "../components/DeviceIdentity";
+import { CategoryMark, CodePill, SenderAvatar, preview } from "../components/MessageParts";
 import { NewMessageModal } from "../components/NewMessage";
 import { ContactModal } from "../components/ContactModal";
 import { Popover } from "../components/Popover";
@@ -65,7 +66,6 @@ export function Messages() {
     getNextPageParam: (last) => (last.page * last.pageSize < last.total ? last.page + 1 : undefined),
   });
   const items = useMemo(() => list.data?.pages.flatMap((p) => p.items) ?? [], [list.data]);
-  const total = list.data?.pages[0]?.total ?? 0;
   const categories = Object.entries(status?.messages.categories ?? {}).sort((a, b) => b[1] - a[1]);
   const pending = status?.messages.pending ?? 0;
   const isOpen = openDevice !== null && openPeer !== null;
@@ -74,84 +74,79 @@ export function Messages() {
   const close = () => update({ d: null, peer: null });
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">短信</h1>
-          <p className="mt-0.5 text-sm text-muted">
-            {total} 个会话
-            {device && ` · ${deviceName(status, device)}`}
-            {since === "today" && " · 今天收到的"}
-            {category && ` · ${category === "-" ? "待分类" : category.split(",").join("、")}`}
-            {unread && " · 有未读"}
-          </p>
-        </div>
-        <Button variant="primary" size="sm" icon={MessageSquarePlus} onClick={() => setComposing(true)} disabled={!devices.length}>
+    <div className="space-y-5">
+      <div className={clsx("flex flex-wrap items-center gap-x-4 gap-y-3", isOpen && "max-lg:hidden")}>
+        <h1 className="mr-auto text-[28px] font-semibold tracking-tight">短信</h1>
+        {multi && (
+          <Segmented
+            size="sm"
+            className="max-sm:order-3"
+            label="按 SIM 卡筛选"
+            value={device}
+            onChange={(id) => update({ device: id })}
+            options={[
+              { value: "", label: "全部" },
+              ...devices.map((d) => ({
+                value: d.id,
+                label: (
+                  <>
+                    <CardDot id={d.id} size="sm" />
+                    <span className="max-w-24 truncate">{d.name}</span>
+                  </>
+                ),
+              })),
+            ]}
+          />
+        )}
+        <Button variant="primary" icon={SquarePen} className="max-sm:order-2" onClick={() => setComposing(true)} disabled={!devices.length}>
           新短信
         </Button>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,400px)_minmax(0,1fr)]">
-        <Card className={clsx("flex flex-col lg:h-[calc(100vh-10.5rem)]", isOpen && "hidden lg:flex")}>
-          <div className="space-y-3 border-b border-line p-3">
-            <div className="flex gap-2">
-              <div className="relative min-w-0 flex-1">
-                <Search className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-subtle" />
-                <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="搜索号码或内容" className="pl-10" />
-                {search && <IconButton icon={X} label="清除搜索" onClick={() => setSearch("")} className="absolute top-0.5 right-0.5" />}
-              </div>
-              {multi && (
-                <div className="w-32 shrink-0">
-                  <Select value={device} onChange={(e) => update({ device: e.target.value })} aria-label="按设备筛选">
-                    <option value="">全部设备</option>
-                    {devices.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.name}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-              )}
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]">
+        <Card className={clsx("flex flex-col lg:h-[calc(100vh-8.25rem)]", isOpen && "max-lg:hidden")}>
+          <div className="border-b border-line p-3 pb-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-subtle" />
+              <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="搜索" aria-label="搜索号码或内容" className="pl-9" />
+              {search && <IconButton icon={X} label="清除搜索" onClick={() => setSearch("")} className="absolute top-0.5 right-0.5" />}
             </div>
-            <div className="scroll-thin -mx-1 flex gap-1.5 overflow-x-auto px-1 pb-0.5">
+            <div className="scroll-thin -mx-1 mt-2 flex overflow-x-auto px-1">
               <FilterChip active={!category && !unread && !since} onClick={() => update({ category: null, unread: null, since: null })}>
                 全部
               </FilterChip>
               <FilterChip active={unread} onClick={() => update({ unread: unread ? null : "1" })}>
-                未读 {status?.messages.unread ? status.messages.unread : ""}
+                未读
               </FilterChip>
-              {categories.map(([name, n]) => (
-                <FilterChip key={name} active={category === name} dot={categoryStyle(name).dot} onClick={() => update({ category: category === name ? null : name, since: null })}>
-                  {name} <span className="text-subtle">{n}</span>
-                </FilterChip>
-              ))}
               {(category.includes(",") || since) && (
                 <FilterChip active onClick={() => update({ category: null, since: null })}>
-                  {since === "today" && "今天 · "}
-                  {category ? category.split(",").join("、") : "全部"}
-                  <X className="size-3" />
+                  {[since === "today" && "今天的", category && category.split(",").join("、")].filter(Boolean).join("")}
+                  <X className="size-3.5" />
                 </FilterChip>
               )}
+              {categories.map(([name]) => (
+                <FilterChip key={name} active={category === name} onClick={() => update({ category: category === name ? null : name, since: null })}>
+                  {name}
+                </FilterChip>
+              ))}
               {pending > 0 && (
                 <FilterChip active={category === "-"} onClick={() => update({ category: category === "-" ? null : "-" })}>
-                  待分类 <span className="text-subtle">{pending}</span>
+                  待分类
                 </FilterChip>
               )}
             </div>
           </div>
-          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto p-2">
+          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
             {list.isPending ? (
               <div className="flex h-40 items-center justify-center">
                 <Spinner />
               </div>
             ) : items.length === 0 ? (
-              <Empty icon={Inbox} title={q || category || since || unread || device ? "没有符合条件的会话" : "还没有短信"}>
-                {q || category || since || unread || device ? "换个关键词或筛选条件试试。" : "模组收到的短信会按号码汇总在这里。"}
-              </Empty>
+              <Empty icon={Inbox} title={q || category || since || unread || device ? "没有找到" : "还没有短信"} />
             ) : (
-              <div className="space-y-0.5">
+              <div>
                 {items.map((c) => (
-                  <ConversationRow key={c.deviceId + "|" + c.peer} c={c} status={status} multi={multi} active={c.deviceId === openDevice && c.peer === openPeer} onClick={() => open(c)} />
+                  <ConversationRow key={c.deviceId + "|" + c.peer} c={c} active={c.deviceId === openDevice && c.peer === openPeer} onClick={() => open(c)} />
                 ))}
                 {list.hasNextPage && (
                   <div className="py-3 text-center">
@@ -166,15 +161,7 @@ export function Messages() {
         </Card>
 
         <div className={clsx(!isOpen && "hidden lg:block")}>
-          {isOpen ? (
-            <Thread key={openDevice + "|" + openPeer} deviceId={openDevice!} peer={openPeer!} status={status} multi={multi} onBack={close} />
-          ) : (
-            <Card className="flex h-[calc(100vh-10.5rem)] items-center justify-center">
-              <Empty icon={MessagesSquare} title="选择一个会话">
-                短信按“设备 + 号码”汇总成会话。打开会话可以查看往来记录并直接回复。
-              </Empty>
-            </Card>
-          )}
+          {isOpen && <Thread key={openDevice + "|" + openPeer} deviceId={openDevice!} peer={openPeer!} status={status} onBack={close} />}
         </div>
       </div>
 
@@ -193,53 +180,53 @@ export function Messages() {
   );
 }
 
-function FilterChip({ active, onClick, children, dot }: { active: boolean; onClick: () => void; children: ReactNode; dot?: string }) {
+function FilterChip({ active, onClick, children }: { active: boolean; onClick: () => void; children: ReactNode }) {
   return (
     <button
       type="button"
+      aria-pressed={active}
       onClick={onClick}
-      className={clsx(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap ring-1 transition ring-inset",
-        active ? "bg-accent/12 text-fg ring-accent/40" : "bg-panel-2 text-muted ring-line hover:text-fg",
-      )}
+      className={clsx("inline-flex h-7 shrink-0 items-center gap-1 rounded px-2.5 text-[13px] whitespace-nowrap transition", active ? "bg-accent/10 font-medium text-accent" : "text-muted hover:text-fg")}
     >
-      {dot && <span className={`size-1.5 rounded-full ${dot}`} />}
       {children}
     </button>
   );
 }
 
-function ConversationRow({ c, status, multi, active, onClick }: { c: Conversation; status?: Status; multi: boolean; active: boolean; onClick: () => void }) {
+function ConversationRow({ c, active, onClick }: { c: Conversation; active: boolean; onClick: () => void }) {
   const last = c.last;
   const outgoing = last.direction === "out";
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={clsx("flex w-full gap-3 rounded-2xl px-3 py-3 text-left transition outline-none focus-visible:ring-2 focus-visible:ring-accent/60", active ? "bg-accent/10 ring-1 ring-accent/25" : "hover:bg-panel-2")}
-    >
-      <SenderAvatar message={{ ...last, category: outgoing ? "个人消息" : last.category, avatar: c.avatar }} />
-      <div className="min-w-0 flex-1">
+    <div className={clsx("group relative flex gap-3 pl-3", active ? "bg-accent/10" : "hover:bg-panel-2")}>
+      {/* Covers the row; the code to copy sits on top of it. */}
+      <button type="button" aria-label={[displayPeer(c), c.unread > 0 && `${c.unread} 条未读`, (outgoing ? "我：" : "") + preview(last), shortTime(c.lastAt)].filter(Boolean).join("，")} aria-current={active ? "true" : undefined} onClick={onClick} className="absolute inset-0 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent" />
+      <span className="pt-3">
+        <SenderAvatar message={{ ...last, category: outgoing ? "个人消息" : last.category, avatar: c.avatar }} />
+      </span>
+      <div className="min-w-0 flex-1 border-b border-line py-2.5 pr-3 group-last:border-b-0">
         <div className="flex items-center gap-2">
-          <span className={clsx("truncate text-sm", c.unread ? "font-semibold" : "font-medium text-fg/90")}>{displayPeer(c)}</span>
-          {multi && <DeviceTag name={deviceName(status, c.deviceId)} />}
-          <span className="ml-auto shrink-0 text-[11px] text-subtle tabular-nums">{shortTime(c.lastAt)}</span>
+          <span className={clsx("truncate text-[15px]", c.unread ? "font-semibold" : "font-medium")}>{displayPeer(c)}</span>
+          <span className="ml-auto shrink-0 text-xs text-subtle tabular-nums">{shortTime(c.lastAt)}</span>
         </div>
-        <div className="mt-0.5 flex items-start gap-2">
-          <p className={clsx("line-clamp-2 flex-1 text-[13px] leading-relaxed", c.unread ? "text-fg/85" : "text-muted")}>
+        <div className="flex items-start gap-2">
+          <p className="line-clamp-2 flex-1 text-sm leading-snug text-muted">
             {outgoing && last.status === "failed" && <AlertCircle className="mr-1 -mt-0.5 inline size-3.5 text-bad" />}
-            {outgoing && <span className="text-subtle">我：</span>}
+            {outgoing && "我："}
             {preview(last)}
           </p>
-          {c.unread > 0 && <span className="bg-gradient-accent mt-0.5 min-w-5 shrink-0 rounded-full px-1.5 text-center text-[11px] leading-5 font-semibold text-white">{c.unread > 99 ? "99+" : c.unread}</span>}
+          {c.unread > 0 && <Count n={c.unread} className="mt-0.5" />}
         </div>
-        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-          {!outgoing && last.category && <CategoryChip name={last.category} />}
-          {!outgoing && last.code && <CodePill code={last.code} />}
-          {c.total > 1 && <span className="text-[11px] text-subtle">{c.total} 条</span>}
+        <div className="mt-1 flex flex-wrap items-center gap-2 empty:hidden">
+          <CardName id={c.deviceId} />
+          {!outgoing && <CategoryMark name={last.category} />}
+          {!outgoing && last.code && (
+            <span className="relative">
+              <CodePill code={last.code} />
+            </span>
+          )}
         </div>
       </div>
-    </button>
+    </div>
   );
 }
 
@@ -247,20 +234,15 @@ function displayPeer(c: Conversation): string {
   return c.name || (c.last.direction === "in" ? c.last.sender || c.peer : c.peer);
 }
 
-function DeviceTag({ name }: { name: string }) {
-  return <span className="max-w-24 shrink-0 truncate rounded-md bg-panel-2 px-1.5 py-0.5 text-[10px] font-medium text-muted ring-1 ring-line">{name}</span>;
-}
-
 // ---------------- Thread ----------------
 
-function Thread({ deviceId, peer, status, multi, onBack }: { deviceId: string; peer: string; status?: Status; multi: boolean; onBack: () => void }) {
+function Thread({ deviceId, peer, status, onBack }: { deviceId: string; peer: string; status?: Status; onBack: () => void }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const toast = useToast();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const device = status?.devices.find((d) => d.id === deviceId);
 
   const thread = useInfiniteQuery({
     queryKey: ["thread", deviceId, peer],
@@ -308,19 +290,14 @@ function Thread({ deviceId, peer, status, multi, onBack }: { deviceId: string; p
   const [adding, setAdding] = useState(false);
 
   return (
-    <Card className="animate-in flex h-[calc(100vh-10.5rem)] min-h-[480px] flex-col">
+    <Card className="flex h-[calc(100dvh-10.5rem)] min-h-[480px] flex-col lg:h-[calc(100vh-8.25rem)]">
       <div className="flex items-center gap-3 border-b border-line px-4 py-3">
         <IconButton icon={ArrowLeft} label="返回会话列表" onClick={onBack} className="lg:hidden" />
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h2 className="truncate text-[15px] font-semibold tracking-tight">{named?.name || number}</h2>
-            {lastIncoming?.category && <CategoryChip name={lastIncoming.category} />}
-          </div>
-          <p className="truncate text-xs text-muted">
-            {named?.name ? `${number} · ` : ""}
-            {multi || device ? `经由 ${deviceName(status, deviceId)}` : ""}
-            {device?.identity.number ? `（本机 ${device.identity.number}）` : ""}
-            {thread.data ? ` · 共 ${thread.data.pages[0].total} 条` : ""}
+          <h2 className="truncate text-[17px] font-semibold tracking-tight">{named?.name || number}</h2>
+          <p className="flex items-center gap-2 text-[13px] text-muted tabular-nums">
+            {named?.name && <span className="truncate">{number}</span>}
+            <CardName id={deviceId} />
           </p>
         </div>
         {isPersonalNumber(peer) && <IconButton icon={Phone} label="拨打电话" onClick={() => navigate(`/calls?to=${encodeURIComponent(peer)}&d=${encodeURIComponent(deviceId)}`)} />}
@@ -335,7 +312,7 @@ function Thread({ deviceId, peer, status, multi, onBack }: { deviceId: string; p
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
         }}
-        className="scroll-thin min-h-0 flex-1 space-y-1 overflow-y-auto px-4 py-4"
+        className="scroll-thin min-h-0 flex-1 space-y-1.5 overflow-y-auto px-4 py-4"
       >
         {thread.hasNextPage && (
           <div className="pb-2 text-center">
@@ -399,11 +376,7 @@ function DayDivider({ at }: { at: string }) {
           ? `${d.getMonth() + 1}月${d.getDate()}日`
           : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
   return (
-    <div className="flex items-center gap-3 py-3">
-      <div className="h-px flex-1 bg-line" />
-      <span className="text-[11px] font-medium text-subtle">{label}</span>
-      <div className="h-px flex-1 bg-line" />
-    </div>
+    <p className="pt-4 pb-1 text-center text-xs text-subtle first:pt-0">{label}</p>
   );
 }
 
@@ -417,15 +390,15 @@ function Bubble({ m }: { m: Message }) {
       <div className={clsx("max-w-[85%] sm:max-w-[75%]", out && "items-end")}>
         <div
           className={clsx(
-            "rounded-2xl px-3.5 py-2.5 text-[14px] leading-relaxed break-words whitespace-pre-wrap select-text",
-            out ? "bg-gradient-accent rounded-br-md text-white shadow-lg shadow-cyan-500/10" : "rounded-bl-md bg-panel-2 ring-1 ring-line",
+            "rounded-lg px-3.5 py-2 text-[15px] leading-relaxed break-words whitespace-pre-wrap select-text",
+            out ? "bg-accent-fill text-white" : "bg-line",
             out && m.status === "failed" && "opacity-70",
           )}
         >
           {m.binary ? <span className="font-mono text-xs">{m.body}</span> : m.kind === "mms" ? <MMSBody m={m} /> : m.body || <span className="text-subtle">（无内容）</span>}
         </div>
-        <div className={clsx("mt-1 flex flex-wrap items-center gap-1.5 px-1 text-[11px] text-subtle", out && "justify-end")}>
-          {!out && m.category && <CategoryChip name={m.category} />}
+        <div className={clsx("mt-1 flex flex-wrap items-center gap-2 px-1 text-xs text-subtle", out && "justify-end")}>
+          {!out && <CategoryMark name={m.category} />}
           {!out && m.code && <CodePill code={m.code} />}
           {!m.complete && <span className="text-warn">分段不完整</span>}
           <span title={dateTime(m.sentAt)}>{time}</span>
@@ -459,10 +432,7 @@ function MMSBody({ m }: { m: Message }) {
     const parts = (m.mmsParts ?? []).filter((p) => p.contentType !== "application/smil");
     return (
       <div className="space-y-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="info">彩信</Badge>
-          {m.body && <span className="font-medium">{m.body}</span>}
-        </div>
+        {m.body && <p className="font-medium">{m.body}</p>}
         {parts.length === 0 && <p className="text-subtle">（彩信里没有内容）</p>}
         {parts.map((p) => (
           <MMSPartView key={p.id} part={p} />
@@ -472,8 +442,7 @@ function MMSBody({ m }: { m: Message }) {
   }
   return (
     <div>
-      <Badge tone="info">彩信</Badge>
-      <p className="mt-1">{m.body || "（无主题）"}</p>
+      <p className="font-medium">彩信{m.body && `：${m.body}`}</p>
       <p className="mt-1 text-xs text-muted">
         {m.mmsSize ? bytes(m.mmsSize) : ""}
         {m.mmsExpiry ? `${m.mmsSize ? " · " : ""}${expired ? "已于" : "有效期至"} ${dateTime(m.mmsExpiry)}${expired ? " 过期" : ""}` : ""}
@@ -486,10 +455,10 @@ function MMSBody({ m }: { m: Message }) {
       )}
       {m.mmsUrl ? (
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" icon={Download} loading={downloading} onClick={download}>
+          <Button size="sm" icon={Download} loading={downloading} onClick={download}>
             {downloading ? "正在下载" : m.mmsState === "failed" ? "重新下载" : "下载彩信"}
           </Button>
-          <span className="text-xs text-subtle">{downloading ? "通过模组的彩信网络下载，一般要十几秒到一分钟" : "通过模组用运营商的彩信网络下载，会用一点流量"}</span>
+          <span className="text-xs text-subtle">{downloading ? "要十几秒到一分钟" : "会用一点流量"}</span>
         </div>
       ) : (
         <p className="mt-1 text-xs text-subtle">这条通知没有下载地址</p>
@@ -503,11 +472,11 @@ function MMSPartView({ part }: { part: MMSPart }) {
   if (part.contentType.startsWith("image/") && part.contentType !== "image/vnd.wap.wbmp")
     return (
       <a href={part.url} target="_blank" rel="noopener noreferrer" className="block">
-        <img src={part.url} alt={part.name || "彩信图片"} loading="lazy" className="max-h-80 max-w-full rounded-xl bg-white object-contain ring-1 ring-line" />
+        <img src={part.url} alt={part.name || "彩信图片"} loading="lazy" className="max-h-80 max-w-full rounded-md bg-white object-contain ring-1 ring-line" />
       </a>
     );
   return (
-    <a href={part.url} download className="inline-flex items-center gap-1.5 rounded-lg bg-panel px-2.5 py-1.5 text-xs ring-1 ring-line hover:ring-line-strong">
+    <a href={part.url} download className="inline-flex items-center gap-1.5 rounded-md bg-panel px-2.5 py-1.5 text-xs text-fg hover:underline">
       <Paperclip className="size-3.5" />
       {part.name || part.contentType}
       <span className="text-subtle">{bytes(part.size)}</span>
@@ -526,13 +495,7 @@ function SendStatus({ m }: { m: Message }) {
         发送中
       </span>
     );
-  if (m.status === "sent")
-    return (
-      <span className="flex items-center gap-0.5 text-ok" title="已提交给运营商">
-        <Check className="size-3" />
-        已发送
-      </span>
-    );
+  if (m.status !== "failed") return null;
   return (
     <span className="flex items-center gap-1.5 text-bad" title={m.error}>
       <AlertCircle className="size-3" />
@@ -540,7 +503,7 @@ function SendStatus({ m }: { m: Message }) {
       <button
         type="button"
         disabled={busy}
-        className="inline-flex items-center gap-0.5 rounded-md px-1 font-medium text-accent hover:bg-accent/10"
+        className="inline-flex items-center gap-0.5 font-medium text-accent hover:underline"
         onClick={async () => {
           setBusy(true);
           try {
@@ -602,31 +565,30 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
           {m.direction === "in" && (
             <>
               <div className="px-2 py-1.5">
-                <div className="mb-1 flex items-center gap-1.5 text-xs text-muted">
-                  <Tags className="size-3.5" />
-                  分类{m.category && `（${sourceLabel[m.categorySource] ?? ""}判定）`}
-                </div>
-                <Select
-                  value={m.category}
-                  onChange={async (e) => {
-                    try {
-                      await api.patch(`/api/messages/${m.id}`, { category: e.target.value });
-                      toast.ok(`已改为“${e.target.value}”`);
-                      refresh();
-                    } catch (err) {
-                      toast.error((err as Error).message);
-                    }
-                    close();
-                  }}
-                  className="h-8 text-xs"
-                >
-                  {!m.category && <option value="">（待分类）</option>}
+                <p className="mb-1 px-1 text-xs text-muted">分类{m.category && pro && `（${sourceLabel[m.categorySource] ?? ""}判定）`}</p>
+                <div className="grid grid-cols-2 gap-0.5">
                   {(classifier?.categories ?? []).map((c) => (
-                    <option key={c.name} value={c.name}>
+                    <button
+                      key={c.name}
+                      type="button"
+                      aria-pressed={c.name === m.category}
+                      onClick={async () => {
+                        close();
+                        if (c.name === m.category) return;
+                        try {
+                          await api.patch(`/api/messages/${m.id}`, { category: c.name });
+                          toast.ok(`已改为“${c.name}”`);
+                          refresh();
+                        } catch (err) {
+                          toast.error((err as Error).message);
+                        }
+                      }}
+                      className={clsx("truncate rounded px-2 py-1 text-left text-[13px]", c.name === m.category ? "bg-accent/10 font-medium text-accent" : "hover:bg-panel-2")}
+                    >
                       {c.name}
-                    </option>
+                    </button>
                   ))}
-                </Select>
+                </div>
               </div>
               <MenuItem
                 icon={ScrollText}
@@ -635,7 +597,7 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
                   close();
                 }}
               >
-                分类依据
+                为什么这样分
               </MenuItem>
             </>
           )}
@@ -645,7 +607,7 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
             </MenuItem>
           )}
           {redacted && <RedactedPreview id={m.id} />}
-          {pro && <p className="px-2 text-[11px] text-subtle">编号 {m.id} · 入库 {dateTime(m.receivedAt)} · {m.parts} 段</p>}
+          {pro && <p className="px-2 text-xs text-subtle">编号 {m.id} · 入库 {dateTime(m.receivedAt)} · {m.parts} 段</p>}
           <MenuItem
             icon={Trash2}
             danger
@@ -682,7 +644,7 @@ function BubbleMenu({ m, open, setOpen, align }: { m: Message; open: boolean; se
 
 function MenuItem({ icon: Icon, onClick, children, danger }: { icon: typeof Copy; onClick: () => void; children: ReactNode; danger?: boolean }) {
   return (
-    <button type="button" onClick={onClick} className={clsx("flex w-full items-center gap-2 rounded-xl px-2 py-1.5 text-left text-[13px] transition hover:bg-panel-2", danger ? "text-bad" : "text-fg")}>
+    <button type="button" onClick={onClick} className={clsx("flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-left text-sm hover:bg-panel-2", danger ? "text-bad" : "text-fg")}>
       <Icon className="size-4" />
       {children}
     </button>
@@ -698,8 +660,8 @@ function RedactedPreview({ id }: { id: number }) {
   if (!data) return null;
   return (
     <div className="space-y-1.5 px-2">
-      <div className="flex flex-wrap gap-1">{data.findings.length === 0 ? <Badge tone="ok">无敏感信息</Badge> : data.findings.map((f) => <Badge key={f.kind} tone="warn">{`${f.kind} ×${f.count}`}</Badge>)}</div>
-      <pre className="max-h-40 overflow-y-auto rounded-lg bg-panel-2 p-2 font-mono text-[11px] whitespace-pre-wrap ring-1 ring-line">{data.text}</pre>
+      <div className="flex flex-wrap gap-1">{data.findings.length === 0 ? <span className="text-xs text-muted">没有敏感信息</span> : data.findings.map((f) => <Badge key={f.kind} tone="warn">{`${f.kind} ×${f.count}`}</Badge>)}</div>
+      <pre className="max-h-40 overflow-y-auto rounded-md bg-panel-2 p-2 font-mono text-[11px] whitespace-pre-wrap">{data.text}</pre>
     </div>
   );
 }
@@ -735,9 +697,9 @@ function Composer({ deviceId, peer, status, onSent }: { deviceId: string; peer: 
   return (
     <div className="border-t border-line p-3">
       {!isPersonalNumber(peer) && (
-        <p className="mb-2 flex items-center gap-1.5 text-[11px] text-warn">
+        <p className="mb-2 flex items-center gap-1.5 text-xs text-warn">
           <AlertCircle className="size-3.5 shrink-0" />
-          这像是服务号码（短号或 106 开头），很多不接收回复，或会按增值业务收费。
+          这像是服务号码，回复可能收不到，也可能另外收费
         </p>
       )}
       <div className="flex items-end gap-2">
@@ -752,19 +714,15 @@ function Composer({ deviceId, peer, status, onSent }: { deviceId: string; peer: 
           }}
           disabled={!can.ok}
           rows={2}
-          placeholder={can.ok ? "输入回复内容，⌘/Ctrl + Enter 发送" : `无法发送：${can.reason}`}
+          aria-label="回复"
+          placeholder={can.ok ? "⌘/Ctrl + Enter 发送" : `发不了：${can.reason}`}
           className="max-h-40 min-h-11 flex-1 resize-none"
         />
-        <Button variant="primary" icon={Send} loading={busy} disabled={!can.ok || !text.trim() || tooLong} onClick={send} className="h-11">
+        <Button variant="primary" loading={busy} disabled={!can.ok || !text.trim() || tooLong} onClick={send} className="h-11">
           发送
         </Button>
       </div>
-      {text && (
-        <p className={clsx("mt-1.5 text-[11px]", tooLong ? "text-bad" : "text-subtle")}>
-          {est.chars} 字 · {est.encoding} · {tooLong ? "超过 10 条上限" : `将分 ${est.parts} 条发送`}
-          {est.parts > 1 && !tooLong && "（对方手机会自动合并）"}
-        </p>
-      )}
+      {est.parts > 1 && <p className={clsx("mt-1.5 text-xs", tooLong ? "text-bad" : "text-muted")}>{tooLong ? `太长了，最多分 10 条，现在是 ${est.parts} 条` : `会分成 ${est.parts} 条发，按 ${est.parts} 条计费`}</p>}
     </div>
   );
 }

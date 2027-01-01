@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { Mic, MicOff } from "lucide-react";
 import { micConstraints, preferredInput, setPreferredInput } from "../lib/callAudio";
-import { Alert, Button, Card, CardBody, CardHeader, Select } from "./ui";
+import { Alert, Button, Select } from "./ui";
 
 // MicCheck lets the user pick the microphone and see its level without a
 // call, so a silent input is found before the other side complains.
-// bare drops the card around it, for use inside another section.
-export function MicCheck({ bare }: { bare?: boolean }) {
+export function MicCheck() {
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
   const [choice, setChoice] = useState(preferredInput());
   const [testing, setTesting] = useState(false);
@@ -76,14 +75,9 @@ export function MicCheck({ bare }: { bare?: boolean }) {
   };
 
   const silent = testing && peak < 0.002;
-  const button = (
-    <Button size="sm" icon={testing ? MicOff : Mic} variant={testing ? "secondary" : "primary"} onClick={testing ? () => stop.current() : start}>
-      {testing ? "停止测试" : "测试麦克风"}
-    </Button>
-  );
-  const body = (
-    <>
-      <Select value={choice} onChange={(e) => pick(e.target.value)}>
+  return (
+    <div className="space-y-3">
+      <Select value={choice} onChange={(e) => pick(e.target.value)} aria-label="麦克风">
         <option value="">系统默认麦克风</option>
         {inputs
           .filter((d) => d.deviceId && d.deviceId !== "default")
@@ -93,30 +87,20 @@ export function MicCheck({ bare }: { bare?: boolean }) {
             </option>
           ))}
       </Select>
-      <div className="h-3 overflow-hidden rounded-full bg-line-strong">
-        <div className="h-full rounded-full bg-ok transition-[width] duration-75" style={{ width: `${Math.min(100, Math.round(level * 140))}%` }} />
+      <div className="flex items-center gap-3">
+        <Button size="sm" icon={testing ? MicOff : Mic} onClick={testing ? () => stop.current() : start}>
+          {testing ? "停止" : "说句话试试"}
+        </Button>
+        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-line" role="meter" aria-label="麦克风音量" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, Math.round(level * 140))}>
+          <div className="h-full bg-ok-fill transition-[width] duration-75" style={{ width: `${Math.min(100, Math.round(level * 140))}%` }} />
+        </div>
       </div>
-      {testing && !silent && <p className="text-xs text-ok">对着麦克风说话，绿色条会跟着跳动。</p>}
       {silent && (
-        <Alert tone="warn" title="还没有检测到声音">
-          请对着麦克风说几句话。如果一直没有反应：macOS 打开“系统设置 → 隐私与安全性 → 麦克风”，确认浏览器已开启；再到“系统设置 → 声音 → 输入”确认选中了正确的麦克风、输入音量不为 0；或者在上面换一个麦克风。
+        <Alert tone="warn" title="没有声音">
+          在 macOS 的“系统设置 → 隐私与安全性 → 麦克风”里打开浏览器，再到“声音 → 输入”确认选对了麦克风、音量不为 0；或者在上面换一个。
         </Alert>
       )}
       {error && <p className="text-xs text-bad">{error}</p>}
-    </>
-  );
-  if (bare) {
-    return (
-      <div className="space-y-3">
-        {body}
-        {button}
-      </div>
-    );
-  }
-  return (
-    <Card>
-      <CardHeader icon={Mic} title="麦克风" subtitle="通话前先确认麦克风有声音" action={button} />
-      <CardBody className="space-y-3 pt-3">{body}</CardBody>
-    </Card>
+    </div>
   );
 }

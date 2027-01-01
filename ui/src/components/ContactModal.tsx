@@ -1,8 +1,8 @@
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ImagePlus, X } from "lucide-react";
+import { Camera } from "lucide-react";
 import { api, type Contact } from "../lib/api";
-import { Button, Field, IconButton, Input, Modal, PeerAvatar, Textarea, useToast } from "./ui";
+import { Button, Field, Input, Modal, PeerAvatar, Textarea, useToast } from "./ui";
 
 export type ContactDraft = Pick<Contact, "name" | "number" | "note" | "avatar"> & { id?: number };
 
@@ -72,7 +72,7 @@ export function ContactModal({ initial, onClose }: { initial: ContactDraft; onCl
       open
       onClose={onClose}
       title={draft.id ? "编辑联系人" : "加入通讯录"}
-      description="通讯录只保存在这台号小助上。短信、通话记录和推送通知里会显示这个名字。"
+      description="只存在这台号小助上"
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
@@ -84,34 +84,30 @@ export function ContactModal({ initial, onClose }: { initial: ContactDraft; onCl
         </>
       }
     >
-      <div className="flex items-center gap-4">
-        <button type="button" onClick={() => picker.current?.click()} className="group relative rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-accent/60" aria-label="选择头像">
+      <div className="flex flex-col items-center gap-1.5">
+        <button type="button" onClick={() => picker.current?.click()} className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent" aria-label={shown ? "换照片" : "添加照片"}>
           {shown ? (
-            <PeerAvatar src={shown} size="xl" />
+            <PeerAvatar src={shown} size="2xl" />
           ) : (
-            <span className="flex size-14 items-center justify-center rounded-2xl bg-panel-2 text-subtle ring-1 ring-line group-hover:text-accent">
-              <ImagePlus className="size-6" />
+            <span className="flex size-20 items-center justify-center rounded-full bg-line text-muted">
+              <Camera className="size-7" strokeWidth={1.5} />
             </span>
           )}
         </button>
-        <div className="min-w-0 flex-1 text-sm">
-          <div className="flex items-center gap-1">
-            <Button size="sm" variant="secondary" onClick={() => picker.current?.click()}>
-              {shown ? "换一张" : "上传头像"}
-            </Button>
-            {shown && <IconButton icon={X} label="移除头像" onClick={() => setAvatar("")} />}
-          </div>
-          <p className="mt-1 text-xs text-subtle">可选，会裁成正方形</p>
-        </div>
+        {shown && (
+          <Button size="sm" variant="ghost" onClick={() => setAvatar("")}>
+            移除照片
+          </Button>
+        )}
       </div>
       <Field label="名字" error={error}>
-        <Input value={draft.name} onChange={set("name")} maxLength={64} placeholder="例如：妈妈、房东王先生" onKeyDown={(e) => e.key === "Enter" && draft.name.trim() && draft.number.trim() && save()} />
+        <Input value={draft.name} onChange={set("name")} maxLength={64} placeholder="妈妈、房东王先生" onKeyDown={(e) => e.key === "Enter" && draft.name.trim() && draft.number.trim() && save()} />
       </Field>
       <Field label="号码">
-        <Input value={draft.number} onChange={set("number")} maxLength={32} inputMode="tel" placeholder="手机号、座机或服务号码" className="font-mono" />
+        <Input value={draft.number} onChange={set("number")} maxLength={32} inputMode="tel" className="tabular-nums" />
       </Field>
-      <Field label="备注">
-        <Textarea value={draft.note} onChange={set("note")} maxLength={500} rows={2} placeholder="可选" />
+      <Field label="备注（可不填）">
+        <Textarea value={draft.note} onChange={set("note")} maxLength={500} rows={2} />
       </Field>
       {/* Last, so the modal focuses the name field rather than this. */}
       <input

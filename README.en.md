@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/f0rmatting/haobot/main/scripts/inst
 
 The script picks the release for your system and CPU, checks its SHA256, puts `haobot-agent` in `/usr/local/bin` (or `~/.local/bin` when that is not writable) and offers to start it. Answer `y` to LAN access on a headless NAS or Raspberry Pi. It then prints the admin UI address and the first password for the user `admin`. The certificate is self-signed: accept it in the browser.
 
-Then, in 设置 (Settings), configure classification (智能分类), push channels (消息推送) and AI answering (AI 接听). Each section has a test button.
+Then, in 设置 (Settings), configure classification (短信分类), push channels (推送) and AI answering (AI 接听). Each section has a test button.
 
 The agent runs in the background and keeps running when you close the terminal. Nothing is set to start with the computer:
 

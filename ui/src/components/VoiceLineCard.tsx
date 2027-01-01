@@ -1,20 +1,20 @@
 import clsx from "clsx";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, CheckCircle2, Cpu, Loader2, Phone, PhoneOff, RotateCcw, Server } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { api, type DeviceStatus, type VoiceLine } from "../lib/api";
 import { ago } from "../lib/format";
 import { lineName, voiceState } from "../lib/devices";
-import { Badge, Button, Card, CardBody, CardHeader, ConfirmModal, useToast } from "./ui";
+import { Button, Card, CardBody, CardHeader, ConfirmModal, Radio, toneText, useToast } from "./ui";
 
-const lines: { id: VoiceLine; icon: typeof Cpu; hint: string }[] = [
-  { id: "host", icon: Server, hint: "主机自己向运营商登记，模组只管上网。声音更清楚。" },
-  { id: "module", icon: Cpu, hint: "用模组自带的 VoLTE 接打电话。主机登记不上时可以先用它。" },
+const lines: { id: VoiceLine; hint: string }[] = [
+  { id: "host", hint: "声音更清楚" },
+  { id: "module", hint: "主机登记不上时先用它" },
 ];
 
 const cost: Record<VoiceLine, string> = {
-  host: "模组会重启一次，这张卡大约 30 秒收不到电话和短信；之后主机还要一两分钟登记，这段时间电话也打不进来。",
-  module: "模组会重启一次，这张卡大约 30 秒收不到电话和短信，之后电话由模组接打。",
+  host: "模组要重启一次，这张卡约 30 秒收不到电话和短信；主机登记还要一两分钟，这段时间电话也打不进来。",
+  module: "模组要重启一次，这张卡约 30 秒收不到电话和短信。",
 };
 
 // VoiceLineCard shows which way a device's calls go, whether they can come
@@ -42,57 +42,40 @@ export function VoiceLineCard({ d }: { d: DeviceStatus }) {
     }
   };
 
-  const StateIcon = { ok: CheckCircle2, info: Loader2, warn: AlertTriangle, bad: PhoneOff, muted: PhoneOff }[now.tone];
   return (
-    <Card glow={now.tone === "bad"}>
-      <CardHeader icon={Phone} title="通话线路" subtitle="这张卡的电话由主机接打，还是由模组接打" action={<Badge tone={now.tone}>{now.label}</Badge>} />
-      <CardBody className="space-y-4 pt-3">
-        <div
-          role="status"
-          className={clsx(
-            "flex items-start gap-3 rounded-2xl px-4 py-3 ring-1",
-            { ok: "bg-ok/8 ring-ok/20", info: "bg-info/8 ring-info/20", warn: "bg-warn/8 ring-warn/20", bad: "bg-bad/8 ring-bad/20", muted: "bg-panel-2 ring-line" }[now.tone],
-          )}
-        >
-          <StateIcon className={clsx("mt-0.5 size-5 shrink-0", now.tone === "info" && "animate-spin", { ok: "text-ok", info: "text-info", warn: "text-warn", bad: "text-bad", muted: "text-muted" }[now.tone])} />
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-medium">{now.text}</p>
-            {v.since && <p className="mt-0.5 text-xs text-muted">{ago(v.since)}开始的</p>}
+    <Card>
+      <CardHeader title="电话由谁接打" />
+      <CardBody className="pt-2">
+        {now.tone !== "ok" && (
+          <div role="status" className="flex items-center gap-3 py-2">
+            <div className="min-w-0 flex-1">
+              <p className={clsx("flex items-center gap-2 text-sm font-medium", toneText[now.tone])}>
+                {now.tone === "info" && <Loader2 className="size-4 shrink-0 animate-spin" />}
+                {now.text}
+              </p>
+              {v.since && <p className="text-[13px] text-muted">{ago(v.since)}开始的</p>}
+            </div>
+            {/* A line of the host that did not register starts afresh; otherwise the module has to restart. */}
+            {v.retry && v.line && (
+              <Button size="sm" disabled={blocked} onClick={() => v.line && (v.using === "host" ? change(v.line) : setConfirm(v.line))}>
+                再试一次
+              </Button>
+            )}
           </div>
-          {/* A line of the host that did not register starts afresh; otherwise the module has to restart. */}
-          {v.retry && v.line && (
-            <Button size="sm" icon={RotateCcw} disabled={blocked} onClick={() => v.line && (v.using === "host" ? change(v.line) : setConfirm(v.line))}>
-              再试一次
-            </Button>
-          )}
-        </div>
-        <div role="radiogroup" aria-label="通话线路" className="grid gap-2">
+        )}
+        <div role="radiogroup" aria-label="通话线路" className="divide-y divide-line">
           {lines.map((l) => {
             const on = l.id === v.line;
             return (
-              <button
-                key={l.id}
-                type="button"
-                role="radio"
-                aria-checked={on}
-                disabled={!on && blocked}
-                onClick={() => !on && setConfirm(l.id)}
-                className={clsx(
-                  "flex items-start gap-3 rounded-2xl px-4 py-3.5 text-left ring-1 transition disabled:opacity-50",
-                  on ? "bg-accent/8 ring-accent/40" : "bg-panel-2 ring-line hover:ring-line-strong",
-                )}
-              >
-                <l.icon className={clsx("mt-0.5 size-5 shrink-0", on ? "text-accent" : "text-muted")} />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-sm font-medium">{lineName[l.id]}</span>
-                  <span className="block text-xs text-muted">{l.hint}</span>
-                </span>
-                {on && <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-accent" />}
+              <button key={l.id} type="button" role="radio" aria-checked={on} disabled={!on && blocked} onClick={() => !on && setConfirm(l.id)} className="group flex w-full items-center gap-3 py-3 text-left disabled:opacity-50">
+                <Radio on={on} />
+                <span className="text-[15px] font-medium group-enabled:group-hover:text-accent">{lineName[l.id]}</span>
+                <span className="ml-auto text-[13px] text-muted">{l.hint}</span>
               </button>
             );
           })}
         </div>
-        <p className="text-xs text-muted">{v.blocked ? `${v.blocked}。` : "每次切换模组都要重启一次，会断开大约 30 秒。"}</p>
+        {v.blocked && <p className="pt-1 text-[13px] text-muted">{v.blocked}。</p>}
       </CardBody>
       <ConfirmModal
         open={confirm !== null}

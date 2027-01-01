@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ImagePlus, Plus, X } from "lucide-react";
+import { Camera, Plus, X } from "lucide-react";
 import { api, type YellowNumber, type YellowOrg } from "../lib/api";
 import { squareJPEG } from "./ContactModal";
 import { Button, Field, IconButton, Input, Modal, PeerAvatar, useToast } from "./ui";
@@ -60,7 +60,7 @@ export function OrgModal({ initial, categories, onClose }: { initial: YellowOrg;
       open
       onClose={onClose}
       title={isNew ? "新建黄页机构" : `编辑「${initial.name}」`}
-      description={initial.builtin ? "修改只保存在这台号小助上，随时可以恢复成内置的样子。" : "不在通讯录里的号码会用黄页里的名字和 logo 显示，短信签名也会按机构名称匹配 logo。"}
+      description={initial.builtin ? "改了还能恢复成内置的样子" : undefined}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
@@ -72,28 +72,24 @@ export function OrgModal({ initial, categories, onClose }: { initial: YellowOrg;
         </>
       }
     >
-      <div className="flex items-center gap-4">
-        <button type="button" onClick={() => picker.current?.click()} className="group relative rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-accent/60" aria-label="选择 logo">
+      <div className="flex flex-col items-center gap-1.5">
+        <button type="button" onClick={() => picker.current?.click()} className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent" aria-label={shown ? "换 logo" : "添加 logo"}>
           {shown ? (
-            <PeerAvatar src={shown} size="xl" />
+            <PeerAvatar src={shown} size="2xl" />
           ) : (
-            <span className="flex size-14 items-center justify-center rounded-2xl bg-panel-2 text-subtle ring-1 ring-line group-hover:text-accent">
-              <ImagePlus className="size-6" />
+            <span className="flex size-20 items-center justify-center rounded-full bg-line text-muted">
+              <Camera className="size-7" strokeWidth={1.5} />
             </span>
           )}
         </button>
-        <div className="min-w-0 flex-1 text-sm">
-          <div className="flex items-center gap-1">
-            <Button size="sm" variant="secondary" onClick={() => picker.current?.click()}>
-              {shown ? "换一张" : "上传 logo"}
-            </Button>
-            {(logo || (logo === undefined && initial.logo && !initial.logo.startsWith("/api/yellowpages/logos/"))) && <IconButton icon={X} label={initial.builtin ? "用回内置 logo" : "移除 logo"} onClick={() => setLogo("")} />}
-          </div>
-          <p className="mt-1 text-xs text-subtle">可选，会裁成正方形</p>
-        </div>
+        {(logo || (logo === undefined && initial.logo && !initial.logo.startsWith("/api/yellowpages/logos/"))) && (
+          <Button size="sm" variant="ghost" onClick={() => setLogo("")}>
+            {initial.builtin ? "用回内置 logo" : "移除 logo"}
+          </Button>
+        )}
       </div>
-      <Field label="名称" error={error} hint="短信开头或结尾的【签名】和名称一致时，也会显示这个 logo">
-        <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} placeholder="例如：招商银行、小区物业" />
+      <Field label="名称" error={error} hint="和短信【签名】一致，短信里也会显示这个 logo">
+        <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} placeholder="招商银行、小区物业" />
       </Field>
       <Field label="分类">
         <Input value={category} onChange={(e) => setCategory(e.target.value)} maxLength={32} list="yellow-categories" placeholder="其它" />
@@ -107,8 +103,8 @@ export function OrgModal({ initial, categories, onClose }: { initial: YellowOrg;
         <div className="space-y-2">
           {numbers.map((n, i) => (
             <div key={i} className="flex items-center gap-2">
-              <Input value={n.number} onChange={(e) => setNumber(i, { number: e.target.value })} maxLength={32} inputMode="tel" placeholder="95555、1069…" className="flex-[3] font-mono" />
-              <Input value={n.label ?? ""} onChange={(e) => setNumber(i, { label: e.target.value })} maxLength={32} placeholder="说明，可选" className="flex-[2]" />
+              <Input value={n.number} onChange={(e) => setNumber(i, { number: e.target.value })} maxLength={32} inputMode="tel" aria-label="号码" className="flex-[3] tabular-nums" />
+              <Input value={n.label ?? ""} onChange={(e) => setNumber(i, { label: e.target.value })} maxLength={32} placeholder="说明" className="flex-[2]" />
               <IconButton icon={X} label="删除号码" onClick={() => setNumbers(numbers.filter((_, j) => j !== i))} />
             </div>
           ))}

@@ -13,15 +13,12 @@ const greetingLabel = "接通后请客服稍等";
 export function QueueGreeting() {
   const { speakOnHuman, setSpeakOnHuman } = usePrefs();
   return (
-    <div className="space-y-1">
+    <div className="py-1">
       <div className="flex items-center justify-between gap-3">
-        <span className="text-sm font-medium">{greetingLabel}</span>
+        <span className="text-sm">{greetingLabel}</span>
         <Switch checked={speakOnHuman} onChange={setSpeakOnHuman} label={greetingLabel} />
       </div>
-      <p className="text-xs leading-relaxed text-muted">
-        仅在此浏览器开启「AI 帮我等」并确认人工接听时播报一次。
-        {speakOnHuman && <span className="block text-fg">「{greetingLine}」</span>}
-      </p>
+      {speakOnHuman && <p className="mt-1 text-xs leading-relaxed text-muted">AI 帮你等到人工时说：「{greetingLine}」</p>}
     </div>
   );
 }
@@ -122,7 +119,7 @@ function Opening({ path, generation }: { path: string; generation: string }) {
         )}
       </div>
       {clip.text && <blockquote className="max-h-20 overflow-y-auto leading-relaxed break-words text-fg">{clip.text}</blockquote>}
-      <p className="text-subtle">{failed ? "回听失败，可直接接手。" : "仅本次提醒可用，接手后清除。"}</p>
+      <p className="text-subtle">{failed ? "回听失败，可直接接手。" : "接手后就清除。"}</p>
     </div>
   );
 }

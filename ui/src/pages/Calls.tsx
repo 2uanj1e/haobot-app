@@ -2,18 +2,23 @@ import clsx from "clsx";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Bot, ChevronDown, Delete, MessageSquare, Mic, Phone, PhoneIncoming, PhoneMissed, PhoneOff, PhoneOutgoing, Repeat2, Trash2, UserPlus, X } from "lucide-react";
+import { ChevronDown, Delete, Grip, Loader2, MessageSquare, Phone, PhoneIncoming, PhoneMissed, PhoneOff, PhoneOutgoing, Play, Trash2, UserPlus, X } from "lucide-react";
 import { api, type CallRecord, type CallSummary, type Page, type TranscriptLine } from "../lib/api";
 import { useStatus } from "../lib/hooks";
+import { usePrefs } from "../lib/prefs";
 import { dateTime, shortTime, soundLabel } from "../lib/format";
-import { deviceHealth, deviceName, knownDevices } from "../lib/devices";
+import { deviceHealth, knownDevices } from "../lib/devices";
 import { callAudio, callID } from "../lib/callAudio";
 import { playTime, recordingLength } from "../lib/recording";
-import { Badge, Button, Card, CardBody, CardHeader, Collapsible, ConfirmModal, Dot, Empty, IconButton, Input, PeerAvatar, Segmented, Select, Spinner, useToast } from "../components/ui";
+import { Badge, Button, Card, Collapsible, ConfirmModal, Empty, IconButton, PeerAvatar, Segmented, Spinner, useToast } from "../components/ui";
 import { callAction } from "../components/CallCenter";
 import { QueueGreeting } from "../components/QueueHandoff";
 import { MicCheck } from "../components/MicCheck";
 import { ContactModal } from "../components/ContactModal";
+import { CardName, CardPicker } from "../components/DeviceIdentity";
+import { Keypad } from "../components/Keypad";
+import { MoreMenu } from "../components/Popover";
+import { Transcript } from "../components/Transcript";
 
 type Filter = "all" | "assistant" | "missed";
 
@@ -23,7 +28,6 @@ export function Calls() {
   const qc = useQueryClient();
   const [filter, setFilter] = useState<Filter>(() => (["assistant", "missed"].includes(params.get("kind") ?? "") ? (params.get("kind") as Filter) : "all"));
   const devices = knownDevices(status);
-  const inCall = devices.some((d) => d.calls.length > 0);
   // The dialer opens on demand, or straight away when calling back.
   const [dialing, setDialing] = useState(() => params.has("to"));
   useEffect(() => {
@@ -40,52 +44,35 @@ export function Calls() {
   }, [status?.missedCalls, qc]);
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">电话</h1>
-          <p className="mt-0.5 text-sm text-muted">通话记录和 AI 接听小结；也可以用模组里的 SIM 卡在网页上拨打电话</p>
-        </div>
-        <Button variant={dialing ? "secondary" : "success"} icon={dialing ? X : Phone} disabled={!devices.length} onClick={() => (dialing ? closeDialer() : setDialing(true))}>
-          {dialing ? "收起拨号" : inCall ? "通话中" : "拨号"}
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+        <h1 className="mr-auto text-[28px] font-semibold tracking-tight">电话</h1>
+        <Segmented
+          size="sm"
+          label="筛选"
+          value={filter}
+          onChange={setFilter}
+          options={[
+            { value: "all", label: "全部" },
+            { value: "missed", label: "未接" },
+            { value: "assistant", label: "AI 接的" },
+          ]}
+        />
+        <Button variant={dialing ? "secondary" : "success"} icon={dialing ? X : Grip} disabled={!devices.length} onClick={() => (dialing ? closeDialer() : setDialing(true))}>
+          {dialing ? "收起" : "拨号"}
         </Button>
       </div>
-      <div className={clsx("grid gap-5", dialing && "lg:grid-cols-[360px_minmax(0,1fr)] lg:items-start")}>
+      <div className={clsx("grid gap-x-8 gap-y-6", dialing && "lg:grid-cols-[20rem_minmax(0,1fr)] lg:items-start")}>
         {dialing && (
-          <div className="animate-in space-y-5 lg:sticky lg:top-6">
+          <div className="animate-in lg:sticky lg:top-8">
             <Dialer initial={params.get("to") ?? ""} initialDevice={params.get("d") ?? ""} />
-            <Collapsible icon={Mic} title="麦克风和耳机检测" subtitle="第一次打电话前建议试一下">
-              <MicCheck bare />
-            </Collapsible>
           </div>
         )}
-        <Card className="min-h-96">
-          <CardHeader
-            icon={PhoneIncoming}
-            title="通话记录"
-            action={
-              <Segmented
-                size="sm"
-                value={filter}
-                onChange={setFilter}
-                options={[
-                  { value: "all", label: "全部" },
-                  { value: "assistant", label: "AI 接听" },
-                  { value: "missed", label: "未接" },
-                ]}
-              />
-            }
-          />
-          <CardBody className="pt-2">
-            <CallLog filter={filter} multi={devices.length > 1} />
-          </CardBody>
-        </Card>
+        <CallLog filter={filter} />
       </div>
     </div>
   );
 }
-
-const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
 
 function Dialer({ initial, initialDevice }: { initial: string; initialDevice: string }) {
   const { data: status } = useStatus();
@@ -135,58 +122,56 @@ function Dialer({ initial, initialDevice }: { initial: string; initialDevice: st
     }
   };
 
+  // As on the iPhone, a long number shrinks to stay as wide as the keys.
+  const digits = to.length <= 11 ? "text-[32px]" : to.length <= 15 ? "text-[25px]" : "text-[19px]";
+  const problem = !device ? "没有可用的 SIM 卡" : !device.enabled ? "这张卡已停用" : !device.connected ? "设备未连接" : device.modem.sim !== "READY" ? "SIM 卡未就绪" : !device.modem.registered ? "还没有注册到网络" : "";
+
   return (
-    <Card>
-      <CardHeader icon={Phone} title="拨号" subtitle={device ? `用「${device.name}」${device.identity.number ? `（${device.identity.number}）` : ""}拨出` : "没有可用的设备"} />
-      <CardBody className="space-y-4">
-        {devices.length > 1 && (
-          <Select value={device?.id ?? ""} onChange={(e) => setDeviceId(e.target.value)}>
-            {devices.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name} · {deviceHealth(d).label}
-              </option>
-            ))}
-          </Select>
+    <Card className="px-5 pt-5 pb-3">
+      <div className="mx-auto max-w-[264px]">
+        {devices.length > 1 && <CardPicker devices={devices} value={device?.id ?? ""} onChange={setDeviceId} label="用哪张卡打" note={(d) => d.identity.number && `尾号 ${d.identity.number.slice(-4)}`} />}
+        <input
+          value={to}
+          onChange={(e) => setTo(e.target.value.replace(/[^\d+*#]/g, ""))}
+          onKeyDown={(e) => e.key === "Enter" && to && ready && !busy && !inCall && dial()}
+          inputMode="tel"
+          aria-label="电话号码"
+          placeholder="号码"
+          className={clsx("my-3 h-12 w-full bg-transparent text-center tracking-tight tabular-nums outline-none placeholder:text-subtle/60", digits)}
+        />
+        <Keypad onKey={(k) => setTo((v) => v + k)} />
+        <div className="mt-3 grid grid-cols-3 items-center justify-items-center gap-x-6">
+          <button
+            type="button"
+            aria-label="拨打"
+            title="拨打"
+            disabled={!to || !ready || inCall || !!busy || stopping}
+            onClick={() => dial()}
+            className="col-start-2 flex size-[72px] items-center justify-center rounded-full bg-ok-fill text-white transition hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-40"
+          >
+            {busy?.action === "dial" ? <Loader2 className="size-7 animate-spin" /> : <Phone className="size-7" fill="currentColor" strokeWidth={0} />}
+          </button>
+          {to && <IconButton icon={Delete} label="删除" onClick={() => setTo(to.slice(0, -1))} className="size-12" />}
+        </div>
+      </div>
+      <div className="mt-3 text-center text-xs text-muted">
+        {problem ? <p className="font-medium text-warn">{problem}</p> : !window.isSecureContext ? <p className="font-medium text-warn">这个网址不是 HTTPS，浏览器不给用麦克风，对方会听不到你</p> : <p>按这张卡的套餐计费</p>}
+      </div>
+      <div className="mt-3 border-t border-line pt-1">
+        {busy?.action === "redial" && !inCall ? (
+          <Button variant="hangup" icon={PhoneOff} className="my-2 w-full" loading={stopping} onClick={cancelPending}>
+            停止重拨
+          </Button>
+        ) : (
+          <Button variant="ghost" className="-mx-4" disabled={!canRedial || !ready || inCall || !!busy || stopping} onClick={() => dial("redial")}>
+            拨打，打不通就一直重拨{to && !canRedial ? "（号码至少 5 位）" : ""}
+          </Button>
         )}
-        <div className="relative">
-          <Input value={to} onChange={(e) => setTo(e.target.value.replace(/[^\d+*#]/g, ""))} inputMode="tel" placeholder="输入号码" className="h-14 pr-12 text-center font-mono text-2xl tracking-wider" onKeyDown={(e) => e.key === "Enter" && to && ready && !busy && !inCall && dial()} />
-          {to && <IconButton icon={Delete} label="删除" onClick={() => setTo(to.slice(0, -1))} className="absolute top-2.5 right-1.5" />}
-        </div>
-        <div className="grid grid-cols-3 gap-2.5">
-          {keys.map((k) => (
-            <button key={k} type="button" onClick={() => setTo(to + k)} className="h-14 rounded-2xl bg-panel-2 text-xl font-semibold ring-1 ring-line transition hover:bg-accent/10 active:scale-95">
-              {k}
-            </button>
-          ))}
-        </div>
-        <div className="space-y-2">
-          <div className="grid grid-cols-2 gap-2.5">
-            <Button variant="success" size="lg" icon={Phone} loading={busy?.action === "dial"} disabled={!to || !ready || inCall || !!busy || stopping} onClick={() => dial()}>
-              {inCall ? "通话中" : "拨打"}
-            </Button>
-            {busy?.action === "redial" && !inCall ? (
-              <Button variant="hangup" size="lg" icon={PhoneOff} className="px-2" loading={stopping} onClick={cancelPending}>
-                停止重拨
-              </Button>
-            ) : (
-              <Button variant="outline" size="lg" icon={Repeat2} className="px-2" disabled={!canRedial || !ready || inCall || !!busy || stopping} aria-describedby="redial-note" onClick={() => dial("redial")}>
-                自动重拨
-              </Button>
-            )}
-          </div>
-          <p id="redial-note" className="text-xs leading-relaxed text-muted">
-            {to && !canRedial ? "自动重拨只支持至少 5 位的电话号码。" : "未接通时，线路一空闲就再拨，直到接通或你点「停止重拨」。"}
-          </p>
-        </div>
         {!inCall && <QueueGreeting />}
-        {device && !ready && (
-          <p className="flex items-center gap-2 text-xs text-warn">
-            <Dot tone="warn" />
-            {!device.connected ? "设备未连接" : device.modem.sim !== "READY" ? "SIM 卡未就绪" : !device.enabled ? "设备已停用" : "还没有注册到网络"}
-          </p>
-        )}
-        <p className="text-[11px] leading-relaxed text-subtle">第一次拨打时浏览器会询问麦克风权限。只能在 localhost 或 HTTPS 下使用麦克风，否则只能听不能说。通话按运营商标准资费计费。</p>
-      </CardBody>
+        <Collapsible title="检测麦克风" className="mt-2">
+          <MicCheck />
+        </Collapsible>
+      </div>
     </Card>
   );
 }
@@ -206,11 +191,11 @@ function talkTime(sec: number) {
   return `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`;
 }
 
-function CallLog({ filter, multi }: { filter: Filter; multi: boolean }) {
-  const { data: status } = useStatus();
+function CallLog({ filter }: { filter: Filter }) {
   const navigate = useNavigate();
   const toast = useToast();
   const qc = useQueryClient();
+  const { pro } = usePrefs();
   const [confirm, setConfirm] = useState<CallRecord | null>(null);
   const [adding, setAdding] = useState<CallRecord | null>(null);
   const list = useInfiniteQuery({
@@ -222,61 +207,54 @@ function CallLog({ filter, multi }: { filter: Filter; multi: boolean }) {
   const items = useMemo(() => list.data?.pages.flatMap((p) => p.items) ?? [], [list.data]);
 
   if (list.isPending) return <Spinner />;
-  if (items.length === 0)
-    return (
-      <Empty icon={PhoneIncoming} title={filter === "missed" ? "没有未接来电" : filter === "assistant" ? "AI 还没有接过电话" : "还没有通话记录"}>
-        拨出、接听和未接的电话都会记录在这里。
-      </Empty>
-    );
+  if (items.length === 0) return <Empty icon={PhoneIncoming} title={filter === "missed" ? "没有未接来电" : filter === "assistant" ? "AI 还没有接过电话" : "还没有通话"} />;
   return (
-    <div className="-mx-2">
-      {items.map((c) => {
-        const Icon = c.status === "missed" ? PhoneMissed : c.status === "rejected" ? PhoneOff : c.direction === "in" ? PhoneIncoming : PhoneOutgoing;
-        const meta = statusMeta[c.status];
-        return (
-          <div key={c.id} className="group rounded-2xl px-3 py-2.5 transition hover:bg-panel-2">
-          <div className="flex items-center gap-3">
-            {c.avatar ? (
-              <div className="relative shrink-0">
-                <PeerAvatar src={c.avatar} />
-                <span className={clsx("absolute -right-1 -bottom-1 flex size-5 items-center justify-center rounded-full ring-2 ring-panel-solid", c.status === "missed" ? "bg-bad text-white" : "bg-panel-2 text-muted")}>
-                  <Icon className="size-3" />
-                </span>
-              </div>
-            ) : (
-              <div className={clsx("flex size-10 shrink-0 items-center justify-center rounded-2xl ring-1 ring-line", c.status === "missed" ? "bg-bad/10 text-bad" : "bg-panel-2 text-muted")}>
-                <Icon className="size-[18px]" />
-              </div>
-            )}
-            <div className="min-w-0 flex-1">
-              <p className={clsx("truncate text-sm font-medium tabular-nums", c.status === "missed" && "text-bad")}>
-                {c.name || c.number || "未知号码"}
-                {c.handledBy === "assistant" && (
-                  <Badge tone="info" icon={Bot} className="ml-2 align-middle">
-                    AI 接听
-                  </Badge>
-                )}
-                {multi && <span className="ml-2 text-[11px] font-normal text-subtle">{deviceName(status, c.deviceId)}</span>}
-              </p>
-              <p className="truncate text-xs text-muted" title={dateTime(c.startedAt)}>
-                {c.name && `${c.number} · `}
-                {c.direction === "in" ? "来电" : "去电"} · {shortTime(c.startedAt)}
-                {c.status === "completed" ? ` · 通话 ${talkTime(c.durationSec)}` : <span className={meta.tone}> · {meta.label}</span>}
-                {soundLabel(c) && <span title="对方声音的编码和采样率"> · {soundLabel(c)}</span>}
-              </p>
-            </div>
-            <div className="flex items-center gap-0.5 opacity-70 transition group-hover:opacity-100">
-              <IconButton icon={Phone} label="回拨" onClick={() => navigate(`/calls?to=${encodeURIComponent(c.number)}&d=${encodeURIComponent(c.deviceId)}`)} />
-              <IconButton icon={MessageSquare} label="发短信" onClick={() => navigate(`/messages?d=${encodeURIComponent(c.deviceId)}&peer=${encodeURIComponent(c.peer)}`)} />
-              {c.number && c.nameSource !== "contact" && <IconButton icon={UserPlus} label="加入通讯录" onClick={() => setAdding(c)} />}
-              <IconButton icon={Trash2} label="删除记录" onClick={() => setConfirm(c)} className="hover:text-bad" />
-            </div>
-          </div>
-          {c.handledBy === "assistant" && <AssistantNote summary={c.summary} transcript={c.transcript} pending={!c.summary && !!c.endedAt} />}
-          {c.hasRecording && <Recording id={c.id} />}
-          </div>
-        );
-      })}
+    <div className="min-w-0">
+      <Card>
+        <ul>
+          {items.map((c) => {
+            const missed = c.status === "missed";
+            const Icon = missed ? PhoneMissed : c.status === "rejected" ? PhoneOff : c.direction === "in" ? PhoneIncoming : PhoneOutgoing;
+            const meta = statusMeta[c.status];
+            return (
+              <li key={c.id} className="group flex gap-3 pl-4">
+                <span className="flex size-10 shrink-0 items-center justify-center self-start mt-2.5">{c.avatar ? <PeerAvatar src={c.avatar} /> : <Icon className={clsx("size-5", missed ? "text-bad" : "text-subtle")} />}</span>
+                <div className="min-w-0 flex-1 border-line py-2.5 pr-2 group-not-last:border-b">
+                  <div className="flex items-center gap-1">
+                    <div className="min-w-0 flex-1">
+                      <p className="flex items-center gap-2">
+                        <span className={clsx("truncate text-[15px] font-medium tabular-nums", missed && "text-bad")}>{c.name || c.number || "未知号码"}</span>
+                        <CardName id={c.deviceId} short />
+                      </p>
+                      <p className="flex items-center gap-1 truncate text-[13px] text-muted">
+                        {c.avatar && <Icon className={clsx("size-3.5 shrink-0", missed && "text-bad")} />}
+                        <span className="truncate">
+                          {c.handledBy === "assistant" ? "AI 接了 " : c.direction === "in" ? (c.status === "completed" ? "你接了 " : "") : c.status === "completed" ? "打了 " : ""}
+                          {c.status === "completed" ? talkTime(c.durationSec) : <span className={meta.tone}>{meta.label}</span>}
+                          {pro && soundLabel(c) && <span title="对方声音的编码和采样率"> · {soundLabel(c)}</span>}
+                        </span>
+                      </p>
+                    </div>
+                    <span className="shrink-0 text-[13px] text-subtle tabular-nums" title={dateTime(c.startedAt)}>
+                      {shortTime(c.startedAt)}
+                    </span>
+                    {c.number && <IconButton icon={Phone} label="回拨" accent onClick={() => navigate(`/calls?to=${encodeURIComponent(c.number)}&d=${encodeURIComponent(c.deviceId)}`)} />}
+                    <MoreMenu
+                      items={[
+                        ...(c.peer ? [{ icon: MessageSquare, label: "发短信", run: () => navigate(`/messages?d=${encodeURIComponent(c.deviceId)}&peer=${encodeURIComponent(c.peer)}`) }] : []),
+                        ...(c.number && c.nameSource !== "contact" ? [{ icon: UserPlus, label: "加入通讯录", run: () => setAdding(c) }] : []),
+                        { icon: Trash2, label: "删除记录", danger: true, run: () => setConfirm(c) },
+                      ]}
+                    />
+                  </div>
+                  {c.handledBy === "assistant" && <AssistantNote summary={c.summary} transcript={c.transcript} pending={!c.summary && !!c.endedAt} recording={c.hasRecording ? c.id : undefined} className="mt-1 pr-2" />}
+                  {c.handledBy !== "assistant" && c.hasRecording && <Recording id={c.id} className="mt-1.5" />}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </Card>
       {list.hasNextPage && (
         <div className="pt-2 text-center">
           <Button size="sm" variant="ghost" loading={list.isFetchingNextPage} onClick={() => list.fetchNextPage()}>
@@ -290,6 +268,7 @@ function CallLog({ filter, multi }: { filter: Filter; multi: boolean }) {
         onClose={() => setConfirm(null)}
         danger
         title="删除这条通话记录？"
+        description="删了找不回来，录音和小结也会一起删掉。"
         confirmLabel="删除"
         onConfirm={async () => {
           try {
@@ -305,75 +284,91 @@ function CallLog({ filter, multi }: { filter: Filter; multi: boolean }) {
   );
 }
 
-const urgencyTone: Record<string, string> = { 高: "text-bad", 中: "text-warn", 低: "text-subtle" };
-
-// AssistantNote is what the AI assistant learned on a call.
-export function AssistantNote({ summary, transcript, pending, className = "mt-2 ml-13" }: { summary: CallSummary | null; transcript: TranscriptLine[] | null; pending?: boolean; className?: string }) {
+// AssistantNote is what the AI assistant learned on a call: what it was about
+// and whether to call back, and on demand the rest. brief leaves out the first
+// line where that is on screen already.
+export function AssistantNote({ summary, transcript, pending, recording, brief = true, className }: { summary: CallSummary | null; transcript: TranscriptLine[] | null; pending?: boolean; recording?: number; brief?: boolean; className?: string }) {
+  const { pro } = usePrefs();
   const [open, setOpen] = useState(false);
-  if (!summary)
-    return <p className={clsx(className, "text-xs text-subtle")}>{pending ? "正在生成通话小结…" : "通话进行中"}</p>;
-  const rows: [string, string | undefined][] = [
-    ["来电者", summary.caller],
-    ["来意", summary.purpose],
-    ["回电", summary.callback],
-  ];
+  if (!summary) return <p className={clsx(className, "text-[13px] text-subtle")}>{pending ? "正在生成小结…" : "通话进行中"}</p>;
+  const headline = summary.brief || summary.purpose || "没有小结";
+  const callBack = callBackText(summary.callback);
+  const details = (
+    [
+      ["对方", summary.caller],
+      ["来意", summary.purpose === headline ? "" : summary.purpose],
+    ] as const
+  ).filter(([, v]) => v);
+  const lines = transcript ?? [];
   return (
-    <div className={clsx(className, "rounded-2xl bg-accent/5 p-3 text-sm ring-1 ring-accent/20")}>
-      <div className="flex flex-wrap items-center gap-2">
-        <p className="min-w-0 flex-1 font-medium">{summary.brief || summary.purpose || "（没有小结）"}</p>
-        {summary.category && <Badge tone="muted">{summary.category}</Badge>}
-        {summary.urgency && <span className={clsx("text-xs font-medium", urgencyTone[summary.urgency] ?? "text-muted")}>紧急程度：{summary.urgency}</span>}
-      </div>
-      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-        {rows
-          .filter(([, v]) => v)
-          .map(([k, v]) => (
-            <div key={k} className="contents">
-              <dt className="text-subtle">{k}</dt>
-              <dd className="text-muted">{v}</dd>
-            </div>
-          ))}
-      </dl>
-      {summary.error && <p className="mt-2 text-xs text-warn">{summary.error}</p>}
-      {transcript && transcript.length > 0 && (
-        <>
-          <button type="button" onClick={() => setOpen(!open)} className="mt-2 flex items-center gap-1 text-xs text-accent hover:underline">
-            <ChevronDown className={clsx("size-3.5 transition", open && "rotate-180")} />
-            {open ? "收起通话记录" : `查看通话记录（${transcript.length} 句）`}
-          </button>
-          {open && (
-            <div className="mt-2 space-y-1.5 border-t border-line pt-2">
-              {transcript.map((l, i) => (
-                <p key={i} className="text-xs leading-relaxed">
-                  <span className={clsx("mr-1.5 font-semibold", l.role === "caller" ? "text-ok" : "text-accent")}>{l.role === "caller" ? "对方" : "AI"}</span>
-                  {l.text}
-                </p>
-              ))}
-              {summary.usage && (summary.usage.inputTokens > 0 || summary.usage.outputTokens > 0) && (
-                <p className="pt-1 text-[10px] text-subtle">
-                  实时模型用量：输入 {summary.usage.inputTokens} tokens，输出 {summary.usage.outputTokens} tokens
-                </p>
-              )}
-            </div>
+    <div className={clsx("space-y-1 text-sm", className)}>
+      {brief && (
+        <div>
+          {headline}
+          {summary.urgency === "高" && (
+            <Badge tone="bad" className="ml-2">
+              急
+            </Badge>
           )}
-        </>
+          {spamCall.test(summary.category ?? "") && <Badge className="ml-2">{summary.category}</Badge>}
+        </div>
+      )}
+      {callBack && <p className="text-[13px] text-muted">{callBack}</p>}
+      {summary.error && <p className="text-[13px] text-warn">{summary.error}</p>}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        {lines.length + details.length > 0 && (
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex items-center gap-1 text-[13px] text-accent hover:underline">
+            {open ? "收起" : lines.length > 0 ? "看对话" : "详情"}
+            <ChevronDown className={clsx("size-3.5 transition", open && "rotate-180")} />
+          </button>
+        )}
+        {recording !== undefined && <Recording id={recording} />}
+      </div>
+      {open && (
+        <div className="max-w-lg pt-1 pb-1">
+          {details.length > 0 && (
+            <dl className="mb-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-[13px]">
+              {details.map(([k, v]) => (
+                <div key={k} className="contents">
+                  <dt className="text-subtle">{k}</dt>
+                  <dd className="text-muted">{v}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {lines.length > 0 && <Transcript lines={lines} />}
+          {pro && summary.usage && (summary.usage.inputTokens > 0 || summary.usage.outputTokens > 0) && (
+            <p className="pt-2 text-xs text-subtle tabular-nums">
+              用量：输入 {summary.usage.inputTokens}，输出 {summary.usage.outputTokens} tokens
+            </p>
+          )}
+        </div>
       )}
     </div>
   );
 }
 
-// Recording plays a call's recording; it loads only when played, but says how
-// long it is before that.
-export function Recording({ id }: { id: number }) {
+// callBackText is the summary's word on calling back, or nothing where the
+// assistant wrote that there is no need to.
+export function callBackText(v: string | undefined): string {
+  if (!v || /^(不需要|不用|无需)|^(无|否|没有)([，。、,. ]|$)/.test(v)) return "";
+  return v.includes("回") ? v : `回电：${v}`;
+}
+
+// spamCall matches the call categories worth a mark.
+const spamCall = /推销|骚扰|诈骗/;
+
+// Recording is one link that says how long a recording is, and turns into its
+// player; nothing is loaded before that.
+export function Recording({ id, className }: { id: number; className?: string }) {
+  const [open, setOpen] = useState(false);
   const length = useQuery({ queryKey: ["recording-length", id], queryFn: () => recordingLength(id), staleTime: Infinity, retry: 1 });
+  if (open) return <audio controls autoPlay src={`/api/calls/${id}/recording`} className={clsx("h-9 w-full max-w-md", className)} />;
   return (
-    <div className="mt-2 ml-13 flex items-center gap-2">
-      <audio controls preload="none" src={`/api/calls/${id}/recording`} className="h-9 w-full max-w-md" />
-      {length.data !== undefined && (
-        <span className="shrink-0 text-xs text-muted tabular-nums" title="录音总时长">
-          {playTime(length.data)}
-        </span>
-      )}
-    </div>
+    <button type="button" onClick={() => setOpen(true)} className={clsx("flex items-center gap-1 text-[13px] text-accent hover:underline", className)}>
+      <Play className="size-3" fill="currentColor" />
+      听录音
+      {length.data !== undefined && <span className="tabular-nums">{playTime(length.data)}</span>}
+    </button>
   );
 }

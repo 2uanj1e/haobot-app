@@ -1,6 +1,5 @@
 import { memo, useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Plus, Smartphone, Trash2 } from "lucide-react";
 import qrcode from "qrcode-generator";
 import { api } from "../lib/api";
 import { ago } from "../lib/format";
@@ -109,9 +108,9 @@ export function AppDevices() {
 
   return (
     <Card>
-      <CardHeader title="手机 App" subtitle="改登录密码不会让手机退出" icon={Smartphone} />
-      <CardBody className="space-y-4">
-        {warn && <p className="text-sm text-bad">手机 App 只认正式证书，请先用域名打开这个页面，再添加手机</p>}
+      <CardHeader title="手机 App" />
+      <CardBody className="space-y-4 pt-2">
+        {warn && <p className="text-sm text-bad">手机 App 只认正式证书。先用域名打开这个页面，再添加手机。</p>}
         {isPending && <Spinner />}
         {error && <p role="alert" className="text-sm text-bad">{error.message}</p>}
         {data?.items.length === 0 && <p className="text-sm text-muted">还没有添加手机</p>}
@@ -123,27 +122,27 @@ export function AppDevices() {
                   <div className="text-sm font-medium break-all">{d.name}</div>
                   <div className="text-xs text-muted">{ago(d.lastSeenAt)}用过</div>
                 </div>
-                <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setSelected(d)}>移除</Button>
+                <Button size="sm" variant="danger" onClick={() => setSelected(d)}>移除</Button>
               </li>
             ))}
           </ul>
         )}
         {pairing?.link ? (
-          <div className="space-y-3 rounded-xl bg-panel-2 p-4 text-center">
+          <div className="space-y-3 border-t border-line pt-5 text-center">
             <PairingQR link={pairing.link} />
-            <p className="text-sm">用手机上的『号码托管』扫一扫。10 分钟内有效，只能用一次</p>
-            <a className="text-sm text-accent underline" href={pairing.link}>就在这台手机上打开</a>
+            <p className="text-sm">用手机上的“号码托管”扫，10 分钟内有效，只能用一次</p>
+            <a className="text-sm text-accent hover:underline" href={pairing.link}>就在这台手机上打开</a>
           </div>
         ) : (
           <div className="flex items-center gap-3">
             {pairing && <span className="text-sm text-muted">过期了</span>}
-            <Button variant="primary" icon={Plus} loading={starting} onClick={start}>
+            <Button variant={data?.items.length === 0 ? "primary" : "secondary"} loading={starting} onClick={start}>
               {pairing ? "再来一个" : "添加手机"}
             </Button>
           </div>
         )}
         <ConfirmModal open={selected !== null} onClose={() => setSelected(null)} onConfirm={remove}
-          title={`移除「${selected?.name ?? ""}」？`} description="移除后，这台手机要重新扫码才能用"
+          title={`移除“${selected?.name ?? ""}”？`} description="这台手机要重新扫码才能用。只改登录密码不会让它退出。"
           confirmLabel="移除" danger loading={removing} />
       </CardBody>
     </Card>

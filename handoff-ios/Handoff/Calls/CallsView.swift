@@ -61,7 +61,7 @@ struct CallsView: View {
             let tags = library.cardTags
             if !tags.isEmpty && !rows.isEmpty {
                 CardLegend(tags: tags)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 8, trailing: 16))
+                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 8, trailing: 16))
                     .listRowSeparator(.hidden)
             }
             if rows.isEmpty {
@@ -134,7 +134,7 @@ private struct CallHistoryRow: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
         NavigationLink(value: call.id) {
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: typeSize.isAccessibilitySize ? .firstLine : .center, spacing: 12) {
                 AvatarView(name: name, path: call.avatar)
                     .cardCorner(card)
                 VStack(alignment: .leading, spacing: 2) {
@@ -150,6 +150,7 @@ private struct CallHistoryRow: View {
                                     .font(.body.weight(.semibold))
                                     .foregroundStyle(call.status == "missed" ? Color.red : .primary)
                                     .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                                    .marksFirstLine()
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)

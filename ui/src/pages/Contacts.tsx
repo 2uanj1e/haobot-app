@@ -173,7 +173,7 @@ function MyContacts({ q, onEdit }: { q: string; onEdit: (c: ContactDraft) => voi
           {items.map((c) => (
             <li key={c.id} className="group flex items-center gap-3 pl-4">
               <NameAvatar src={c.avatar} name={c.name} />
-              <div className="flex min-w-0 flex-1 items-center gap-1 border-line py-2.5 pr-2 group-not-last:border-b">
+              <div className="flex min-w-0 flex-1 items-center gap-1 border-line py-2.5 pr-1 group-not-last:border-b">
                 <div className="min-w-0 flex-1">
                   <p className="flex items-baseline gap-2">
                     <span className="truncate text-[15px] font-medium">{c.name}</span>
@@ -261,30 +261,32 @@ function Yellow({ q, pages, onSave, onEdit }: { q: string; pages: UseQueryResult
               {orgs.map((o) => (
                 <li key={o.builtin ?? `own-${o.id}`} className="group flex items-center gap-3 pl-4">
                   <NameAvatar src={o.logo} name={o.name} size="sm" />
-                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 border-line py-2 pr-2 group-not-last:border-b">
-                    <span className="flex min-w-32 flex-1 items-baseline gap-2">
-                      <span className="truncate text-[15px]">{o.name}</span>
-                      {(o.edited || !o.builtin) && <span className="shrink-0 text-xs text-subtle">{o.builtin ? "改过" : "自己加的"}</span>}
-                    </span>
-                    <span className="flex flex-wrap justify-end gap-x-3">
-                      {o.numbers.map((n) => (
-                        <span key={n.number} className="group/n inline-flex items-center text-[13px] tabular-nums">
-                          <button type="button" title="打电话" onClick={() => actions.call(n.number)} className="py-1 text-accent hover:underline">
-                            {phoneNumber(n.number)}
-                          </button>
-                          {n.label && <span className="ml-1 text-subtle">{n.label}</span>}
-                          <button
-                            type="button"
-                            title="存成我的联系人"
-                            aria-label={`把 ${n.number} 存成我的联系人`}
-                            onClick={() => onSave({ name: n.label ? `${o.name} ${n.label}` : o.name, number: n.number, note: "", avatar: o.logo })}
-                            className="p-1.5 text-subtle transition group-hover/n:opacity-100 hover:text-accent focus-visible:opacity-100 hoverable:opacity-0"
-                          >
-                            <UserPlus className="size-3.5" />
-                          </button>
-                        </span>
-                      ))}
-                    </span>
+                  <div className="flex min-w-0 flex-1 items-center border-line py-2 pr-1 group-not-last:border-b">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4">
+                      <span className={clsx("flex flex-1 items-baseline gap-2", o.edited || !o.builtin ? "min-w-44" : "min-w-28")}>
+                        <span className="truncate text-[15px]">{o.name}</span>
+                        {(o.edited || !o.builtin) && <span className="shrink-0 text-xs text-subtle">{o.builtin ? "改过" : "自己加的"}</span>}
+                      </span>
+                      <span className="ml-auto flex flex-wrap justify-end gap-x-3">
+                        {o.numbers.map((n) => (
+                          <span key={n.number} className="group/n inline-flex items-center text-[13px] tabular-nums">
+                            <button type="button" title="打电话" onClick={() => actions.call(n.number)} className="shrink-0 py-1 whitespace-nowrap text-accent hover:underline">
+                              {phoneNumber(n.number)}
+                            </button>
+                            {n.label && <span className="ml-1 min-w-0 text-subtle">{n.label}</span>}
+                            <button
+                              type="button"
+                              title="存成我的联系人"
+                              aria-label={`把 ${n.number} 存成我的联系人`}
+                              onClick={() => onSave({ name: n.label ? `${o.name} ${n.label}` : o.name, number: n.number, note: "", avatar: o.logo })}
+                              className="shrink-0 p-1.5 text-subtle transition group-hover/n:opacity-100 hover:text-accent focus-visible:opacity-100 hoverable:opacity-0"
+                            >
+                              <UserPlus className="size-3.5" />
+                            </button>
+                          </span>
+                        ))}
+                      </span>
+                    </div>
                     <MoreMenu
                       items={[
                         { icon: Pencil, label: "编辑", run: () => onEdit(o) },

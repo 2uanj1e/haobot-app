@@ -471,7 +471,7 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
     <div ref={bar} className="fixed inset-x-0 bottom-20 z-[60] flex max-h-[calc(100dvh-6rem)] flex-col items-center gap-2 overflow-y-auto px-4 py-1 lg:bottom-6">
       {held.map((h) => (
         <div key={h.c.generation} className="animate-in flex w-full max-w-xl shrink-0 items-center gap-3 rounded-lg bg-panel px-4 py-2 shadow-float ring-1 ring-line">
-          <Pause className="size-4 shrink-0 text-warn" />
+          <Pause className="mx-0.5 size-4 shrink-0 text-warn" />
           <p className="flex min-w-0 flex-1 items-center gap-2 text-xs font-medium tabular-nums">
             <span className="min-w-0 truncate">已保持 · {h.c.name || phoneNumber(h.c.number) || "未知号码"}</span>
             <CardName id={h.d.id} short />
@@ -488,7 +488,7 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
       ))}
       {takeable.map((a) => (
         <div key={a.c.generation} className="animate-in flex w-full max-w-xl shrink-0 items-center gap-3 rounded-lg bg-panel px-4 py-2 shadow-float ring-1 ring-line">
-          <Bot className="size-4 shrink-0 text-accent" />
+          <Bot className="mx-0.5 size-4 shrink-0 text-accent" />
           <p className="flex min-w-0 flex-1 items-center gap-2 text-xs font-medium tabular-nums">
             <span className="min-w-0 truncate">
               {withAI(a) ? assistantPhase[a.d.assistant?.phase ?? ""] || "AI 在通话" : "没有人在接听"} · {a.c.name || phoneNumber(a.c.number) || "未知号码"}
@@ -591,8 +591,8 @@ function CallBar({ d, c, held, takeable, allowReplay, fresh, act }: CallLeg & { 
         )}
         <CallTexts c={c} className="w-full" />
         {progress && (
-          <p className="flex w-full items-center gap-2 text-[13px] tabular-nums">
-            <Repeat2 className="size-4" />{progress}
+          <p className="flex w-full items-center gap-3 text-[13px] tabular-nums">
+            <Repeat2 className="mx-0.5 size-4 shrink-0" />{progress}
           </p>
         )}
         {canQueue && queued && (

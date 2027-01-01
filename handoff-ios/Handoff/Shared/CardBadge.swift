@@ -66,12 +66,16 @@ struct CardDot: View {
     var size: CGFloat = 18
 
     var body: some View {
-        Text(verbatim: "\(tag.number)")
-            .font(.system(size: size * 0.64, weight: .bold).monospacedDigit())
-            .minimumScaleFactor(0.5)
-            .foregroundStyle(.white)
+        Circle()
+            .fill(Color.card(tag.slot))
             .frame(width: size, height: size)
-            .background(Color.card(tag.slot), in: Circle())
+            // Over the disc, so that the line it stands in takes its baseline from the text beside it.
+            .overlay {
+                Text(verbatim: "\(tag.number)")
+                    .font(.system(size: size * 0.64, weight: .bold).monospacedDigit())
+                    .minimumScaleFactor(0.5)
+                    .foregroundStyle(.white)
+            }
             .accessibilityHidden(true)
     }
 }

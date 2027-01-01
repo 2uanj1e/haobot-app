@@ -168,7 +168,7 @@ struct NotifySettingsView: View {
     private func problem(_ text: String, fix: String? = nil) -> some View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
-                Label(text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Color.warningOrange)
+                WarningLabel(text: text)
                 if let fix { Text(verbatim: fix).foregroundStyle(.secondary) }
             }
             .accessibilityElement(children: .combine)

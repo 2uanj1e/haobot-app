@@ -169,6 +169,7 @@ nonisolated final class CallWalk: WalkCase {
         try openRow(keypad, "in-call keypad")
         try openRow(button("key.1"), "DTMF 1")
         try wait("The pressed key is not shown.") { app.staticTexts["call.typed"].firstMatch.current?.label == "1" }
+        try shot("keypad-" + variant)
         try control("call-dtmf")
         try modem("hangup", card: modemName)
         try endsQuietly("remote hangup")
@@ -526,6 +527,11 @@ nonisolated final class CallWalk: WalkCase {
         try tap("call.more")
         // iOS includes the note about the cost in the menu item's label.
         try see(row("AI 帮我等"), "manual fallback")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
+        try wait("The menu did not close.") { !row("AI 帮我等").exists }
+        // The name below the round button opens it as well.
+        button("call.more").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1.2)).tap()
+        try see(row("AI 帮我等"), "manual fallback from the name")
         try shot("more-queue-" + variant)
         try tap(row("AI 帮我等"), "wait in the queue")
         try see(button("接手"), "manual wait started")

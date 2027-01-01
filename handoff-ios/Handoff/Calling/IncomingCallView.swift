@@ -4,6 +4,8 @@ import SwiftUI
 struct IncomingCallView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// A little more than either of the two choices about the AI needs, so they are equally wide.
+    @ScaledMetric(relativeTo: .subheadline) private var choiceWidth = 84.0
     @State private var sending = false
     @State private var decliningOther = false
     let center: CallCenter
@@ -114,6 +116,7 @@ struct IncomingCallView: View {
 
     private func assistantControls(_ date: Date) -> some View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+        let choice = min(choiceWidth, typeSize.isAccessibilitySize ? 240 : 100) // both must fit on a narrow screen
         return VStack(spacing: 10) {
             TimelineView(.periodic(from: .now, by: 1)) { clock in
                 let left = max(0, Int(ceil(date.timeIntervalSince(clock.date))))
@@ -125,9 +128,9 @@ struct IncomingCallView: View {
             layout {
                 // Declining does the same then.
                 if !model.declineGoesToAssistant {
-                    Button("让 AI 现在接") { send { await center.assistantNow() } }
+                    Button { send { await center.assistantNow() } } label: { Text("让 AI 现在接").frame(minWidth: choice) }
                 }
-                Button("这次不用 AI") { send { await center.skipAssistant() } }
+                Button { send { await center.skipAssistant() } } label: { Text("这次不用 AI").frame(minWidth: choice) }
             }
             .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)

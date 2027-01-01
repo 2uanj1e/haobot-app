@@ -41,6 +41,7 @@ struct SettingsView: View {
                         } icon: {
                             SettingsIcon(symbol: "person.crop.square.fill", color: .green)
                         }
+                        .labelStyle(RowLabelStyle())
                     }
                     .disabled(model.contacts.denied || model.contacts.requesting)
                     if model.contacts.denied {
@@ -86,6 +87,7 @@ struct SettingsView: View {
             } icon: {
                 SettingsIcon(symbol: icon, color: color)
             }
+            .labelStyle(RowLabelStyle())
         }
     }
 
@@ -100,6 +102,7 @@ struct SettingsView: View {
             } icon: {
                 SettingsIcon(symbol: icon, color: color)
             }
+            .labelStyle(RowLabelStyle())
             .disabled(model.isOffline)
         }
     }

@@ -46,7 +46,8 @@ export function Keypad({ onKey, small }: { onKey: (key: string) => void; small?:
           }}
           className={clsx("flex flex-col items-center justify-center rounded-full bg-line leading-none transition hover:bg-line-strong active:bg-line-strong focus-visible:outline-2 focus-visible:outline-accent", small ? "size-14 text-xl" : "size-[72px] text-[28px]")}
         >
-          {k}
+          {/* The font draws its star high, as if after a word. */}
+          {k === "*" ? <span className="translate-y-[0.19em]">*</span> : k}
           {!small && <span className="mt-1 h-2.5 text-[10px] font-semibold tracking-[0.14em]">{letters}</span>}
         </button>
       ))}

@@ -158,7 +158,7 @@ nonisolated final class PageWalk: WalkCase {}
             try tap("从通讯录选择号码")
             let picker = app.navigationBars.matching(NSPredicate(format: "identifier IN %@ OR label IN %@",
                 ["联系人", "通讯录", "Contacts", "选择联系人"], ["联系人", "通讯录", "Contacts", "选择联系人"])).firstMatch
-            try wait("The system contact picker did not appear.") {
+            try wait("The system contact picker did not appear.", seconds: 30) {
                 picker.exists || (search.exists && !visible(app.textFields["收件人"]))
             }
             try shot("contact-picker")

@@ -111,7 +111,7 @@ function Logout() {
     window.location.assign("/");
   };
   return (
-    <Button variant="danger" loading={busy} onClick={logout}>
+    <Button variant="danger" className="-ml-4 focus-visible:-outline-offset-2!" loading={busy} onClick={logout}>
       退出登录
     </Button>
   );
@@ -336,21 +336,23 @@ function ClassifierForm({ data }: { data: ClassifierSettings }) {
             subtitle={picked ? [preset?.label ?? "其他", form.model || "还没填模型", !keyless && !hasKey && "还没填 API Key"].filter(Boolean).join("，") : "还没有选"}
             defaultOpen={!data.model}
           >
-            <Choices label="服务商" options={[...presets, custom]} value={picked} onChange={pickProvider} />
+            <Choices label="服务商" className="gap-x-4" options={[...presets, custom]} value={picked} onChange={pickProvider} />
             {(picked || pro) && (
               <>
                 <div className="grid gap-4 lg:grid-cols-2">
                   {pro && (
                     <Field label="接口类型" group>
-                      <Segmented
-                        label="接口类型"
-                        value={form.provider}
-                        onChange={(v) => set({ provider: v })}
-                        options={[
-                          { value: "openai", label: "OpenAI 兼容" },
-                          { value: "anthropic", label: "Anthropic" },
-                        ]}
-                      />
+                      <div className="flex min-h-10 items-center">
+                        <Segmented
+                          label="接口类型"
+                          value={form.provider}
+                          onChange={(v) => set({ provider: v })}
+                          options={[
+                            { value: "openai", label: "OpenAI 兼容" },
+                            { value: "anthropic", label: "Anthropic" },
+                          ]}
+                        />
+                      </div>
                     </Field>
                   )}
                   {(pro || !preset) && (
@@ -489,9 +491,10 @@ function Playground({ config, ready }: { config: ClassifierConfig & { apiKey?: s
         </Field>
         <div className="space-y-1.5">
           <p className="text-[13px] font-medium">AI 看到的</p>
-          <div className="space-y-2 py-2 text-sm leading-relaxed" aria-live="polite">
-            <p className="tabular-nums">{seen?.sender}</p>
-            <p className="whitespace-pre-wrap">{seen && <Redacted text={seen.text} />}</p>
+          {/* Side by side, each line is level with the field it is made from. */}
+          <div className="space-y-1.5 text-sm leading-relaxed" aria-live="polite">
+            <p className="flex items-center tabular-nums lg:h-10 lg:pt-0.5">{seen?.sender}</p>
+            <p className="whitespace-pre-wrap lg:pt-2.5">{seen && <Redacted text={seen.text} />}</p>
             {pro && seen && (seen.findings.length > 0 || seen.code) && (
               <p className="text-xs text-subtle tabular-nums">{[...seen.findings.map((f) => `${f.kind} ${f.count}`), seen.code && `识别到验证码 ${seen.code}`].filter(Boolean).join("，")}</p>
             )}
@@ -573,7 +576,7 @@ function Categories({ categories, defaults, onChange }: { categories: Category[]
           <div key={i} className="grid grid-cols-[1fr_auto] gap-2 max-sm:border-b max-sm:border-line max-sm:pb-2 sm:grid-cols-[140px_1fr_auto]">
             <Input value={c.name} maxLength={12} onChange={(e) => update(i, { name: e.target.value })} placeholder="名称" aria-label="类别名称" />
             <Input value={c.description} onChange={(e) => update(i, { description: e.target.value })} placeholder="哪些短信算这一类" aria-label={`${c.name || "新类别"}的描述`} className="max-sm:order-last max-sm:col-span-2" />
-            <IconButton icon={X} label={`删除${c.name || "这一类"}`} disabled={categories.length <= 1} onClick={() => onChange(categories.filter((_, j) => j !== i))} className="size-10" />
+            <IconButton icon={X} label={`删除${c.name || "这一类"}`} disabled={categories.length <= 1} onClick={() => onChange(categories.filter((_, j) => j !== i))} className="-mr-3.5 size-10" />
           </div>
         ))}
       </div>

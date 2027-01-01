@@ -96,13 +96,13 @@ struct MessagesView: View {
         List {
             if hasFilter {
                 filterLine
-                    .listRowInsets(EdgeInsets(top: 2, leading: 20, bottom: 8, trailing: 16))
+                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 8, trailing: 16))
                     .listRowSeparator(.hidden)
             }
             let tags = library.cardTags
             if !tags.isEmpty && !rows.isEmpty && model.messageFilter.cardID == nil {
                 CardLegend(tags: tags)
-                    .listRowInsets(EdgeInsets(top: 2, leading: 20, bottom: 8, trailing: 16))
+                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 8, trailing: 16))
                     .listRowSeparator(.hidden)
             }
             ForEach(rows) { row in
@@ -257,7 +257,7 @@ private struct ConversationRow: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
         NavigationLink(value: route) {
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: typeSize.isAccessibilitySize ? .firstLine : .center, spacing: 12) {
                 HStack(spacing: 7) {
                     Circle()
                         .fill(row.unread > 0 ? Color.accentColor : .clear)
@@ -265,13 +265,13 @@ private struct ConversationRow: View {
                     AvatarView(name: name, path: message.avatar)
                         .cardCorner(card)
                 }
-                .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 2) {
                     headerLayout {
                         headerLayout {
                             Text(verbatim: name)
                                 .font(.body.weight(.semibold))
                                 .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                                .marksFirstLine()
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         Text(time)

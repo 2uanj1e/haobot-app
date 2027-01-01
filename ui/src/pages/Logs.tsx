@@ -137,7 +137,7 @@ export function Logs() {
                         <span className="min-w-0 flex-1 break-words">
                           {device && (devices.length > 1 || !dev) && (
                             <button type="button" onClick={() => setSearch(`【${device}】`)} className="mr-2 inline-flex align-baseline hover:opacity-70" title={`只看${device}`} aria-label={`只看${device}`}>
-                              {dev ? <CardDot id={dev.id} size="sm" className="translate-y-[3px]" /> : <span className="text-muted">{device}</span>}
+                              {dev ? <CardDot id={dev.id} size="sm" /> : <span className="text-muted">{device}</span>}
                             </button>
                           )}
                           {e.level !== "info" && <span className={clsx("mr-2 font-semibold", e.level === "error" ? "text-bad" : "text-warn")}>{e.level === "error" ? "错误" : "警告"}</span>}

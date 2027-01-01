@@ -290,13 +290,13 @@ function Issues({ issues, titled }: { issues: Issue[]; titled: boolean }) {
       <ul className="divide-y divide-line">
         {issues.map((i, index) => (
           <li key={i.key} className="flex items-center gap-3 px-4 py-3">
-            <i.icon className={clsx("size-5 shrink-0", titled && "self-start", toneText[i.tone])} />
+            <i.icon className={clsx("size-5 shrink-0", titled && "mt-px self-start", toneText[i.tone])} />
             <div className="min-w-0 flex-1">
               {titled && <p className="text-[15px] font-medium">{i.title}</p>}
               <p className={titled ? "text-[13px] text-muted" : "text-[15px]"}>{i.detail}</p>
             </div>
             {i.action && (
-              <Button size="sm" variant={i.tone !== "bad" ? "ghost" : index === 0 ? "primary" : "secondary"} loading={i.action.loading} onClick={i.action.run}>
+              <Button size="sm" variant={i.tone !== "bad" ? "ghost" : index === 0 ? "primary" : "secondary"} className={i.tone !== "bad" ? "-mr-3" : undefined} loading={i.action.loading} onClick={i.action.run}>
                 {i.action.label}
               </Button>
             )}
@@ -335,12 +335,12 @@ function Callbacks({ items, titled }: { items: Callback[]; titled: boolean }) {
           const expanded = open === c.id;
           const text = (
             <span className="min-w-0 flex-1">
-              <span className="flex items-baseline gap-2">
+              <span className="flex items-center gap-2">
                 <span className="truncate text-[15px] font-semibold tabular-nums">{c.name || phoneNumber(c.number)}</span>
                 {c.urgency === "高" && <Badge tone="bad">急</Badge>}
                 {spamCall.test(c.summary?.category ?? "") && <Badge>{c.summary!.category}</Badge>}
                 <span className="shrink-0 text-xs text-subtle tabular-nums">{shortTime(c.startedAt)}</span>
-                <CardName id={c.deviceId} short className="self-center" />
+                <CardName id={c.deviceId} short />
               </span>
               <span className="line-clamp-2 text-sm">{!ai && c.status === "rejected" ? "已拒接" : c.reason}</span>
               {!expanded && callBackText(c.callback) && <span className="block truncate text-[13px] text-muted">{callBackText(c.callback)}</span>}
@@ -358,7 +358,7 @@ function Callbacks({ items, titled }: { items: Callback[]; titled: boolean }) {
                 ) : (
                   text
                 )}
-                <div className="flex shrink-0 items-center gap-1">
+                <div className="-mr-3 flex shrink-0 items-center gap-1">
                   <IconButton icon={Phone} label={`回拨 ${c.name || c.number}`} accent onClick={() => navigate(`/calls?to=${encodeURIComponent(c.number)}&d=${encodeURIComponent(c.deviceId)}`)} />
                   <MoreMenu
                     items={[
@@ -401,7 +401,7 @@ function Today({ activity }: { activity?: Activity }) {
   return (
     <Section title="今天">
       <Card>
-        <div className="grid gap-x-10 gap-y-5 px-5 pt-4 pb-5 sm:grid-cols-2">
+        <div className="grid gap-x-10 gap-y-5 px-4 pt-4 pb-5 sm:grid-cols-2">
           <Shares
             title="来电"
             unit="个"
@@ -448,7 +448,7 @@ function Timeline({ activity }: { activity: Activity }) {
   const shown = at ?? (hourly ? undefined : sum);
   const bar = "w-1/2 max-w-2.5 rounded-t-[3px]";
   return (
-    <div className="border-t border-line px-5 pt-3 pb-3">
+    <div className="border-t border-line px-4 pt-3 pb-3">
       <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px] text-muted">
         <Segmented
           size="sm"
@@ -506,7 +506,7 @@ function Timeline({ activity }: { activity: Activity }) {
           </div>
           <div className="mt-1.5 flex gap-[2px] text-[11px] text-subtle tabular-nums">
             {data.map((b, i) => (
-              <span key={b.start} className="flex min-w-0 flex-1 justify-center">
+              <span key={b.start} className={clsx("flex min-w-0 flex-1", hourly && i === data.length - 1 ? "justify-end sm:justify-center" : "justify-center")}>
                 <span className="whitespace-nowrap">{i === data.length - 1 ? (hourly ? "现在" : "今天") : !hourly || (i % 6 === 0 && i < data.length - 3) ? bucketLabel(b, hourly) : ""}</span>
               </span>
             ))}
@@ -669,7 +669,7 @@ function AssistantNotes({ waiting }: { waiting: Callback[] }) {
                   </span>
                   <span className="line-clamp-2 text-[13px] text-muted">{s?.brief || s?.purpose || noteState(c.endedAt)}</span>
                 </span>
-                {more && <ChevronDown className={clsx("mt-1 size-4 shrink-0 text-subtle transition", expanded && "rotate-180")} />}
+                {more && <ChevronDown className={clsx("mt-0.5 -mr-1 size-4 shrink-0 text-subtle transition", expanded && "rotate-180")} />}
               </button>
               {expanded && <AssistantNote name={c.name} summary={c.summary} transcript={c.transcript} endedAt={c.endedAt} recording={c.hasRecording ? c.id : undefined} brief={false} className="pb-3" />}
             </li>

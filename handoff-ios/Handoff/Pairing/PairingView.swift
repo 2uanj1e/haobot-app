@@ -74,7 +74,7 @@ struct PairingView: View {
                 if let notice = model.session.notice { Text(notice) }
                 ForEach(Array(Self.steps.enumerated()), id: \.offset) { index, step in
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("\(index + 1).").foregroundStyle(.secondary)
+                        Text("\(index + 1).").monospacedDigit().foregroundStyle(.secondary)
                         Text(step)
                     }
                     .accessibilityElement(children: .combine)

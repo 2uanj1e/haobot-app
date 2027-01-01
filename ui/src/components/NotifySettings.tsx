@@ -104,7 +104,7 @@ function ChannelsCard({ data }: { data: NotifySettings }) {
                 <span className="shrink-0 text-[15px] font-medium group-hover:text-accent">{c.name}</span>
                 {c.note && <span className="truncate text-[13px] text-muted">{c.note}</span>}
                 <span className="ml-auto shrink-0 text-sm text-muted">{s.configured && (s.enabled ? "开" : "关")}</span>
-                <ChevronDown className={clsx("size-4 shrink-0 text-subtle transition", !expanded && "-rotate-90")} />
+                <ChevronDown className={clsx("-mr-1 size-4 shrink-0 text-subtle transition", !expanded && "-rotate-90")} />
               </button>
               {opened.includes(c.kind) && (
                 <div hidden={!expanded} className="pt-1 pb-5">

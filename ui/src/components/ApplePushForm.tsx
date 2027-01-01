@@ -146,7 +146,7 @@ function ApplePushSettings({ data }: { data: APNsSettings }) {
             <span className="text-muted">，团队 </span>
             <span className="font-mono text-muted">{data.teamId}</span>
           </p>
-          <div className="-mr-3 flex">
+          <div className="-mx-3 flex">
             <Button size="sm" variant="ghost" onClick={() => { setEditing(true); setResult(null); }}>更换</Button>
             <Button size="sm" variant="danger" onClick={() => setConfirm(true)}>删除</Button>
           </div>

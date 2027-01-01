@@ -55,8 +55,7 @@ struct AssistantSettingsView: View {
                 if !settings.problem.isEmpty {
                     Section {
                         VStack(alignment: .leading, spacing: 6) {
-                            Label(settings.setupProblem, systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(Color.warningOrange)
+                            WarningLabel(text: settings.setupProblem)
                             Text("在电脑上打开号码托管网页，到「设置 → AI 代接」里补上").foregroundStyle(.secondary)
                         }
                         .accessibilityElement(children: .combine)

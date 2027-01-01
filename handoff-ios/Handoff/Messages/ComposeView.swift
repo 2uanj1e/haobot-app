@@ -5,6 +5,8 @@ import SwiftUI
 struct ComposeView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// The symbol's own empty side, which shows where it stands below the text field.
+    @ScaledMetric(relativeTo: .body) private var symbolMargin = 1.0
     @Environment(\.dismiss) private var dismiss
     @AppStorage("lastMessageCardID") private var lastCardID = ""
     @Bindable var drafts: MessageDrafts
@@ -53,6 +55,7 @@ struct ComposeView: View {
                             Button("从通讯录选择号码", systemImage: "plus.circle") { choosingNumber = true }
                                 .labelStyle(.iconOnly)
                                 .buttonStyle(.borderless)
+                                .padding(.leading, typeSize.isAccessibilitySize ? -symbolMargin : 0)
                         }
                         if let recipientNote {
                             Text(verbatim: recipientNote)

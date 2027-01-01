@@ -10,63 +10,89 @@ struct ComposeView: View {
     @Bindable var drafts: MessageDrafts
     @State private var choosingNumber = false
     @State private var confirmsDiscard = false
+    /// Settled when the page opens, so the card never changes by itself while someone writes.
+    @State private var firstChoice: String?
+    @FocusState private var writesRecipient: Bool
     let library: Library
 
     private var card: Card? {
-        let preferred = drafts.cardID ?? lastCardID
-        return library.cards.first { $0.id == preferred } ?? library.cards.first
+        library.cards.first { $0.id == drafts.cardID } ?? library.cards.first { $0.id == firstChoice } ?? library.cards.first
     }
 
-    private var recipientHint: String? {
-        if !drafts.recipient.isEmpty, smsRecipient(drafts.recipient) == nil { return "收件人要填号码" }
-        return card == nil ? "没找到 SIM 卡，现在发不了" : nil
+    /// Whom the number belongs to, or that it is none.
+    private var recipientNote: String? {
+        guard !drafts.recipient.isEmpty else { return nil }
+        guard let number = smsRecipient(drafts.recipient) else { return "只能填号码，或从通讯录选" }
+        let name = model.names.name(number, server: nil)
+        return name == phoneText(number) ? drafts.pickedName : name
+    }
+
+    /// Only a word of warning: the status may be a few seconds old.
+    private var cardIssue: String? {
+        guard !model.isOffline else { return nil }
+        guard let card else { return library.hasStatus ? "没找到 SIM 卡，现在发不了" : nil }
+        return card.smsIssue(named: library.cards.count >= 2)
     }
 
     private var hasDraft: Bool { !drafts.recipient.isEmpty || !drafts.sheet.text.isEmpty }
 
     var body: some View {
-        @Bindable var composer = drafts.sheet
+        let composer = drafts.sheet
         let recipientLayout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading))
             : AnyLayout(HStackLayout())
-        Form {
-            recipientLayout {
-                TextField("收件人", text: $drafts.recipient)
-                    .keyboardType(.phonePad)
-                    .textContentType(.telephoneNumber)
-                Button("从通讯录选择号码", systemImage: "person.crop.circle.badge.plus") { choosingNumber = true }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-            }
-            .background {
-                ContactNumberPicker(isPresented: choosingNumber) { number in
-                    if let number { drafts.recipient = number.filter { !"()".contains($0) } }
-                    choosingNumber = false
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        recipientLayout {
+                            TextField("收件人", text: $drafts.recipient)
+                                .keyboardType(.phonePad)
+                                .textContentType(.telephoneNumber)
+                                .focused($writesRecipient)
+                            Button("从通讯录选择号码", systemImage: "plus.circle") { choosingNumber = true }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                        }
+                        if let recipientNote {
+                            Text(verbatim: recipientNote)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .background {
+                        ContactNumberPicker(isPresented: choosingNumber) { picked in
+                            if let picked { drafts.pick(picked.number.filter { !"()".contains($0) }, name: picked.name) }
+                            choosingNumber = false
+                        }
+                    }
+                    if library.cards.count >= 2 {
+                        Picker("SIM 卡", selection: Binding(
+                            get: { card?.id ?? "" }, set: { drafts.cardID = $0 }
+                        )) {
+                            ForEach(library.cards) { card in Text(card.smsLabel).tag(card.id) }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(card.flatMap { library.cardTag(for: $0.id) }.map { Color.card($0.slot) })
+                    }
+                } footer: {
+                    if let cardIssue { Text(verbatim: cardIssue) }
                 }
             }
-            if let reason = recipientHint {
-                Text(reason)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            if library.cards.count >= 2 {
-                Picker("SIM 卡", selection: Binding(
-                    get: { card?.id ?? "" }, set: { drafts.cardID = $0 }
-                )) {
-                    ForEach(library.cards) { card in Text(card.smsLabel).tag(card.id) }
-                }
-                .pickerStyle(.menu)
-                .tint(card.flatMap { library.cardTag(for: $0.id) }.map { Color.card($0.slot) })
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                ComposerFeedback(composer: composer)
-                TextField("短信", text: $composer.text, axis: .vertical)
-                    .lineLimit(1...6)
-                    .accessibilityIdentifier("messageBody")
-            }
+            .scrollDismissesKeyboard(typeSize.isAccessibilitySize ? .immediately : .interactively)
+            .modifier(PageFeedback(offline: "连不上家里，现在发不了"))
+            ThreadInputBar(composer: composer, ready: smsRecipient(drafts.recipient) != nil && card != nil, send: {
+                guard let number = smsRecipient(drafts.recipient), let card else { return }
+                Task { await model.send(to: .init(cardID: card.id, peer: number), newMessage: true, library: library) }
+            })
         }
-        .scrollDismissesKeyboard(typeSize.isAccessibilitySize ? .immediately : .interactively)
+        .background(Color(uiColor: .systemGroupedBackground))
         .disabled(composer.state == .sending)
+        .task { if drafts.recipient.isEmpty { writesRecipient = true } }
+        .onChange(of: library.cards.isEmpty, initial: true) {
+            let last = library.cards.first { $0.id == lastCardID }
+            firstChoice = (last ?? library.cards.first { $0.smsIssue(named: false) == nil })?.id
+        }
         .navigationTitle("写短信")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -76,36 +102,27 @@ struct ComposeView: View {
                 }
                 .disabled(composer.state == .sending)
             }
-            ToolbarItem(placement: .confirmationAction) {
-                Button {
-                    guard let number = smsRecipient(drafts.recipient), let card else { return }
-                    Task { await model.send(to: .init(cardID: card.id, peer: number), newMessage: true, library: library) }
-                } label: {
-                    if composer.state == .sending { ProgressView() } else { Text("发送") }
-                }
-                .disabled(!composer.canSend || smsRecipient(drafts.recipient) == nil || card == nil)
-                .accessibilityLabel(composer.state == .sending ? "发送中…" : "发送")
-            }
         }
-        .interactiveDismissDisabled(hasDraft || composer.state == .sending)
-        .alert("这条短信先留着吗？", isPresented: $confirmsDiscard) {
-            Button("放弃", role: .destructive) {
+        .interactiveDismissDisabled(composer.state == .sending)
+        .alert("保留草稿？", isPresented: $confirmsDiscard) {
+            Button("保留") {
+                confirmsDiscard = false
+                dismiss()
+            }
+            Button("删除", role: .destructive) {
                 confirmsDiscard = false
                 drafts.clearSheet()
                 dismiss()
             }
-            Button("留着", role: .cancel) {
-                confirmsDiscard = false
-                dismiss()
-            }
+            Button("继续写", role: .cancel) {}
         }
-        .modifier(PageFeedback())
     }
 }
 
 private struct ContactNumberPicker: UIViewControllerRepresentable {
+    typealias Picked = (number: String, name: String)
     let isPresented: Bool
-    let finish: (String?) -> Void
+    let finish: (Picked?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
 
@@ -122,7 +139,8 @@ private struct ContactNumberPicker: UIViewControllerRepresentable {
         let picker = CNContactPickerViewController()
         picker.displayedPropertyKeys = [CNContactPhoneNumbersKey]
         picker.predicateForEnablingContact = NSPredicate(format: "phoneNumbers.@count > 0")
-        picker.predicateForSelectionOfContact = NSPredicate(value: false)
+        // With a single number a tap on the name is enough. With more, it opens the contact to choose one.
+        picker.predicateForSelectionOfContact = NSPredicate(format: "phoneNumbers.@count == 1")
         picker.predicateForSelectionOfProperty = NSPredicate(format: "key == %@", CNContactPhoneNumbersKey)
         picker.delegate = coordinator
         host.present(picker, animated: true)
@@ -131,22 +149,38 @@ private struct ContactNumberPicker: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, CNContactPickerDelegate, UIAdaptivePresentationControllerDelegate {
         var isPresenting = false
-        let finish: (String?) -> Void
+        let finish: (Picked?) -> Void
 
-        init(finish: @escaping (String?) -> Void) { self.finish = finish }
+        init(finish: @escaping (Picked?) -> Void) { self.finish = finish }
+
+        func contactPicker(_ picker: CNContactPickerViewController, didSelect contact: CNContact) {
+            let number = contact.isKeyAvailable(CNContactPhoneNumbersKey) ? contact.phoneNumbers.first?.value : nil
+            complete(number, of: contact)
+        }
 
         func contactPicker(_ picker: CNContactPickerViewController, didSelect property: CNContactProperty) {
-            complete((property.value as? CNPhoneNumber)?.stringValue)
+            complete(property.value as? CNPhoneNumber, of: property.contact)
         }
 
         func contactPickerDidCancel(_ picker: CNContactPickerViewController) { complete(nil) }
 
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { complete(nil) }
 
-        private func complete(_ number: String?) {
+        private func complete(_ number: CNPhoneNumber?, of contact: CNContact) {
+            complete(number.map { (number: $0.stringValue, name: name(of: contact)) })
+        }
+
+        private func complete(_ picked: Picked?) {
             guard isPresenting else { return }
             isPresenting = false
-            finish(number)
+            finish(picked)
+        }
+
+        /// Reading a field that the system left out would end the app.
+        private func name(of contact: CNContact) -> String {
+            if contact.areKeysAvailable([CNContactFormatter.descriptorForRequiredKeys(for: .fullName)]),
+               let name = CNContactFormatter.string(from: contact, style: .fullName) { return name }
+            return contact.isKeyAvailable(CNContactOrganizationNameKey) ? contact.organizationName : ""
         }
     }
 }

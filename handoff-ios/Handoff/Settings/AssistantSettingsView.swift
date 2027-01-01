@@ -6,14 +6,25 @@ struct AssistantTextField: Hashable {
     let key: String
     let value: KeyPath<AssistantSettings, String>
     let limit: Int
-    let footer: String
+    /// An example, or what is used when it is left empty.
+    let placeholder: String
+    var multiline = true
+    var footer: String?
 
     static let greeting = Self(title: "开场白", key: "greeting", value: \.greeting, limit: 200,
-                               footer: "接起来说的第一句话")
+                               placeholder: "喂，您好，请问是哪位呀？")
     static let owner = Self(title: "怎么称呼你", key: "ownerName", value: \.ownerName, limit: 20,
-                            footer: "比如填“张先生”，它会说“我会转告张先生”。不填就不提名字")
+                            placeholder: "张先生、王姐", multiline: false, footer: "不填就不提名字")
     static let instructions = Self(title: "想让它知道的事", key: "instructions", value: \.instructions, limit: 2000,
-                                   footer: "比如：快递放门口就行。打来的人可能把这里的话套出去，别写住址、密码")
+                                   placeholder: "快递放门口就行", footer: "对方可能把这里的话套出去，别写住址、密码")
+}
+
+extension AssistantSettings {
+    /// Why it takes no calls at all; nil when it can.
+    var obstacle: String? {
+        guard enabled else { return "AI 代接没打开" }
+        return problem.isEmpty ? nil : "AI 代接还不能用"
+    }
 }
 
 struct AssistantLimit: Hashable {
@@ -46,7 +57,7 @@ struct AssistantSettingsView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Label(settings.setupProblem, systemImage: "exclamationmark.triangle.fill")
                                 .foregroundStyle(Color.warningOrange)
-                            Text("在电脑上打开号小助网页，进入「AI 接听助手」查看设置。").foregroundStyle(.secondary)
+                            Text("在电脑上打开号码托管网页，到「设置 → AI 代接」里补上").foregroundStyle(.secondary)
                         }
                         .accessibilityElement(children: .combine)
                     }
@@ -54,11 +65,11 @@ struct AssistantSettingsView: View {
                 Section {
                     toggle("AI 代接", "enabled", settings.enabled)
                 } footer: {
-                    OfflineEditFooter(text: "没人接的时候，AI 先替你接，问清楚是谁、什么事")
+                    Text("没人接时它来接。通话声音会实时传给阿里云百炼，按用量收费")
                 }
                 Section {
                     NavigationLink(value: SettingsPage.ringDelay) {
-                        FieldRow(label: "响多久后接", value: "\(settings.ringDelaySec) 秒")
+                        FieldRow(label: "响多久后接", value: NumberSettingPicker.ringDelayLabel(settings.ringDelaySec))
                     }
                     textLink(.greeting, settings)
                     textLink(.owner, settings)
@@ -75,20 +86,16 @@ struct AssistantSettingsView: View {
                 Section {
                     toggle("一开口就说自己是 AI", "discloseAI", settings.discloseAI)
                 } footer: {
-                    Text("关着的时候，它不会主动说；对方认真问起，它会照实回答")
+                    Text("不开的话，对方问起它也会照实说")
                 }
             } else {
-                Section {
-                    MissingSetting(store: store)
-                } footer: {
-                    OfflineEditFooter()
-                }
+                Section { MissingSetting(store: store) }
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("AI 代接")
         .navigationBarTitleDisplayMode(.inline)
-        .modifier(PageFeedback())
+        .modifier(PageFeedback.settings)
     }
 
     private func toggle(_ title: String, _ key: String, _ current: Bool) -> some View {
@@ -129,9 +136,9 @@ struct AssistantSettingsView: View {
 struct AssistantTextEditor: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @ScaledMetric(relativeTo: .body) private var editorHeight = 140.0
     @State private var draft: String
     @State private var saving = false
+    @FocusState private var editing: Bool
     let field: AssistantTextField
     let store: SettingsStore
 
@@ -142,24 +149,23 @@ struct AssistantTextEditor: View {
     }
 
     var body: some View {
-        let count = draft.unicodeScalars.count
+        let tooLong = draft.unicodeScalars.count > field.limit
         let hasChanges = draft != store.assistant?[keyPath: field.value]
         List {
             Section {
-                TextEditor(text: $draft)
-                    .font(.body)
-                    .frame(minHeight: editorHeight)
+                TextField(field.placeholder, text: $draft, axis: field.multiline ? .vertical : .horizontal)
+                    .lineLimit((field.multiline ? 4 : 1)...)
+                    .focused($editing)
                     .accessibilityLabel(field.title)
                     .disabled(saving)
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(field.footer)
-                    Text(verbatim: "\(count) / \(field.limit)")
-                        .foregroundStyle(count > field.limit ? Color.red : .secondary)
-                    OfflineEditFooter()
+                    if let footer = field.footer { Text(footer) }
+                    if tooLong { Text(verbatim: "最多 \(field.limit) 个字").foregroundStyle(.red) }
                 }
             }
         }
+        .onAppear { if !model.isOffline { editing = true } }
         .navigationTitle(field.title)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(hasChanges || saving)
@@ -171,7 +177,7 @@ struct AssistantTextEditor: View {
                 }
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button("完成") {
+                Button("保存") {
                     saving = true
                     Task {
                         let saved = await store.save([field.key: draft])
@@ -179,9 +185,9 @@ struct AssistantTextEditor: View {
                         if saved { dismiss() }
                     }
                 }
-                .disabled(!hasChanges || count > field.limit || model.isOffline || saving)
+                .disabled(!hasChanges || tooLong || model.isOffline || saving)
             }
         }
-        .modifier(PageFeedback())
+        .modifier(PageFeedback.settings)
     }
 }

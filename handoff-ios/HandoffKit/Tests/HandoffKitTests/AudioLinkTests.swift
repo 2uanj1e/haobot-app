@@ -275,7 +275,7 @@ extension TestSocket {
 
     // A call that ends at home closes its audio a moment before the live
     // status says so, and the retry is refused. The screen must not flash
-    // "网络不好" or "通话已变化" in between.
+    // "网络不好" or "这通电话刚刚变了" in between.
     @Test func endedCallDoesNotFlashTrouble() async throws {
         let first = TestSocket()
         let attempts = Mutex(0)
@@ -291,7 +291,7 @@ extension TestSocket {
         try await waitUntil { first.reads.withLock { $0 } == 2 }
         first.fail()
         try await waitUntil { link.state == .lost }
-        #expect(link.notice == "通话已变化，请确认当前通话")
+        #expect(link.notice == "这通电话刚刚变了，声音没接上")
         #expect(!link.showsTrouble || ContinuousClock.now - lastAudio >= .milliseconds(400))
         link.stop()
         try await Task.sleep(for: .milliseconds(600))
@@ -347,11 +347,12 @@ extension TestSocket {
     }
 
     @Test func rejectionWireCodes() {
-        #expect(audioRejection("generation") == .rejected("通话已变化，请确认当前通话"))
-        #expect(audioRejection("stream") == .rejected("当前声音连接与接听时不一致"))
+        #expect(audioRejection("generation") == .rejected("这通电话刚刚变了，声音没接上"))
+        #expect(audioRejection("stream") == .rejected("声音没接上，电话还没挂"))
         #expect(audioRejection("owner") == .rejected("这通电话已在别处接听"))
-        #expect(audioRejection(nil, status: 401) == .rejected("声音连接未通过验证，请检查配对"))
-        #expect(audioRejection("untrusted text", status: 422) == .rejected("家里拒绝了声音连接"))
+        #expect(audioRejection("upgrade") == .rejected("声音没接上，请检查家里的反向代理"))
+        #expect(audioRejection(nil, status: 401) == .rejected("声音没接上，这台手机可能要重新扫码配对"))
+        #expect(audioRejection("untrusted text", status: 422) == .rejected("声音没接上，电话还没挂"))
         #expect(audioRejection("paused") == .lost)
         #expect(audioRejection("pending") == .lost)
         #expect(audioRejection(nil, status: 502) == nil)
@@ -452,7 +453,7 @@ extension TestSocket {
         #expect(audio.dialer.attempts.withLock { $0 } == 1)
         socket.reject("generation")
         try await waitUntil { link.state == .lost }
-        #expect(center.notice == "通话已变化，请确认当前通话")
+        #expect(center.notice == "这通电话刚刚变了，声音没接上")
         #expect(audio.dialer.attempts.withLock { $0 } == 1)
         link.reconnect()
         #expect(center.notice == nil)

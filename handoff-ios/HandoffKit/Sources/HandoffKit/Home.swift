@@ -25,9 +25,12 @@ public enum RecentItem: Identifiable, Sendable {
     }
 }
 
+/// The day behind it, and an hour ahead for clocks that differ.
+func aroundNow(_ now: Date) -> ClosedRange<Date> { now.addingTimeInterval(-86_400)...now.addingTimeInterval(3600) }
+
 public func recent(_ messages: [Message], _ calls: [CallRecord], now: Date) -> [RecentItem] {
-    let day = now.addingTimeInterval(-86_400)...now.addingTimeInterval(3600)
-    let codes = messages.filter { day.contains($0.sentAt) && $0.code?.isEmpty == false }
+    let day = aroundNow(now)
+    let codes = messages.filter { $0.freshCode(now: now) != nil }
     let assistant = calls.filter { day.contains($0.startedAt) && $0.handledBy == "assistant" }
     let items = codes.map(RecentItem.code) + assistant.map(RecentItem.assistant)
     return Array(items.sorted { $0.date > $1.date }.prefix(5))

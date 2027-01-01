@@ -16,6 +16,9 @@ import Observation
     public private(set) var recordingUsage: RecordingUsage?
     @ObservationIgnored private var usageVersion = 0
     public private(set) var rules: [String: Bool]?
+    /// Kinds of SMS, and of calls the AI took, left out of the notifications on the web page.
+    public private(set) var skippedCategories: [String] = []
+    public private(set) var skippedCallCategories: [String] = []
     public private(set) var bark: BarkSettings?
     public private(set) var events: [LogEvent] = []
     public private(set) var notice: String?
@@ -37,6 +40,20 @@ import Observation
         if let usage: RecordingUsage = try? await api.get("/api/settings/recordings"),
            !Task.isCancelled, version == usageVersion {
             recordingUsage = usage
+        }
+    }
+
+    /// Whether new SMS get a kind. Without it every SMS counts as "_unclassified".
+    public private(set) var classifiesSMS: Bool?
+
+    /// From the status, as a phone may not read the classifier's own settings.
+    public func loadClassifier() async {
+        struct Reply: Decodable, Sendable {
+            struct Classifier: Decodable, Sendable { let enabled: Bool }
+            let classifier: Classifier
+        }
+        if let reply: Reply = try? await api.get("/api/status"), !Task.isCancelled {
+            classifiesSMS = reply.classifier.enabled
         }
     }
 
@@ -70,6 +87,11 @@ import Observation
         guard version == loadVersion, !Task.isCancelled else { return }
         hasLoaded = true
         if let first = reasons.compactMap({ $0 }).first { notice = first }
+    }
+
+    /// Only the events. A full load under way goes on.
+    public func loadEvents() async {
+        if let reason = await read(.events, loadVersion) { notice = reason }
     }
 
     private func read(_ resource: Resource, _ version: Int) async -> String? {
@@ -112,6 +134,8 @@ import Observation
         let response: NotifyResponse = try API.decode(data)
         bark = response.bark
         rawRules = object
+        skippedCategories = object["skipCategories"] as? [String] ?? []
+        skippedCallCategories = object["skipCallCategories"] as? [String] ?? []
         rules = object.compactMapValues { value in
             guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
             return number.boolValue

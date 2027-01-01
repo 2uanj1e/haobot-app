@@ -139,15 +139,15 @@ nonisolated final class PageWalk: WalkCase {}
             try capturePage("compose-empty")
             try reveal(recipient, "the empty recipient field", up: false)
             try enter("abc", in: recipient, named: "recipient", paste: true)
-            try see(label("收件人要填号码"), "the invalid recipient hint")
+            try see(label("只能填号码"), "the invalid recipient hint")
             try reveal(input, "the SMS body")
             let text = "The water supply will be off on Saturday morning while the building team repairs the pipes. Please fill a few bottles on Friday evening. We will send another message when the water is back."
             try enter(text, in: input, named: "two-part text")
-            try reveal(label("要发 2 条"), "the two-part SMS count", up: false)
+            try reveal(label("会分成 2 条发"), "the two-part SMS count", up: false)
             try shot("compose-two-parts")
             try tap("取消")
-            try see(button("留着"), "the choice to keep the draft")
-            try see(button("放弃"), "the choice to discard the draft")
+            try see(app.alerts.buttons["保留"].firstMatch, "the choice to keep the draft")
+            try see(app.alerts.buttons["删除"].firstMatch, "the choice to delete the draft")
             try shot("compose-cancel")
         }
     }
@@ -204,16 +204,8 @@ nonisolated final class PageWalk: WalkCase {}
         cardInformation("主号", "primary")
     }
 
-    func test17PrimaryDelay() {
-        cardDelay("主号", "primary")
-    }
-
     func test18SecondaryCard() {
         cardInformation("副号", "secondary")
-    }
-
-    func test19SecondaryDelay() {
-        cardDelay("副号", "secondary")
     }
 
     func test20Rename() {
@@ -318,7 +310,7 @@ nonisolated final class PageWalk: WalkCase {}
         pairedVisit("settings-retention") {
             try openRecordingConfirmation()
             try tap("取消")
-            try wait("Cancellation did not dismiss the preview.") { !button("删除并切换").exists }
+            try wait("Cancellation did not dismiss the preview.") { !app.alerts.firstMatch.exists }
             try control("recordings-unchanged")
             try reveal(button("永久保留"), "the retained choice")
             XCTAssertTrue(button("永久保留").isSelected)
@@ -350,14 +342,14 @@ nonisolated final class PageWalk: WalkCase {}
             try openRow(row("连接"), "the connection")
             try centeredTitle("连接")
             try capturePage("settings-connection")
-            try openRow(row("断开这台手机"), "disconnect this phone")
-            let alert = app.alerts["断开这台手机？"]
-            try see(alert.buttons["断开"], "the disconnect confirmation")
+            try openRow(row("移除这台手机"), "remove this phone")
+            let alert = app.alerts["移除这台手机？"]
+            try see(alert.buttons["移除"], "the removal confirmation")
             let cancel = try see(alert.buttons["取消"], "the cancel button")
             try shot("disconnect-question")
-            try tap(cancel, "cancel disconnect")
-            try wait("Cancelling disconnect did not return to the connection.") {
-                !alert.exists && visible(row("断开这台手机"))
+            try tap(cancel, "cancel the removal")
+            try wait("Cancelling the removal did not return to the connection.") {
+                !alert.exists && visible(row("移除这台手机"))
             }
         }
     }
@@ -389,10 +381,11 @@ nonisolated final class PageWalk: WalkCase {}
         try connected()
         try control("long-card-title")
         visit("long-card-status") {
-            let status = String(repeating: "家庭短信备用号码", count: 3) + "：已停用"
-            try see(app.staticTexts[status].firstMatch, "the complete 24-character card name and its status", seconds: 15)
-            try homeHeading(status)
+            // The title leaves out a card that is turned off; its row says so.
+            try see(label("主号在线"), "the status of the card in use", seconds: 15)
+            try homeHeading("主号在线")
             try shot("home-long-card-status")
+            try reveal(row(String(repeating: "家庭短信备用号码", count: 3), "已停用"), "the complete 24-character card name and its status")
         }
         try control("restore-card-title")
     }
@@ -403,8 +396,8 @@ nonisolated final class PageWalk: WalkCase {}
             try openRow(row("来电处理"), "call settings")
             try see(button("交给 AI 问清来意"), "the decline choices")
             try capturePage("settings-call-rules")
-            try reveal(row("隐藏号码", "交给 AI"), "the hidden caller rule")
-            try openRow(row("139 0000 0003", "送货联系", "始终响铃"), "the existing number rule")
+            try reveal(row("未知号码", "交给 AI"), "the hidden caller rule")
+            try openRow(row("139 0000 0003", "送货联系", "只响铃"), "the existing number rule")
             try see(app.navigationBars["编辑规则"], "edit rule")
             let number = try see(app.textFields["rule.number"].firstMatch, "the existing number")
             XCTAssertEqual(number.stringValue, "13900000003")
@@ -417,14 +410,14 @@ nonisolated final class PageWalk: WalkCase {}
         page("settings-add-rule", from: "设置") {
             try openRow(row("来电处理"), "call settings")
             try see(button("交给 AI 问清来意"), "the loaded settings")
-            try tap("添加")
+            try openRow(button("添加号码规则"), "add a number rule")
             try see(app.navigationBars["添加规则"], "add rule")
             try see(app.textFields["rule.number"].firstMatch, "number field")
             XCTAssertFalse(button("保存").isEnabled)
             try capturePage("settings-add-rule")
-            let hidden = app.switches["隐藏号码"].firstMatch
+            let hidden = app.switches["对方没显示号码"].firstMatch
             try reveal(hidden, "hidden caller switch", up: false)
-            try tapSwitch(hidden, "隐藏号码")
+            try tapSwitch(hidden, "对方没显示号码")
             try wait("The new hidden rule still required a number.") {
                 !app.textFields["rule.number"].exists && button("保存").current?.isEnabled == true
             }
@@ -437,33 +430,37 @@ nonisolated final class PageWalk: WalkCase {}
         page("settings-focus", from: "设置") {
             try openRow(row("来电处理"), "call settings")
             try see(button("交给 AI 问清来意"), "the loaded settings")
-            try reveal(label("跟随手机专注模式"), "the Focus section")
-            try reveal(label("现在免打扰中，来源：专注模式"), "Focus from the simulated gateway")
-            try reveal(label("至北京时间"), "the Focus expiry")
+            try reveal(label("正在免打扰，跟着专注模式"), "Focus from the simulated gateway")
+            // The zone is only named on a phone set to another one.
+            let local = TimeZone.current.secondsFromGMT() == 8 * 3600
+            try reveal(label(local ? "最晚到" : "最迟至北京时间"), "the Focus expiry")
             try shot("settings-focus")
 
+            // The fixture's schedule runs from 23:00 to 07:00, so either can follow.
+            let withoutOverride = ["现在开始免打扰", "到点后也继续免打扰"]
             let toggle = button("quiet.toggle")
             try reveal(toggle, "end temporary quiet mode")
             XCTAssertEqual(toggle.label, "结束免打扰")
             try tap(toggle, "return to the schedule")
             try wait("The Focus override stayed on.") {
-                toggle.current?.label == "现在开始免打扰" && toggle.isEnabled
+                withoutOverride.contains(toggle.current?.label ?? "") && toggle.isEnabled
             }
             try tap(toggle, "enable manual quiet mode")
             try wait("The manual override did not save.") {
                 toggle.current?.label == "结束免打扰" && toggle.isEnabled
             }
-            try reveal(label("现在免打扰中，来源：手动"), "manual quiet mode", up: false)
+            try reveal(label("正在免打扰，手动开的"), "manual quiet mode", up: false)
             try shot("settings-focus-manual")
             try reveal(toggle, "end manual quiet mode")
             try tap(toggle, "restore the schedule")
             try wait("Manual quiet mode stayed on.") {
-                toggle.current?.label == "现在开始免打扰" && toggle.isEnabled
+                withoutOverride.contains(toggle.current?.label ?? "") && toggle.isEnabled
             }
+            try openRow(row("跟随 iPhone 专注模式"), "how to follow a Focus")
             try reveal(label("选「打开时」"), "Focus-on instructions")
             try shot("settings-focus-automation")
             try reveal(label("选「关闭时」"), "Focus-off instructions")
-            try reveal(button("quiet.shortcuts"), "the Shortcuts link")
+            try reveal(button("quiet.shortcuts"), "the button that opens Shortcuts")
             try shot("settings-focus-shortcuts")
         }
     }
@@ -480,7 +477,7 @@ nonisolated final class PageWalk: WalkCase {}
 
     func pairedVisit(_ name: String, _ body: () throws -> Void) {
         let largePages = ["home", "messages", "filter", "compose", "calls-all", "calls-missed", "calls-assistant",
-                          "delivery-call", "missed-call", "card-primary", "card-delay-primary", "settings-ring-delay",
+                          "delivery-call", "missed-call", "card-primary", "settings-ring-delay",
                           "settings-call-rules", "settings-add-rule", "settings-retention"]
         let repeatAtLargestSize = singleCardWalk && largePages.contains(name)
         for large in repeatAtLargestSize ? [false, true] : [false] {
@@ -532,15 +529,6 @@ nonisolated final class PageWalk: WalkCase {}
         }
     }
 
-    func cardDelay(_ card: String, _ name: String) {
-        pairedVisit("card-delay-" + name) {
-            try openCard(card)
-            try openRow(row("响多久后接"), "the card delay picker")
-            try see(button("5 秒"), "the card delay choices")
-            try capturePage("card-delay-" + name)
-        }
-    }
-
     func settingsPage(_ title: String, _ name: String) {
         page("settings-" + name, from: "设置") {
             try openRow(row(title), title)
@@ -559,7 +547,7 @@ nonisolated final class PageWalk: WalkCase {}
             try see(app.navigationBars[title], title + " page")
             try capturePage("settings-" + name)
             if name == "owner" {
-                try enter("Walk", in: editor, named: title)
+                try enter("Walk", in: app.textFields[title].firstMatch, named: title)
                 try see(app.keyboards.firstMatch, "the keyboard")
                 try shot("settings-text-edited")
             }

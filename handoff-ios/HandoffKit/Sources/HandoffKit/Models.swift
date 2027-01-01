@@ -120,11 +120,10 @@ public struct CallQueue: Decodable, Sendable, Equatable {
 
     public var title: String {
         switch state {
-        case "starting": "正在连接语音识别…"
+        case "starting": "正在交给 AI…"
         case "waiting": "AI 正在帮你排队"
         case "human": "可能已接通人工客服，请接手"
-        case "error": "语音识别中断，请接手"
-        default: "需要你接手通话"
+        default: "AI 没法继续等了，请接手"
         }
     }
 }
@@ -507,7 +506,7 @@ public struct Forwarding: Decodable, Sendable, Equatable {
 
 public struct AssistantSettings: Decodable, Sendable, Equatable {
     public let enabled: Bool
-    public internal(set) var ringDelaySec: Int
+    public let ringDelaySec: Int
     public let greeting: String
     public let instructions: String
     public let ownerName: String
@@ -526,7 +525,9 @@ public struct AssistantSettings: Decodable, Sendable, Equatable {
         switch problem {
         case "请先在“短信分类”里填写百炼的 Base URL（OpenAI 兼容接口），或在这里填写实时接口地址":
             "AI 代接还缺少服务地址"
-        case "还没有 API Key：在这里填写，或在“智能分类”里配置":
+        case "还没有 API Key：在这里填写，或在“短信分类”里配置",
+             // An older gateway.
+             "还没有 API Key：在这里填写，或在“智能分类”里配置":
             "AI 代接还缺少服务密钥"
         default: problem
         }
@@ -648,7 +649,7 @@ public struct CardVoice: Decodable, Sendable, Equatable {
     /// In a word, beside the line.
     public var label: String {
         switch state {
-        case .ok: using == line ? (detail.isEmpty ? "正常" : "留意") : "暂走模组"
+        case .ok: using == line ? (detail.isEmpty ? "正常" : "可能接不到电话") : "暂走模组"
         case .starting: "准备中"
         case .switching: "切换中"
         case .down: "接不到电话"

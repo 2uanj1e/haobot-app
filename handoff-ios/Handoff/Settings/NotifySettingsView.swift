@@ -17,11 +17,22 @@ enum SoundKind: String, CaseIterable {
 
     func label(_ sound: String) -> String {
         switch (self, sound) {
-        case (.call, Ringtone.system): "跟随 iPhone"
-        case (.sms, ""): "系统默认"
-        default: sound
+        case (.call, Ringtone.system): "iPhone 的电话铃声"
+        case (.sms, ""): "iPhone 默认提示音"
+        default: Self.names[sound] ?? sound
         }
     }
+
+    /// The server keeps the file names; the web page shows the same names.
+    private static let names = [
+        "alarm": "闹钟", "anticipate": "期待", "bell": "铃铛", "birdsong": "鸟鸣", "bloom": "绽放",
+        "calypso": "卡里普索", "chime": "风铃", "choo": "火车", "descent": "下降", "electronic": "电子音",
+        "fanfare": "号角", "glass": "玻璃", "gotosleep": "入睡", "healthnotification": "健康提醒", "horn": "喇叭",
+        "ladder": "阶梯", "mailsent": "邮件发出", "minuet": "小步舞曲", "multiwayinvitation": "多人通话",
+        "newmail": "新邮件", "newsflash": "快讯", "noir": "黑色电影", "paymentsuccess": "付款成功", "shake": "摇一摇",
+        "sherwoodforest": "舍伍德森林", "silence": "无声", "spell": "咒语", "suspense": "悬念", "telegraph": "电报",
+        "tiptoes": "踮脚", "typewriters": "打字机", "update": "更新"
+    ]
 }
 
 struct NotifySettingsView: View {
@@ -32,24 +43,36 @@ struct NotifySettingsView: View {
     @State private var pushUnreadable = false
     let store: SettingsStore
 
-    private let switches = [("sms", "来短信"), ("ringing", "来电话"), ("missed", "没接到"), ("summaries", "AI 接完")]
+    private let switches = [("sms", "短信"), ("ringing", "来电"), ("missed", "未接来电"), ("summaries", "AI 代接后的小结")]
 
     var body: some View {
         List {
-            Section("推送") {
-                pushRow
+            // Known at once and in the way of everything below.
+            if push == .notificationsOff {
+                Section {
+                    Button("没有通知权限，去 iPhone 设置里打开") {
+                        if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                    }
+                }
             }
             Section {
                 if let rules = store.rules {
                     ForEach(switches, id: \.0) { key, title in
-                        Toggle(title, isOn: Binding(get: { rules[key] ?? false }, set: { on in
+                        Toggle(isOn: Binding(get: { rules[key] ?? false }, set: { on in
                             Task { await store.setRule(key, on) }
-                        }))
+                        })) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: title)
+                                if let note = leftOut(key, rules) {
+                                    Text(verbatim: note).font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                         .disabled(model.isOffline)
                     }
                     // Kept as "skip" on the server; one that doesn't know it has no such notice.
                     if let skipped = rules["skipOutages"] {
-                        Toggle("接不到电话", isOn: Binding(get: { !skipped }, set: { on in
+                        Toggle("SIM 卡接不到电话", isOn: Binding(get: { !skipped }, set: { on in
                             Task { await store.setRule("skipOutages", !on) }
                         }))
                         .disabled(model.isOffline)
@@ -58,7 +81,14 @@ struct NotifySettingsView: View {
                     MissingSetting(store: store)
                 }
             } footer: {
-                OfflineEditFooter(text: store.bark?.stillPushes == true ? "号码托管和 Bark 都会推送。" : "通知由号码托管推送。")
+                if let rules = store.rules {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("所有手机和推送渠道都按这里的来")
+                        if store.bark?.stillPushes == true { Text("Bark 也会推一遍") }
+                        // The gateway rings the phones whatever this switch says.
+                        if rules["ringing"] == false { Text("「来电」关着，这个 App 照样会响，只是免打扰和 AI 代接时不通知；其他渠道都不推来电") }
+                    }
+                }
             }
             if let bark = store.bark, !bark.sounds.isEmpty {
                 Section {
@@ -69,6 +99,8 @@ struct NotifySettingsView: View {
                     }
                 }
             }
+            // Last, so that the switches stay put when it comes and goes. Working needs no word.
+            if !model.isOffline { pushProblem }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("通知")
@@ -77,61 +109,70 @@ struct NotifySettingsView: View {
         .task(id: [scenePhase == .active, model.isOffline]) {
             if scenePhase == .active { await loadPush() }
         }
-        .modifier(PageFeedback())
+        .task(id: [scenePhase == .active, model.isOffline]) {
+            if scenePhase == .active, !model.isOffline { await store.loadClassifier() }
+        }
+        .modifier(PageFeedback.settings)
     }
 
     private func loadPush() async {
         let off = await Notifications.turnedOff()
-        guard let api = model.session.api else { return }
+        if off { push = .notificationsOff } else if push == .notificationsOff { push = nil }
+        pushUnreadable = false
+        guard !model.isOffline, let api = model.session.api else { return }
         do {
             push = PushState(try await api.pushStatus(), notificationsOff: off)
-            pushUnreadable = false
         } catch {
-            guard !Task.isCancelled else { return }
-            if off { push = .notificationsOff } else { push = nil; pushUnreadable = true }
+            guard !Task.isCancelled, !off else { return }
+            push = nil
+            pushUnreadable = true
         }
     }
 
-    @ViewBuilder private var pushRow: some View {
+    /// What the web page leaves out of a switch that is on, or it would look broken.
+    private func leftOut(_ key: String, _ rules: [String: Bool]) -> String? {
+        let kinds: [String] = switch key {
+        case "sms": store.skippedCategories
+        case "summaries": store.skippedCallCategories
+        default: []
+        }
+        guard rules[key] == true, !kinds.isEmpty else { return nil }
+        if key == "sms", store.classifiesSMS == false {
+            return kinds.contains("_unclassified") ? "短信分类没开，现在一条短信都不会推" : nil
+        }
+        let text = kinds.count > 3 ? "有 \(kinds.count) 类不通知"
+            : "不含" + kinds.map { $0 == "_unclassified" ? "还没分类的" : $0 }.joined(separator: "、")
+        // An urgent call is told of whatever its kind, unless the web page says otherwise.
+        return key == "summaries" && rules["skipUrgentToo"] != true ? text + "，除非紧急" : text
+    }
+
+    @ViewBuilder private var pushProblem: some View {
         switch push {
         case nil:
             if pushUnreadable {
-                status("连上家里后才能看", symbol: "wifi.slash", color: .secondary)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, alignment: .leading)
-            }
-        case .working:
-            status("正常", symbol: "checkmark.circle.fill", color: .green)
-        case .notificationsOff:
-            Button {
-                if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
-            } label: {
-                HStack {
-                    status("通知被关了，点这里去 iPhone 设置里打开", symbol: "bell.slash.fill", color: .orange)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
+                Section {
+                    FieldRow(label: "没读到推送状态") { Button("再试一次") { Task { await loadPush() } } }
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+        case .working, .notificationsOff:
+            EmptyView()
         case .noKey:
-            status("网页上还没设置推送密钥", symbol: "key.fill", color: .orange)
+            problem("锁屏收不到来电和通知", fix: "在电脑上打开号码托管网页，到「设置 → 通知」的「号码托管 App」里补上密钥")
         case .failed(let reason, let at):
-            status("最近一次发送失败：\(reason)" + (at.map { "（\($0.formatted(date: .abbreviated, time: .shortened))）" } ?? ""),
-                   symbol: "exclamationmark.triangle.fill", color: .red)
+            problem((at.map { threadTimeText($0, now: .now) + " " } ?? "最近一次") + "没推送成功：\(reason)")
         case .notRegistered:
-            status("这台 iPhone 还没登记，稍后再看", symbol: "clock", color: .secondary)
+            problem("这台 iPhone 还收不到推送，关掉 App 再打开一次")
         }
     }
 
-    private func status(_ text: String, symbol: String, color: Color) -> some View {
-        Label {
-            Text(verbatim: text).foregroundStyle(Color.primary)
-        } icon: {
-            Image(systemName: symbol).foregroundStyle(color)
+    private func problem(_ text: String, fix: String? = nil) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Color.warningOrange)
+                if let fix { Text(verbatim: fix).foregroundStyle(.secondary) }
+            }
+            .accessibilityElement(children: .combine)
         }
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -152,7 +193,7 @@ struct SoundPicker: View {
                         row(sound, selected: sound == kind.selection(bark))
                     }
                 } footer: {
-                    OfflineEditFooter(text: footnote(bark))
+                    if let note = footnote(bark) { Text(verbatim: note) }
                 }
             }
         }
@@ -161,42 +202,28 @@ struct SoundPicker: View {
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: canPreview) { if !canPreview { preview.stop() } }
         .onDisappear { preview.stop() }
-        .modifier(PageFeedback())
+        .modifier(PageFeedback.settings)
     }
 
     private func footnote(_ bark: BarkSettings) -> String? {
-        guard kind == .call else { return nil }
-        let own = "「跟随 iPhone」响的是 iPhone 设置里的电话铃声。"
-        return bark.stillPushes ? own + "Bark 跟随不了，会响 \(Ringtone.defaultCall)。" : own
+        guard kind == .call, bark.stillPushes, bark.callSound == Ringtone.system else { return nil }
+        return "Bark 用不了 iPhone 的铃声，会响「\(kind.label(Ringtone.defaultCall))」"
     }
 
+    /// One tap chooses the sound and plays it once. Offline it only plays.
     private func row(_ sound: String, selected: Bool) -> some View {
-        HStack {
-            Button {
-                Task { await store.setBarkSound(sound, call: kind == .call) }
-            } label: {
-                HStack {
-                    Text(verbatim: kind.label(sound)).foregroundStyle(Color.primary)
-                    Spacer()
-                    if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+        Button {
+            if !model.isOffline { Task { await store.setBarkSound(sound, call: kind == .call) } }
+            preview.play(sound, model: model)
+        } label: {
+            HStack {
+                Text(verbatim: kind.label(sound)).foregroundStyle(Color.primary)
+                Spacer()
+                if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
             }
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .disabled(model.isOffline)
-            if SoundPreview.file(sound) != nil {
-                Button {
-                    preview.play(sound, model: model)
-                } label: {
-                    Image(systemName: "play.circle").font(.title2)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("试听 \(sound)")
-                .disabled(!canPreview)
-            }
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(model.isOffline && (SoundPreview.file(sound) == nil || !canPreview))
     }
 }

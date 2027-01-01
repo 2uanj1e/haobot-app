@@ -48,7 +48,7 @@ import Observation
             guard version == revision, !Task.isCancelled else { return }
             status = CNContactStore.authorizationStatus(for: .contacts)
             names.set([])
-            if enabled { throw error }
+            if enabled { throw APIError.rejected("没读到通讯录，先显示号码") }
         }
     }
 

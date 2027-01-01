@@ -10,9 +10,13 @@ extension AppModel {
 
 struct CallBanner: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var declining = false
     let center: CallCenter
     var insideCall = false
+
+    /// With the largest text a line holds only a few characters beside the buttons.
+    private var callerLines: Int { typeSize.isAccessibilitySize ? 4 : 2 }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -29,13 +33,14 @@ struct CallBanner: View {
                 case .connecting:
                     reopen {
                         if let progress = center.connectingRedial { RedialStatus(progress: progress, attempt: center.displayedRedialAttempt(progress.attempt)) }
-                        else { Text("正在接通…") }
+                        else { Text(center.dialing ? "正在呼叫…" : "正在接通…") }
                     }
                 case let .active(_, call):
                     if call.state == "held" {
-                        reopen { Text("已保持") }
-                    } else if call.quality?.gone == true, model.freshStatus, !model.isOffline {
-                        reopen { Text("听不到对方了，电话可能已断") }
+                        reopen { Text("通话已保持") }
+                    } else if let reception = CallReception(call.quality, link: nil), reception.isGone, let note = reception.note,
+                              model.freshStatus, !model.isOffline {
+                        reopen { Text(verbatim: note) }
                     } else if let queue = call.queue {
                         reopen { Text(queue.title) }
                     } else {
@@ -43,7 +48,7 @@ struct CallBanner: View {
                     }
                 case let .assistant(_, call, _):
                     let name = model.names.name(call.number, server: call.name)
-                    reopen(.assistant) { Text("AI 正在替你接 \(name)") }
+                    reopen(.assistant) { Text("AI 正在替你接 \(name) 的电话") }
                 case let .ended(message) where !model.endedWhileHidden:
                     strip { Text(model.endMessage(message)) }
                 default: EmptyView()
@@ -61,13 +66,20 @@ struct CallBanner: View {
         case .assistant: .assistant
         case .ringing, .connecting, .active: .phone
         }
+        let holds = switch center.phase {
+        case .connecting: true
+        case let .active(_, call): call.state != "held"
+        case let .assistant(id, _, _): id == waiting.cardID
+        case let .elsewhere(id, call): id == waiting.cardID && call.state == "active"
+        case .ringing, .idle, .ended: false
+        }
         return strip {
             HStack(spacing: 12) {
                 Button {
                     if let page { model.callPage = page }
                 } label: {
-                    Text("新来电：\(name)")
-                        .lineLimit(2)
+                    Text("\(model.callCardName(waiting.cardID) ?? "")新来电：\(name)")
+                        .lineLimit(callerLines)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
@@ -86,6 +98,7 @@ struct CallBanner: View {
                     bannerIcon("phone.down.fill", color: .red)
                 }
                 .accessibilityLabel("拒接新来电")
+                .accessibilityHint(model.declineGoesToAssistant(waiting) ? "交给 AI" : "")
                 .accessibilityIdentifier("waiting.banner.decline")
                 .disabled(unavailable)
                 Button {
@@ -94,7 +107,7 @@ struct CallBanner: View {
                 } label: {
                     bannerIcon("phone.fill", color: .green)
                 }
-                .accessibilityLabel("保持并接听")
+                .accessibilityLabel(holds ? "保持并接听" : "接听")
                 .accessibilityIdentifier("waiting.banner.holdAccept")
                 .disabled(unavailable || !center.canHoldCurrent)
             }
@@ -111,8 +124,8 @@ struct CallBanner: View {
                 Button {
                     if center.isRinging(cardID, call) { model.callPage = .phone }
                 } label: {
-                    Text("来电：\(name)")
-                        .lineLimit(2)
+                    Text("\(model.callCardName(cardID) ?? "")来电：\(name)")
+                        .lineLimit(callerLines)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
@@ -131,7 +144,7 @@ struct CallBanner: View {
                     bannerIcon("phone.down.fill", color: .red)
                 }
                 .accessibilityLabel("拒接")
-                .accessibilityHint(model.callRules?.rules?.decline == "assistant" ? "交给 AI" : "")
+                .accessibilityHint(model.declineGoesToAssistant ? "交给 AI" : "")
                 .accessibilityIdentifier("incoming.banner.decline")
                 .disabled(unavailable)
                 Button {
@@ -159,13 +172,23 @@ struct CallBanner: View {
 
     private func otherCall(_ id: String, _ call: LiveCall) -> some View {
         let recoverable = center.canEndPrevious(cardID: id, call: call)
-        let prefix = model.callCardName(id).map { $0 + " · " } ?? ""
-        let connected = call.answeredAt != nil || call.state == "active" || call.state == "held"
-        let status = call.state == "held" ? "已保持" : connected ? "已接通" :
-            call.redial?.nextAt != nil ? "等待重拨" : "仍在呼叫"
+        let who = model.callCardName(id)
+        let held = call.state == "held"
+        let connected = call.answeredAt != nil || call.state == "active" || held
+        let redialing = call.redial != nil && !connected
+        // Our own call from before the app was closed, or one of another device.
+        let status: (ours: String, others: String) = if held {
+            ("上次拨的电话还保持着", "在别处的通话已保持")
+        } else if connected {
+            ("上次拨的电话还没挂断", "正在别处通话")
+        } else if redialing {
+            ("上次的自动重拨还没停", "正在别处自动重拨")
+        } else {
+            ("上次拨的电话还在呼叫", call.incoming ? "的来电正在别处接听" : "正在别处拨号")
+        }
         return strip {
             HStack(spacing: 12) {
-                Text(prefix + (recoverable ? "本机上次外呼" : "此线路通话") + status)
+                Text(verbatim: recoverable ? (who ?? "") + status.ours : (who ?? "这张卡") + status.others)
                     .frame(maxWidth: .infinity, alignment: recoverable ? .leading : .center)
                 if recoverable && model.freshStatus && model.link == .online {
                     Button(role: .destructive) {
@@ -178,7 +201,7 @@ struct CallBanner: View {
                             }
                         }
                     } label: {
-                        Label(call.redial != nil && !connected ? "停止重拨" : "挂断", systemImage: "phone.down.fill")
+                        Label(redialing ? "停止重拨" : "挂断", systemImage: "phone.down.fill")
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
@@ -210,7 +233,7 @@ struct CallBanner: View {
             .padding(.horizontal)
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(.bar, ignoresSafeAreaEdges: [])
+            .background(.bar, ignoresSafeAreaEdges: .top)
             .contentShape(Rectangle())
     }
 }

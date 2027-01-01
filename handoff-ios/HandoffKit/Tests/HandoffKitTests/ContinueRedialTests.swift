@@ -61,6 +61,7 @@ import Testing
         #expect(hangup.value(forHTTPHeaderField: "X-Call-Generation") == "old")
         #expect(hangup.value(forHTTPHeaderField: "X-Call-State") == "owned")
         #expect(c.continuingRedial)
+        #expect(c.continuedRedial?.cardID == "sim" && c.continuedRedial?.number == "12368")
         #expect(!c.canContinueRedial(cardID: "sim", generation: "old"))
         #expect(await !c.continueRedial(cardID: "sim", generation: "old", ready: { true }) { _, _ in
             Issue.record("second restart raced the first")
@@ -73,6 +74,7 @@ import Testing
         else { c.update([try card("empty")]) }
         #expect(await task.value)
         #expect(!c.continuingRedial)
+        #expect(c.continuedRedial == nil)
         try await waitUntil { audio.starts.count == 2 }
         #expect(c.muted && c.requestedMute)
         #expect(c.displayedRedialAttempt(1) == 5)

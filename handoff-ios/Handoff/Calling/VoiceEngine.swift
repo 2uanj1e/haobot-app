@@ -20,6 +20,15 @@ private extension AVAudioSessionRouteDescription {
     }
 }
 
+private extension AVAudioSession {
+    // While the sound comes from the iPhone itself, a connected headset or car
+    // is only listed among the inputs.
+    var hasAccessory: Bool {
+        currentRoute.outputs.contains { ![.builtInSpeaker, .builtInReceiver].contains($0.portType) }
+            || (availableInputs ?? []).contains { $0.portType != .builtInMic }
+    }
+}
+
 private extension AVAudioFormat {
     var available: Bool { channelCount > 0 && sampleRate.isFinite && sampleRate > 0 }
     var channelRate: String { "\(channelCount)ch@\(sampleRate)Hz" }
@@ -107,6 +116,9 @@ private nonisolated final class Capture: Sendable {
     var audioNotice: String? { (link?.showsTrouble == true ? link?.notice : nil) ?? io.failure }
     private var route = SpeakerRoute()
     var speaker: Bool { route.speaker }
+    /// Whether there is a headset, car or other device to choose besides the iPhone.
+    private(set) var hasAccessory = false
+    private(set) var output = SpeakerRoute.Output.receiver
     private var scope: CallScope?
     let queueSuggestion = QueueSuggestion()
     private(set) var connectedScope: CallScope?
@@ -422,7 +434,14 @@ private nonisolated final class Capture: Sendable {
         // During VoiceIO's retry delay, still process device and CallKit changes.
         route.observe(interrupted ? .interrupted : current.callOutput, change: change)
         if source == nil { route.graphStopped() }
+        observeAccessory()
+        if output != current.callOutput { output = current.callOutput }
         UIDevice.current.isProximityMonitoringEnabled = route.monitorProximity
+    }
+
+    private func observeAccessory() {
+        let accessory = AVAudioSession.sharedInstance().hasAccessory
+        if hasAccessory != accessory { hasAccessory = accessory }
     }
 
     private func updateRoute(_ current: AVAudioSessionRouteDescription = AVAudioSession.sharedInstance().currentRoute,
@@ -611,6 +630,17 @@ private nonisolated final class Capture: Sendable {
             let previous = note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
             MainActor.assumeIsolated { self?.routeChanged(reason: raw, previous: previous) }
         })
+        // A headset can come or go without the sound moving, and AirPods put in
+        // their case stay listed for seconds after it has moved.
+        if #available(iOS 26, *) {
+            observers.append(center.addObserver(forName: AVAudioSession.availableInputsChangeNotification, object: nil, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.link != nil else { return }
+                    self.observeAccessory()
+                }
+            })
+        }
         observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) {
             [weak self] note in
             let changed = (note.object as? AVAudioEngine).map(ObjectIdentifier.init)
@@ -678,6 +708,8 @@ private nonisolated final class Capture: Sendable {
         callRate = .narrow
         microphone = .listening
         route = SpeakerRoute()
+        hasAccessory = false
+        output = .receiver
         failure = nil
     }
 }

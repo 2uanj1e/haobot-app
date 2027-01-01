@@ -9,11 +9,19 @@ public enum VoiceLine: String, Codable, Sendable, CaseIterable {
 
     public var name: String { self == .host ? "走主机" : "走模组" }
 
+    /// When to choose it.
+    public var hint: String {
+        switch self {
+        case .host: "声音更清楚"
+        case .module: "主机连不上运营商时用"
+        }
+    }
+
     /// What switching to it costs, for the question before it.
     public var cost: String {
         switch self {
-        case .host: "模组会重启一次，这张卡大约 30 秒收不到电话和短信；之后主机还要一两分钟登记，这段时间电话也打不进来。"
-        case .module: "模组会重启一次，这张卡大约 30 秒收不到电话和短信，之后电话由模组接打。"
+        case .host: "这张卡约 30 秒收不到短信，两分钟左右打不进电话"
+        case .module: "这张卡约 30 秒收不到电话和短信"
         }
     }
 }

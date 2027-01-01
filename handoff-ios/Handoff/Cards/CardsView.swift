@@ -20,12 +20,10 @@ struct CardsView: View {
     private func settleSelection() {
         guard model.selectedCardID != selected?.id else { return }
         model.selectedCardID = selected?.id
-        model.cardsPath = []
     }
 
     var body: some View {
-        @Bindable var model = model
-        NavigationStack(path: $model.cardsPath) {
+        NavigationStack {
             Group {
                 if let card = selected {
                     if let store = stores[card.id] {
@@ -38,24 +36,19 @@ struct CardsView: View {
                         .overlay {
                             Group {
                                 if model.waitingForFirstSync { ProgressView() }
-                                else { ContentUnavailableView("没找到 SIM 卡", systemImage: "simcard") }
+                                else if model.isOffline { ContentUnavailableView("连上家里后才能看", systemImage: "simcard") }
+                                else {
+                                    ContentUnavailableView("没找到 SIM 卡", systemImage: "simcard", description: Text(noCardsAdvice))
+                                }
                             }
                             .allowsHitTesting(false)
                         }
-                        .refreshable { await model.run { try await library.sync(.status) } }
+                        .refreshable { await model.refresh { try await library.sync(.status) } }
                 }
             }
             .navigationTitle("SIM 卡")
             .toolbarTitleDisplayMode(.inlineLarge)
-            .modifier(PageFeedback())
-            .navigationDestination(for: String.self) { id in
-                if let store = stores[id], let settings = store.assistant {
-                    NumberSettingPicker.ringDelay(settings.ringDelaySec, hasMultipleCards: library.cards.count >= 2) {
-                        await store.setRingDelay($0)
-                    }
-                    .disabled(store.savingDelay)
-                }
-            }
+            .modifier(PageFeedback.settings)
         }
         .onChange(of: library.cards, initial: true) { previous, cards in
             stores = stores.filter { id, _ in cards.contains { $0.id == id } }
@@ -74,9 +67,6 @@ struct CardsView: View {
             guard model.firstSyncFinished else { return }
             if let id = model.selectedCardID, !library.cards.isEmpty, id != selected?.id { model.showToast("没找到这张卡") }
             settleSelection()
-        }
-        .onChange(of: model.isOffline) {
-            if model.isOffline { model.cardsPath = [] }
         }
         .onChange(of: library.cards.map { stores[$0.id]?.notice }) {
             for card in library.cards {
@@ -105,7 +95,7 @@ private struct CardPage: View {
         List {
             if library.cards.count >= 2 {
                 if typeSize.isAccessibilitySize {
-                    cardPicker.pickerStyle(.inline)
+                    cardPicker.pickerStyle(.inline).labelsHidden()
                 } else {
                     cardPicker.pickerStyle(.segmented)
                         .listRowInsets(EdgeInsets())
@@ -118,7 +108,7 @@ private struct CardPage: View {
             }
             if !model.isOffline {
                 assistantSection
-                ForwardingSection(store: store)
+                if store.canAskForwarding { ForwardingSection(store: store) }
             }
         }
         .listStyle(.insetGrouped)
@@ -127,7 +117,7 @@ private struct CardPage: View {
             await store.load()
         }
         .refreshable {
-            await model.run { try await library.sync(.status) }
+            await model.refresh { try await library.sync(.status) }
             if !model.isOffline { await store.load() }
         }
     }
@@ -144,23 +134,21 @@ private struct CardPage: View {
         Section {
             if let assistant = store.assistant {
                 if assistant.enabled {
+                    if !assistant.problem.isEmpty {
+                        Button(action: openAssistant) {
+                            Text(verbatim: assistant.setupProblem).foregroundStyle(Color.warningOrange)
+                        }
+                    }
                     if let on = store.assistantOn {
-                        Toggle("AI 替我接听", isOn: Binding(get: { on }, set: { value in
+                        Toggle("AI 代接", isOn: Binding(get: { on }, set: { value in
                             Task { await store.setAssistant(on: value) }
                         }))
                         .disabled(store.savingSwitch)
                     } else {
                         missingSetting
                     }
-                    NavigationLink(value: card.id) {
-                        FieldRow(label: "响多久后接", value: "\(assistant.ringDelaySec) 秒")
-                    }
-                    .disabled(store.savingDelay)
                 } else {
-                    Button("AI 代接没有打开，去设置里打开") {
-                        model.settingsPath = [.assistant]
-                        model.tab = .settings
-                    }
+                    Button("去设置里打开 AI 代接", action: openAssistant)
                 }
             } else {
                 missingSetting
@@ -168,14 +156,20 @@ private struct CardPage: View {
         } header: {
             Text("没人接的时候")
         }
-        .headerProminence(.increased)
     }
 
-    @ViewBuilder private var missingSetting: some View {
-        if store.hasLoaded {
-            Button("再试一次") { Task { await store.load() } }
-        } else {
-            ProgressView()
+    private func openAssistant() {
+        model.settingsPath = [.assistant]
+        model.tab = .settings
+    }
+
+    private var missingSetting: some View {
+        FieldRow(label: "AI 代接") {
+            if store.hasLoaded {
+                Button("再试一次") { Task { await store.load() } }
+            } else {
+                ProgressView()
+            }
         }
     }
 }
@@ -189,7 +183,16 @@ private struct CardInformation: View {
 
     var body: some View {
         let number = card.identity.number.trimmingCharacters(in: .whitespacesAndNewlines)
+        let state = card.state
         Section {
+            if state.tone != .good, !lineSaysIt {
+                VStack(alignment: .leading, spacing: 4) {
+                    FieldRow(label: "状态") { Text(verbatim: state.label).foregroundStyle(state.tone.color) }
+                    if let detail = state.detail, !detail.isEmpty { note(detail) }
+                    if !model.isOffline, let remedy = state.remedy { note(remedy) }
+                }
+                .accessibilityElement(children: .combine)
+            }
             Button {
                 draftName = store.pendingName ?? card.name
                 editingName = true
@@ -212,29 +215,46 @@ private struct CardInformation: View {
                 }
                 .disabled(model.isOffline || trimmedCardName(draftName) == nil)
                 Button("取消", role: .cancel) {}
+            } message: {
+                if draftName.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count > 24 {
+                    Text("最多 24 个字")
+                }
             }
             if number.isEmpty {
                 FieldRow(label: "号码", value: "卡里没写号码")
             } else {
                 FieldRow(label: "号码", value: phoneText(number))
-                    .contentShape(Rectangle())
-                    .onLongPressGesture { model.copy(number) }
-                    .accessibilityAction(named: "拷贝") { model.copy(number) }
+                    .contextMenu { Button("拷贝号码") { model.copy(number) } }
             }
-            FieldRow(label: "运营商") {
-                HStack {
-                    Text(verbatim: operatorName)
-                    SignalBars(bars: card.bars, link: model.link)
+            if !operatorName.isEmpty {
+                FieldRow(label: "运营商") {
+                    HStack {
+                        Text(verbatim: operatorName)
+                        if card.online, card.connected, card.modem.registered {
+                            SignalBars(bars: card.bars, link: model.link)
+                        }
+                    }
                 }
             }
-            if card.state.tone != .good { FieldRow(label: "状态", value: card.state.label) }
-        } footer: {
-            OfflineEditFooter()
+            if state.tone == .good, card.health.level == "warn", !card.health.summary.isEmpty {
+                // It works all the same, so nothing but this line speaks of it.
+                FieldRow(label: "状态", value: card.health.summary)
+            }
         }
         .onChange(of: card.id) { editingName = false }
         .onChange(of: model.isOffline) {
             if model.isOffline { editingName = false }
         }
+    }
+
+    /// The chosen line, further down, already carries the same word.
+    private var lineSaysIt: Bool {
+        guard let voice = card.voice, voice.line != nil, voice.state != .off else { return false }
+        return voice.label == card.state.label
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(verbatim: text).font(.footnote).foregroundStyle(.secondary)
     }
 
     private var operatorName: String {

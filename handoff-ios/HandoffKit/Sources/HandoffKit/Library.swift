@@ -195,6 +195,7 @@ private final class BlockCache<Row: Identifiable & Decodable & Sendable> where R
         folder.prepare()
         lastOutgoing = folder.read(Self.outgoingFile)
         mmsFolder.prepare()
+        removeMMSFiles() // left by an app that ended with one open
         // Try the most recently written file of each block first.
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
         let contents = try? FileManager.default.contentsOfDirectory(at: folder.url, includingPropertiesForKeys: Array(keys))
@@ -330,11 +331,33 @@ extension Library {
         try await sync(.messages)
     }
 
-    public func mmsImage(_ part: MMSPart, in message: Message) async -> CGImage? {
-        guard !erased, message.isDownloadedMMS, part.isImage,
-              part.url == "/api/messages/\(message.id)/mms/\(part.id)" else { return nil }
+    /// What a part is called in the cache, nil if it can't be had.
+    private func cacheName(_ part: MMSPart, in message: Message) -> String? {
+        guard !erased, message.isDownloadedMMS, part.url == "/api/messages/\(message.id)/mms/\(part.id)" else { return nil }
         // Both SQLite row IDs can be reused after a deletion.
-        let name = "\(message.id)-\(message.sentAt.timeIntervalSince1970)-\(part.id)-\(part.size)"
+        return "\(message.id)-\(message.sentAt.timeIntervalSince1970)-\(part.id)-\(part.size)"
+    }
+
+    /// Files that a viewer has open. In the cache, so they go with it.
+    private var openedMMS: CacheFolder { CacheFolder(url: mmsFolder.url.appending(path: "Opened")) }
+
+    /// A part as it was sent, for a viewer. Call `removeMMSFiles` once that has closed.
+    public func mmsFile(_ part: MMSPart, in message: Message) async -> URL? {
+        guard persistent, let name = cacheName(part, in: message) else { return nil }
+        var data = try? Data(contentsOf: mmsFolder.url.appending(path: name))
+        if data == nil {
+            data = try? await api.data(part.url)
+            guard !erased, !Task.isCancelled else { return nil }
+            if let data { _ = mmsFolder.write(data, named: name) }
+        }
+        guard let data, openedMMS.write(data, named: part.fileName) else { return nil }
+        return openedMMS.url.appendingPathComponent(part.fileName)
+    }
+
+    public func removeMMSFiles() { try? Self.removeFolder(openedMMS.url) }
+
+    public func mmsImage(_ part: MMSPart, in message: Message) async -> CGImage? {
+        guard part.isImage, let name = cacheName(part, in: message) else { return nil }
         let file = mmsFolder.url.appending(path: name)
         if persistent, let cached = try? Data(contentsOf: file), let image = await Self.thumbnail(cached) {
             return erased || Task.isCancelled ? nil : image

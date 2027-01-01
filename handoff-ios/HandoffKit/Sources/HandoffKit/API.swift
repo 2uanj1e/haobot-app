@@ -29,12 +29,27 @@ private final class RequestProgress: NSObject, URLSessionTaskDelegate {
 public func operationErrorText(_ error: any Error) -> String? {
     switch error {
     case APIError.unreachable: "连不上家里"
-    case APIError.untrusted: "家里的证书没通过检查，没有连"
-    case APIError.lost: "网断了，不知道有没有成功"
-    case APIError.rejected(let text): text
-    case APIError.badData: "家里的号小助回了看不懂的内容"
+    case APIError.untrusted: "家里的证书过期或不受信任，没有连"
+    case APIError.lost: "家里没回应，不知道有没有成功"
+    case APIError.rejected(let text): appWording(text)
+    case APIError.badData: "家里的回复读不懂，要更新 App 或家里的程序"
     case APIError.unpaired, is CancellationError: nil
     default: "操作没成功，请再试一次"
+    }
+}
+
+/// The gateway words its refusals for its web page, which has pages and
+/// buttons this app has not.
+private func appWording(_ refusal: String) -> String {
+    switch refusal {
+    case "设备未连接", "模组未连接": "卡没连上"
+    case "设备未连接，无法发送": "卡没连上，没发出去"
+    case "收到这条彩信的设备未连接，无法下载": "收这条彩信的卡没连上，下载不了"
+    case "设备已停用，请先在设备页启用", "这张卡已停用，请先在“SIM 卡”页启用": "这张卡已停用，要在网页的「SIM 卡」里启用"
+    case "通话已变化，请刷新后重试": "这通电话刚刚变了，请再试一次"
+    case "录音保留期限已变，请刷新后再试": "保留时间刚被改过，请再选一次"
+    case "请重新确认要删除的录音": "要删的录音刚变了，请再选一次"
+    default: refusal
     }
 }
 
@@ -253,7 +268,7 @@ public struct API: Sendable {
                 throw APIError.unpaired
             }
             if let text = problem?.error, !text.isEmpty { throw APIError.rejected(text) }
-            throw APIError.rejected("家里的号小助出错了（\(status)）")
+            throw APIError.rejected("家里的号码托管出错了（\(status)）")
         }
     }
 

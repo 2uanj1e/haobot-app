@@ -8,6 +8,8 @@ import Testing
         #expect(settings.keepDays == expected)
     }
     #expect(RecordingRetention.choices == [7, 30, 90, 180, 365, -1])
+    #expect(RecordingRetention.options(current: 45) == [7, 30, 45, 90, 180, 365, -1])
+    for days in [90, -1] { #expect(RecordingRetention.options(current: days) == RecordingRetention.choices) }
     #expect(RecordingRetention.label(-1) == "永久保留")
     #expect(RecordingRetention.label(120) == "120 天")
     #expect(RecordingRetention.shortens(from: -1, to: 365))
@@ -19,11 +21,16 @@ import Testing
 
 @Test func recordingUsageText() throws {
     let empty: RecordingUsage = try API.decode(Data(#"{"count":0,"bytes":0}"#.utf8))
-    #expect(empty.label == "录音共 0 个，占用 0 字节")
+    #expect(empty.label == "还没有录音")
+    let small: RecordingUsage = try API.decode(Data(#"{"count":2,"bytes":192000}"#.utf8))
+    #expect(small.label == "录音共 2 个，占用 192 KB")
     let usage: RecordingUsage = try API.decode(Data(#"{"count":132,"bytes":1200000000}"#.utf8))
     #expect(usage.label == "录音共 132 个，占用 1.2 GB")
     let preview: RecordingPreview = try API.decode(Data(#"{"keepDays":30,"count":12,"bytes":1200000000,"confirmation":"fixture"}"#.utf8))
-    #expect(preview.message == "将删除 30 天前的 12 个录音（共 1.2 GB），删除后无法恢复。通话文字记录会保留。")
+    #expect(preview.message == "将删除 30 天前的 12 个录音（共 1.2 GB），删除后找不回来。通话文字记录会保留。")
+    #expect(preview.deletes)
+    let nothing: RecordingPreview = try API.decode(Data(#"{"keepDays":30,"count":0,"bytes":0,"confirmation":"fixture"}"#.utf8))
+    #expect(!nothing.deletes)
 }
 
 @MainActor @Test func recordingPreviewAndConfirmation() async throws {

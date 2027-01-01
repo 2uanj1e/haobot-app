@@ -12,14 +12,17 @@ struct MessageRoute: Hashable {
     var message: Int? = nil
 }
 
+/// What a row on home opens there, so that going back leads home again.
+enum HomeRoute: Hashable { case thread(MessageRoute), call(Int) }
+
 @MainActor @Observable final class AppModel {
     enum Tab: Hashable { case home, messages, calls, cards, settings }
 
     var tab: Tab = .home
+    var homePath: [HomeRoute] = []
     var messageFilter = MessageFilter()
     var messagesPath: [MessageRoute] = []
     var callsPath: [Int] = []
-    var cardsPath: [String] = []
     var settingsPath: [SettingsPage] = []
     var selectedCardID: String?
     private(set) var drafts: MessageDrafts?
@@ -57,6 +60,12 @@ struct MessageRoute: Hashable {
     @ObservationIgnored private var handoverTime: BackgroundTime?
     @ObservationIgnored private weak var notifiedLibrary: Library?
     @ObservationIgnored private var askingPermissions = false
+    static let microphoneDenied = "没有麦克风权限，去 iPhone 设置里打开"
+    /// Shows the way to the iPhone's settings, without which no call works.
+    var asksForMicrophone = false
+    /// Cards whose AI is known to take what is declined.
+    private var assistantCards: Set<String> = []
+    @ObservationIgnored private var lastWaiting: CallCenter.WaitingCall?
     private(set) var freshStatus = false
     @ObservationIgnored private var rulesLoaded = false
     private(set) var link: Live.Link = .connecting
@@ -144,10 +153,10 @@ struct MessageRoute: Hashable {
     /// incoming-call push that launched the app with no scene at all.
     private func rebuildIfNeeded() {
         if liveLibrary !== session.library {
+            homePath = []
             messageFilter = MessageFilter()
             messagesPath = []
             callsPath = []
-            cardsPath = []
             settingsPath = []
             selectedCardID = nil
             showsComposer = false
@@ -367,6 +376,7 @@ struct MessageRoute: Hashable {
         updateBackground()
         updateRinger()
         updateQueueReminder(center)
+        checkWaiting(center.waitingCall)
         switch phase {
         case .active, .assistant: voice?.expectsMedia = true
         default: voice?.expectsMedia = false
@@ -377,8 +387,13 @@ struct MessageRoute: Hashable {
         switch phase {
         case .ringing, .connecting:
             // Keep the current presentation across status updates for the same caller.
-            if case let .ringing(id, call, _, _) = previous, center.isRinging(id, call) { return }
+            if case let .ringing(id, call, _, _) = previous, center.isRinging(id, call) {
+                // A countdown proves it, also after the owner has stopped it.
+                if case let .ringing(cardID, _, .some, _) = phase { checkAssistant(cardID, scheduled: true) }
+                return
+            }
             if case .connecting = previous, case .connecting = phase { return }
+            if case let .ringing(cardID, _, aiAt, _) = phase { checkAssistant(cardID, scheduled: aiAt != nil) }
             showsComposer = false
             showsPairing = false
             callPage = .phone
@@ -409,6 +424,44 @@ struct MessageRoute: Hashable {
         }
     }
 
+    /// Whether declining the ringing call hands it to the AI. Without a word
+    /// about it, the owner takes it that the call just ends.
+    var declineGoesToAssistant: Bool {
+        guard callRules?.rules?.decline == "assistant",
+              case let .ringing(cardID, _, aiAt, _) = callCenter?.phase else { return false }
+        return aiAt != nil || assistantCards.contains(cardID)
+    }
+
+    /// The same for a second call. One on a card that is already in a call just ends.
+    func declineGoesToAssistant(_ waiting: CallCenter.WaitingCall) -> Bool {
+        callRules?.rules?.decline == "assistant" && !waiting.sharesCard
+            && (waiting.aiAt != nil || assistantCards.contains(waiting.cardID))
+    }
+
+    private func checkWaiting(_ waiting: CallCenter.WaitingCall?) {
+        let isNew = waiting?.cardID != lastWaiting?.cardID || waiting?.call.generation != lastWaiting?.call.generation
+        lastWaiting = waiting
+        guard let waiting, isNew || waiting.aiAt != nil else { return }
+        checkAssistant(waiting.cardID, scheduled: waiting.aiAt != nil)
+    }
+
+    /// The gateway decides by the same: the AI is on, set up, and on for this card.
+    /// Until it answers, what was last known of the card holds.
+    private func checkAssistant(_ cardID: String, scheduled: Bool) {
+        if scheduled {
+            if !assistantCards.contains(cardID) { assistantCards.insert(cardID) }
+            return
+        }
+        guard let api = session.api else { return }
+        let store = CardStore(api: api, cardID: cardID)
+        Task {
+            await store.load()
+            guard let on = store.assistantOn, let settings = store.assistant else { return }
+            if on && settings.enabled && settings.problem.isEmpty { assistantCards.insert(cardID) }
+            else { assistantCards.remove(cardID) }
+        }
+    }
+
     var canDial: Bool {
         guard !isOffline, !requestingCall else { return false }
         if VoiceEngine.simulatedIO && session.serverAddress != "127.0.0.1:9191" { return false }
@@ -434,7 +487,7 @@ struct MessageRoute: Hashable {
         guard center === callCenter, freshStatus, live?.link == .online,
               !inBackground, callPage == .phone, !isPairing, !takingOver,
               let card = session.library?.cards.first(where: { $0.id == cardID }),
-              card.state.tone == .good else { return false }
+              card.callIssue(named: false) == nil else { return false }
         return !VoiceEngine.simulatedIO || session.serverAddress == "127.0.0.1:9191"
     }
 
@@ -472,10 +525,8 @@ struct MessageRoute: Hashable {
                       self.session.library?.cards.allSatisfy({ $0.calls.isEmpty }) == true
                 else { throw CancellationError() }
             }
-            guard let card = self.session.library?.cards.first(where: { $0.id == cardID }) else {
-                throw APIError.rejected("没找到 SIM 卡")
-            }
-            guard card.state.tone == .good else { throw APIError.rejected(card.state.label) }
+            guard let library = self.session.library else { throw CancellationError() }
+            if let issue = library.callIssue(cardID: cardID) { throw APIError.rejected(issue) }
             UserDefaults.standard.set(cardID, forKey: "lastCallCardID")
         }
         if request != nil { callPage = .phone }
@@ -498,7 +549,7 @@ struct MessageRoute: Hashable {
         // where a prompt can show; the system's answer can't wait for one.
         Task {
             guard await VoiceEngine.requestMicrophone() else {
-                showToast("没有麦克风权限，请在设置里打开")
+                asksForMicrophone = true
                 return
             }
             guard callCenter === center, center.systemCalls.ringingID == id else { return }
@@ -530,7 +581,7 @@ struct MessageRoute: Hashable {
         }
         Task {
             guard await VoiceEngine.requestMicrophone() else {
-                showToast("没有麦克风权限，请在设置里打开")
+                asksForMicrophone = true
                 return
             }
             guard callCenter === center else { return }
@@ -614,7 +665,7 @@ struct MessageRoute: Hashable {
         let allowed = await VoiceEngine.requestMicrophone()
         guard callCenter === center, !inBackground else { throw CancellationError() }
         guard !isOffline else { throw APIError.unreachable }
-        guard allowed else { throw APIError.rejected("没有麦克风权限，请在设置里打开") }
+        guard allowed else { throw APIError.rejected(Self.microphoneDenied) }
         recording.pause()
     }
 
@@ -665,7 +716,9 @@ struct MessageRoute: Hashable {
         #if DEBUG
         case "debug" where url.path() == "/ring": debugRing(url)
         #endif
-        case "home" where session.api != nil: tab = .home
+        case "home" where session.api != nil:
+            homePath = []
+            tab = .home
         case "messages" where session.api != nil:
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             func value(_ name: String) -> String? { query.first { $0.name == name }?.value }
@@ -722,11 +775,29 @@ struct MessageRoute: Hashable {
         }
     }
 
+    /// After a tap on the notification of a call that couldn't be taken without the microphone.
+    func askForMicrophone() {
+        switch AVAudioApplication.shared.recordPermission {
+        case .undetermined: Task { _ = await VoiceEngine.requestMicrophone() }
+        case .denied: asksForMicrophone = true
+        default: break
+        }
+    }
+
+    /// The conversation on screen, in whichever tab it was opened.
+    var openConversation: Conversation.ID? {
+        switch tab {
+        case .messages: return messagesPath.last?.conversation
+        case .home:
+            if case .thread(let route) = homePath.last { return route.conversation }
+            return nil
+        default: return nil
+        }
+    }
+
     /// A notification while the app is open. The conversation on screen doesn't pop up.
     func presentation(for note: NoteInfo, body: String) -> UNNotificationPresentationOptions {
-        if let id = note.conversation, !inBackground, tab == .messages, messagesPath.last?.conversation == id {
-            return []
-        }
+        if let id = note.conversation, !inBackground, openConversation == id { return [] }
         // The incoming call's page in front already shows this one.
         if !inBackground, callPage != nil, case let .ringing(card, call, _, _) = callCenter?.phase,
            note.conversation?.cardID == card, call.shows(body) {
@@ -805,8 +876,8 @@ struct MessageRoute: Hashable {
             }
             let serverName = library.messages.first { $0.conversationID == id }?.name
             let name = names.name(id.peer, server: serverName)
-            let onPage = newMessage ? showsComposer : !showsComposer && messagesPath.last?.conversation == id
-            let visible = tab == .messages && !showsPairing && onPage
+            let onPage = newMessage ? tab == .messages && showsComposer : !showsComposer && openConversation == id
+            let visible = !showsPairing && onPage
             switch composer.feedback(name: name, visible: visible, newMessage: newMessage) {
             case .open(let destination): openMessages(destination)
             case .toast(let text): showToast(text)
@@ -823,7 +894,6 @@ struct MessageRoute: Hashable {
 
     func openCards(_ id: String? = nil) {
         showsComposer = false
-        cardsPath = []
         if let id { selectedCardID = id }
         tab = .cards
     }
@@ -868,11 +938,11 @@ struct MessageRoute: Hashable {
         switch error {
         case PairingLinkError.needsDomain: return "这个二维码里是家里的内部地址，手机在外面连不上。请在电脑上用域名打开网页，再扫一次"
         case PairingLinkError.needsHTTPS: return "这个二维码不安全：网址不是 https 开头。请在电脑上用 https 的网址打开网页，再扫一次"
-        case PairingLinkError.notOurs: return "这不是号码托管的二维码"
-        case APIError.untrusted: return "\(host ?? "家里") 的证书没通过检查，没有连"
+        case PairingLinkError.notOurs: return "这不是号码托管网页上的二维码"
+        case APIError.untrusted: return "\(host ?? "家里") 的证书过期或不受信任，没有连"
         case APIError.unreachable, APIError.lost: return "连不上 \(host ?? "家里")，看看手机有没有网"
         case is ExpiredPairingCode:
-            return "二维码过期了，请在网页上再来一个"
+            return "二维码过期了，在网页上点「再来一个」"
         case APIError.badData: return operationErrorText(error)
         case is CancellationError: return nil
         default: return "配对没成功，请再试一次"
@@ -883,13 +953,38 @@ struct MessageRoute: Hashable {
         do {
             try await work()
         } catch {
+            if let text = operationErrorText(error) { report(text) }
+        }
+    }
+
+    /// For a pull on a list. The page already says when home can't be reached,
+    /// but only this can tell that its certificate is why.
+    func refresh(_ work: () async throws -> Void) async {
+        do {
+            try await work()
+        } catch {
+            switch error {
+            case APIError.untrusted: break
+            case _ where isOffline: return
+            case APIError.unreachable: return showToast("没刷新成功，再拉一次试试")
+            default: break
+            }
             if let text = operationErrorText(error) { showToast(text) }
         }
     }
 
+    /// What went wrong with a call or an action: in a toast, unless there is a way out to offer.
+    func report(_ text: String) {
+        if text == Self.microphoneDenied { asksForMicrophone = true }
+        // Written on the call's page, with a button; a toast would only cover the controls.
+        else if text == voice?.audioNotice, callPage == .phone || callPage == .assistant {
+            UIAccessibility.post(notification: .announcement, argument: text)
+        } else { showToast(text) }
+    }
+
     func copy(_ text: String) {
         UIPasteboard.general.string = text
-        showToast("已复制")
+        showToast("已拷贝")
     }
 
     func copy(_ m: Message) async {

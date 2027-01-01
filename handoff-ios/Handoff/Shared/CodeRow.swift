@@ -4,6 +4,7 @@ import SwiftUI
 struct CodeRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     var title: String? = nil
+    var time: String? = nil
     let code: String
     var open: (() -> Void)? = nil
     let copy: () -> Void
@@ -24,11 +25,22 @@ struct CodeRow: View {
     }
 
     private var label: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if let title {
-                Text(title)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+        let large = typeSize.isAccessibilitySize
+        let heading = large
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline))
+        return VStack(alignment: .leading, spacing: 2) {
+            if title != nil || time != nil {
+                heading {
+                    if let title {
+                        Text(title)
+                            .lineLimit(large ? nil : 1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let time { Text(time).fixedSize() }
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
             }
             Text(codeText(code))
                 .font(.title.weight(.semibold))
@@ -41,10 +53,11 @@ struct CodeRow: View {
 }
 
 struct CopyCodeButton: View {
+    var title = "拷贝"
     let copy: () -> Void
 
     var body: some View {
-        Button("复制", action: copy)
+        Button(title, action: copy)
             .font(.body)
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)

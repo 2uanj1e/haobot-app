@@ -16,7 +16,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         // Pressed in the expanded notification, which copies (HandoffCode),
         // without opening the app. Unlocked first: the code is for the owner,
         // and marking it read needs the pairing in the keychain.
-        let copy = UNNotificationAction(identifier: NoteKey.copyAction, title: "复制", options: [.authenticationRequired])
+        let copy = UNNotificationAction(identifier: NoteKey.copyAction, title: "拷贝", options: [.authenticationRequired])
         center.setNotificationCategories([
             UNNotificationCategory(identifier: NoteKey.codeCategory, actions: [copy], intentIdentifiers: [])
         ])
@@ -36,16 +36,16 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     /// A call answered on the lock screen ended at once: without the microphone
     /// the app can't take it, and no prompt can show there.
     static func microphoneMissing() {
-        let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "号码托管"
         let content = UNMutableNotificationContent()
         content.title = "没接上这通电话"
-        content.body = "\(app)还不能用麦克风。打开 App 按提示允许，或到 iPhone 设置里打开。"
+        content.body = "打开 App，允许使用麦克风"
         content.sound = .default
-        let request = UNNotificationRequest(identifier: "microphone", content: content, trigger: nil)
+        let request = UNNotificationRequest(identifier: microphoneID, content: content, trigger: nil)
         // Sendable: the answer comes on a background queue, never the main actor.
         UNUserNotificationCenter.current().add(request) { @Sendable _ in }
     }
 
+    private static let microphoneID = "microphone"
     private static let queueID = "call-queue"
 
     static func queueAlert(_ title: String?) {
@@ -55,7 +55,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         guard let title else { return }
         let content = UNMutableNotificationContent()
         content.title = title
-        content.body = "打开通话页并点「接手」。麦克风仍已关闭。"
+        content.body = "对方现在听不到你，点开后按「接手」"
         content.sound = .default
         center.add(UNNotificationRequest(identifier: queueID, content: content, trigger: nil)) { @Sendable _ in }
     }
@@ -69,6 +69,10 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         if response.notification.request.identifier == Self.queueID {
             if case let .active(_, call) = model.callCenter?.phase, call.queue != nil { model.callPage = .phone }
+            return
+        }
+        if response.notification.request.identifier == Self.microphoneID {
+            if response.actionIdentifier == UNNotificationDefaultActionIdentifier { model.askForMicrophone() }
             return
         }
         let note = NoteInfo(response.notification.request.content.userInfo)

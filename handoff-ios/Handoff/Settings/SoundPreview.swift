@@ -39,7 +39,8 @@ import Observation
         guard canPlay(model), let file = Self.file(sound),
               let player = try? AVAudioPlayer(contentsOf: file) else { return }
         player.numberOfLoops = 0
-        try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default)
+        // Also heard while the phone is set to silent.
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
         if player.play() { self.player = player }
     }
 

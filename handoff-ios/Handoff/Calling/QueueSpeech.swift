@@ -12,11 +12,6 @@ nonisolated enum QueueSpeech {
         case unsupported, downloadable, downloading, installed
     }
 
-    /// One-way progress. Never expose the transcript or raw system errors.
-    enum RunStatus: Sendable, Equatable {
-        case unavailable, needsDownload, downloading, listening, heardSpeech, failed
-    }
-
     private enum Failure: Error { case unsupported, notInstalled, incompatibleAudio }
 
     private static func module(for locale: Locale) async -> SpeechTranscriber? {
@@ -47,39 +42,24 @@ nonisolated enum QueueSpeech {
     }
 
     static func run(locale: Locale, packets: AsyncStream<Data>, finalOnly: Bool = false,
-                    onStatus: @escaping @Sendable (RunStatus) async -> Void = { _ in },
                     onFinal: @escaping @Sendable (String?) async -> Void = { _ in },
                     onText: @escaping @Sendable (String) async -> Void) async throws {
         try Task.checkCancellation()
         guard let module = await module(for: locale) else {
             try Task.checkCancellation()
-            await onStatus(.unavailable)
             throw Failure.unsupported
         }
         let assets = await AssetInventory.status(forModules: [module])
         try Task.checkCancellation()
         switch assets {
         case .installed: break
-        case .supported:
-            await onStatus(.needsDownload)
-            throw Failure.notInstalled
-        case .downloading:
-            await onStatus(.downloading)
-            throw Failure.notInstalled
-        default:
-            await onStatus(.unavailable)
-            throw Failure.unsupported
+        case .supported, .downloading: throw Failure.notInstalled
+        default: throw Failure.unsupported
         }
-        do {
-            try await analyze(module, packets: packets, finalOnly: finalOnly, onStatus: onStatus, onFinal: onFinal, onText: onText)
-        } catch {
-            if !Task.isCancelled { await onStatus(.failed) }
-            throw error
-        }
+        try await analyze(module, packets: packets, finalOnly: finalOnly, onFinal: onFinal, onText: onText)
     }
 
     private static func analyze(_ module: SpeechTranscriber, packets: AsyncStream<Data>, finalOnly: Bool,
-                                onStatus: @escaping @Sendable (RunStatus) async -> Void,
                                 onFinal: @escaping @Sendable (String?) async -> Void,
                                 onText: @escaping @Sendable (String) async -> Void) async throws {
         let priority: TaskPriority = finalOnly ? .userInitiated : .utility
@@ -102,14 +82,9 @@ nonisolated enum QueueSpeech {
             group.addTask {
                 let results = module.results
                 var phrase = StablePhrase()
-                var heardSpeech = false
                 let started = ContinuousClock.now
                 for try await result in results {
                     try Task.checkCancellation()
-                    if !heardSpeech && !result.text.characters.isEmpty {
-                        heardSpeech = true
-                        await onStatus(.heardSpeech)
-                    }
                     // Partial results can be revised or followed by menu options.
                     // Never use a prefix for an action that could hang up.
                     if !result.text.characters.isEmpty {
@@ -138,13 +113,7 @@ nonisolated enum QueueSpeech {
                     let samples = decoder.samples(packet)
                     guard !samples.isEmpty else { return nil }
                     let input = try Self.input(samples, format: format)
-                    let (first, flush) = progress.withLock { state in
-                        let first = !state.listening
-                        state.listening = true
-                        return (first, finalOnly && state.detect(in: samples))
-                    }
-                    if first { await onStatus(.listening) }
-                    if flush { pauses.continuation.yield(()) }
+                    if finalOnly, progress.withLock({ $0.detect(in: samples) }) { pauses.continuation.yield(()) }
                     return input
                 }
                 _ = try await analyzer.analyzeSequence(inputs)
@@ -163,7 +132,6 @@ nonisolated enum QueueSpeech {
     /// frame still goes to the recognizer, including silence and music.
     /// Restrict to the opening window and at most one flush per pause.
     private struct OpeningPause {
-        var listening = false
         private var remaining = Int(VoicemailCheck.window / .milliseconds(20)) // a frame each
         private var voiced = 0
         private var quiet = 0

@@ -50,16 +50,13 @@ public struct VoicemailCheck: Sendable {
     public private(set) var shownFor: String?
     public private(set) var keyOffer: QueueKeyOffer?
     public private(set) var musicSuggested = false
-    public private(set) var speechUnavailable = false
     @ObservationIgnored private var generation: String?
     @ObservationIgnored private var keyPrompt = QueueKeyPrompt()
     @ObservationIgnored private var keyExpiry: Task<Void, Never>?
     @ObservationIgnored private var musicPackets: AsyncStream<Data>.Continuation?
     @ObservationIgnored private var musicTask: Task<Void, Never>?
     @ObservationIgnored private var keepListeningForKey = false
-    public enum Detection: Sendable, Equatable { case starting, listening, matchingAudio }
-    public private(set) var detection: Detection?
-    @ObservationIgnored private var checking: String?
+    public private(set) var checkingMailbox = false
     @ObservationIgnored private var signalPackets: AsyncStream<Data>.Continuation?
     @ObservationIgnored private var signalTask: Task<Void, Never>?
     @ObservationIgnored private var windowEnd: Task<Void, Never>?
@@ -105,7 +102,7 @@ public struct VoicemailCheck: Sendable {
             }
         }
         if let voicemail, voicemail.isOpen {
-            startSignalCheck(voicemail, generation: generation, session: session)
+            startSignalCheck(voicemail, session: session)
         }
         listen(generation, session: session, lifetime: lifetime, offerKey: offerKey,
                transcribe: transcribe, classify: classify)
@@ -130,23 +127,14 @@ public struct VoicemailCheck: Sendable {
                     await self.suggest(generation, session: session, lifetime: lifetime)
                 }
             } catch {
-                if !Task.isCancelled, self?.token == session { self?.speechUnavailable = true }
                 // The independent local announcement matcher is still active.
                 // Never send samples to a cloud fallback.
             }
             if self?.token == session {
                 self?.packets = nil
                 self?.listener = nil
-                if self?.signalTask != nil { self?.detection = .matchingAudio }
             }
         }
-    }
-
-    public func speechAvailable(_ available: Bool, for generation: String) {
-        guard self.generation == generation else { return }
-        speechUnavailable = !available
-        guard checking == generation, mailbox != nil else { return }
-        detection = available ? .listening : .matchingAudio
     }
 
     /// A key can only come from a final utterance and the live generation.
@@ -187,9 +175,8 @@ public struct VoicemailCheck: Sendable {
         return true
     }
 
-    private func startSignalCheck(_ check: VoicemailCheck, generation: String, session: UUID) {
-        checking = generation
-        detection = .starting
+    private func startSignalCheck(_ check: VoicemailCheck, session: UUID) {
+        checkingMailbox = true
         windowEnd = Task { [weak self] in
             do { try await Task.sleep(until: check.deadline, clock: .continuous) } catch { return }
             if self?.token == session { self?.finishMailbox() }
@@ -213,8 +200,7 @@ public struct VoicemailCheck: Sendable {
 
     private func finishMailbox() {
         mailbox = nil
-        checking = nil
-        detection = nil
+        checkingMailbox = false
         utterances = MailboxUtterances()
         windowEnd?.cancel()
         windowEnd = nil
@@ -320,7 +306,6 @@ public struct VoicemailCheck: Sendable {
         dropOffer()
         keyPrompt = QueueKeyPrompt()
         keepListeningForKey = false
-        speechUnavailable = false
         musicSuggested = false
         finishAudio()
         expiry?.cancel()

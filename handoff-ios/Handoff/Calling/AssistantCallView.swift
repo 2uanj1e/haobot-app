@@ -4,6 +4,8 @@ import SwiftUI
 struct AssistantCallView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// Whether new words scroll into view: not while somebody reads back.
+    @State private var following = true
     let center: CallCenter
     let voice: VoiceEngine
     let cardID: String
@@ -20,7 +22,7 @@ struct AssistantCallView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             ScrollViewReader { proxy in
-                CallScroll(alignment: .top) {
+                CallScroll(alignment: .top, following: $following) {
                     VStack(spacing: 8) {
                         CallIdentity(cardID: cardID, number: call.number, call: call, compact: true)
                         CallTexts(call: call)
@@ -50,15 +52,14 @@ struct AssistantCallView: View {
                 // Follow the newest words, even when the explanatory note
                 // continues below them and can be reached by scrolling.
                 .onChange(of: ai.lines, initial: true) {
-                    if let last = ai.lines.indices.last { proxy.scrollTo(last) }
+                    if following, let last = ai.lines.indices.last { proxy.scrollTo(last) }
                 }
             }
             AudioStatus(voice: voice)
             controls
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 4)
                 .padding(.vertical, 8)
                 .fixedSize(horizontal: false, vertical: true)
-            if !typeSize.isAccessibilitySize { footnote.padding(.horizontal) }
         }
     }
 
@@ -68,20 +69,20 @@ struct AssistantCallView: View {
     }
 
     private var controls: some View {
-        HStack(alignment: .top, spacing: 8) {
-            CallButton(title: "旁听", icon: center.listening ? "speaker.wave.2.fill" : "ear",
-                       selected: center.listening) {
+        HStack(alignment: .top, spacing: 0) {
+            PhoneControlButton(title: "旁听", icon: "ear", selected: center.listening,
+                               detail: typeSize.isAccessibilitySize ? nil : "对方听不到你") {
                 let listen = !center.listening
                 if listen { model.recording.pause() }
                 Task { if isCurrent { await center.listen(listen) } }
             }
             .disabled(!center.listening && model.isOffline)
-            CallButton(title: "我来接", icon: "phone.fill", color: .green) {
+            SpeakerButton(voice: voice)
+            PhoneControlButton(title: "我来接", icon: "phone.fill", color: Color(.systemGreen)) {
                 if isCurrent { model.takeOver(center) }
             }
             .disabled(model.isOffline)
-            if center.listening { SpeakerButton(voice: voice) }
-            CallButton(title: "挂断", icon: "phone.down.fill", color: .red) {
+            PhoneControlButton(title: "挂断", icon: "phone.down.fill", color: Color(.systemRed)) {
                 if isCurrent { _ = center.endCall() }
             }
             .disabled(model.isOffline)
@@ -124,56 +125,30 @@ struct AssistantCallView: View {
                         .monospacedDigit()
                         .lineLimit(1)
                 }
-                if !sameCard {
-                    Text("接听时当前 AI 代接将继续进行")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                Group {
+                    Text(sameCard ? "保持后 AI 会退出，原来那通转给你" : "另一张卡上的 AI 会继续说")
+                    if model.declineGoesToAssistant(waiting) { Text("拒接后交给 AI") }
                 }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    Task { await model.declineWaiting(center) }
-                } label: {
-                    Text("拒接")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(Color(uiColor: .systemRed))
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(Color(uiColor: .systemRed).opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    model.answerWaiting(center, holdCurrent: false)
-                } label: {
-                    Text(sameCard ? "结束并接听" : "结束 AI 接听")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    model.answerWaiting(center, holdCurrent: true)
-                } label: {
-                    Text(sameCard ? "保持并接听" : "直接接听")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(Color(uiColor: .systemGreen), in: Capsule())
-                }
-                .buttonStyle(.plain)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { waitingAnswers(sameCard: sameCard, stacked: false) }
+                    .lineLimit(1)
+                VStack(spacing: 8) { waitingAnswers(sameCard: sameCard, stacked: true) }
+                    .multilineTextAlignment(.center)
             }
+            .font(.subheadline.weight(.medium))
+            .controlSize(.large)
+            .buttonBorderShape(.capsule)
             .disabled(model.isOffline || model.requestingCall)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .multilineTextAlignment(.leading)
+        // The card does not scroll: with larger text its buttons would leave the screen.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
 
         if #available(iOS 26, *) {
             cardContent
@@ -184,8 +159,28 @@ struct AssistantCallView: View {
         }
     }
 
+    /// In the order of the call page.
+    @ViewBuilder
+    private func waitingAnswers(sameCard: Bool, stacked: Bool) -> some View {
+        Button { model.answerWaiting(center, holdCurrent: false) } label: {
+            Text("挂断并接听").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        Button { Task { await model.declineWaiting(center) } } label: {
+            Text("拒接").frame(maxWidth: stacked ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
+        .tint(.red)
+        .fixedSize(horizontal: !stacked, vertical: false)
+        Button { model.answerWaiting(center, holdCurrent: true) } label: {
+            Text(sameCard ? "保持并接听" : "接听").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.green)
+    }
+
     private var footnote: some View {
-        Text("旁听时对方听不到你。点『我来接』后 AI 会停下，由你接着说。")
+        Text("旁听时对方听不到你")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

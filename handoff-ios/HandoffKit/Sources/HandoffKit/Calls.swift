@@ -23,7 +23,7 @@ public func durationText(_ seconds: Int) -> String {
     let minutes = seconds / 60
     if minutes == 0 { return "\(seconds) 秒" }
     if minutes < 60 {
-        return seconds % 60 == 0 ? "\(minutes) 分" : "\(minutes) 分 \(seconds % 60) 秒"
+        return seconds % 60 == 0 ? "\(minutes) 分钟" : "\(minutes) 分 \(seconds % 60) 秒"
     }
     let hours = minutes / 60
     return minutes % 60 == 0 ? "\(hours) 小时" : "\(hours) 小时 \(minutes % 60) 分"
@@ -39,6 +39,18 @@ extension LiveCall {
     public var sound: String? { soundText(codec, rate) }
 }
 
+extension CallSummary {
+    /// Whether and when to call back; nil where the AI wrote that there is no need to.
+    /// The same rule as callBackText on the web.
+    public var callbackText: String? {
+        guard let text = callback?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
+              !text.hasPrefix("小结没生成"),
+              text.wholeMatch(of: /(?:不需要|不用|无需|不必)[^急，,。；;、\s]{0,6}[。.！!]?|(?:无|否|没有)[。.！!]?/) == nil
+        else { return nil }
+        return text
+    }
+}
+
 extension CallRecord {
     public var sound: String? { soundText(codec, rate) }
 
@@ -52,17 +64,21 @@ extension CallRecord {
     }
 
     public var outcome: String {
+        // Under a second there is no length worth telling.
+        func timed(_ text: String, _ joint: String, _ seconds: Int) -> String {
+            seconds > 0 ? text + joint + durationText(seconds) : text
+        }
         if handledBy == "assistant" {
             if status == "ringing" || status == "active" { return "AI 正在替你接听" }
-            return "AI 替你接了，聊了 \(durationText(durationSec))"
+            return timed("AI 替你接了", "，聊了 ", durationSec)
         }
         switch status {
         case "missed":
             guard let endedAt else { return "未接" }
-            return "未接，响了 \(durationText(Int(endedAt.timeIntervalSince(startedAt))))"
+            return timed("未接", "，响了 ", Int(endedAt.timeIntervalSince(startedAt)))
         case "rejected": return "已拒接"
         case "canceled": return "没打通"
-        case "completed": return "\(direction == "out" ? "呼出" : "接听") \(durationText(durationSec))"
+        case "completed": return timed(direction == "out" ? "呼出" : "接听", " ", durationSec)
         case "ringing": return "正在响铃"
         case "dialing": return "正在呼叫"
         case "active": return "通话中"

@@ -31,7 +31,8 @@ struct AvatarView: View {
             } else {
                 Circle().fill(Color(uiColor: .systemGray))
                 Group {
-                    if let initial = name.first, !isNumber {
+                    // The 未 of 未知号码 is no initial.
+                    if let initial = name.first, !isNumber, name != phoneText("") {
                         Text(String(initial)).fontWeight(.semibold)
                     } else {
                         Image(systemName: "person.fill")

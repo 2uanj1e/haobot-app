@@ -24,7 +24,7 @@ nonisolated final class BehaviourWalk: WalkCase {
             try modem("sms", ["from": "95555", "text": "【招商银行】验证码742916，五分钟内有效。"])
             let top = firstConversation
             let bank = matches(top.buttons, ["742916"])
-            let copy = top.buttons["复制"]
+            let copy = top.buttons["拷贝"]
             try eventually("The first SMS row did not show the new code and its Copy button within 5 s.", until: deadline) {
                 visible(bank) && bank.current?.label.contains("7 4 2 9 1 6") == true && visible(copy)
             }
@@ -37,10 +37,10 @@ nonisolated final class BehaviourWalk: WalkCase {
             for point in ["center", "left", "right", "top", "bottom"] {
                 visit("copy-\(page == "短信" ? "messages" : "home")-\(point)") {
                     try tab(page)
-                    let cell = list.cells.containing(.button, identifier: "复制").firstMatch
-                    let copy = cell.buttons["复制"].firstMatch
+                    let cell = list.cells.containing(.button, identifier: "拷贝").firstMatch
+                    let copy = cell.buttons["拷贝"].firstMatch
                     try reveal(copy, "the code's Copy button")
-                    let toast = app.staticTexts["已复制"].firstMatch
+                    let toast = app.staticTexts["已拷贝"].firstMatch
                     try wait("The previous copy feedback did not clear.") { !toast.exists }
                     let labels = cell.buttons.allElementsBoundByIndex.map(\.label).joined(separator: " ")
                     guard let code = ["742916", "384921", "702618"].first(where: { labels.contains($0) }) else {
@@ -160,7 +160,7 @@ nonisolated final class BehaviourWalk: WalkCase {
                 forDuration: 0.1, thenDragTo: corner.withOffset(CGVector(dx: 80, dy: 34)), withVelocity: .slow, thenHoldForDuration: 0.3)
             try shot("select-text-part")
             try tap(app.menuItems["拷贝"].firstMatch, "拷贝 for the selected part")
-            try see(app.staticTexts["已复制"].firstMatch, "the copy confirmation")
+            try see(app.staticTexts["已拷贝"].firstMatch, "the copy confirmation")
             let copied = String(decoding: try control("pasteboard"), as: UTF8.self)
             guard !copied.isEmpty, copied.count < body.count, body.hasSuffix(copied) else {
                 throw WalkIssue("Expected the end of the message on the clipboard, found \(copied.count) of \(body.count) characters.")
@@ -239,11 +239,15 @@ nonisolated final class BehaviourWalk: WalkCase {
             let draft = "keep this draft"
             try enter(draft, in: input, named: "draft")
             try tap("取消")
-            try tap("留着")
+            try tap("继续写")
+            try wait("Going back to the draft lost it.") { input.stringValue == draft }
+            try tap("取消")
+            try tap("保留")
             try tap("写短信")
             try wait("The retained draft was missing.") { input.stringValue == draft }
             try tap("取消")
-            try tap("放弃")
+            // The keyboard's own key can have this name as well.
+            try tap(app.alerts.buttons["删除"].firstMatch, "删除 for the draft")
             try tap("写短信")
             try see(input, "the reopened composer")
             guard let empty = input.current, ["", "短信"].contains(empty.value as? String ?? "") else { throw WalkIssue("The discarded draft was still present.") }
@@ -301,7 +305,7 @@ nonisolated final class BehaviourWalk: WalkCase {
             }
             let deadline = now + 5
             try modem("hangup")
-            let callback = row("老王", "未接，响了")
+            let callback = row("老王", "未接") // no length if it rang for less than a second
             try eventually("The missed call and its badge did not reach 待回电 within 5 s.", until: deadline) {
                 visible(callback) && label("待回电").exists && hasBadge()
             }
@@ -349,6 +353,7 @@ nonisolated final class BehaviourWalk: WalkCase {
             try openRow(row("AI 代接"), "AI settings")
             let name = "怎么称呼你"
             let ownerLink = app.descendants(matching: .any)["assistant.text.ownerName"].firstMatch
+            let editor = app.textFields[name].firstMatch
             try openRow(ownerLink, name)
             try see(editor, name + " editor")
             guard let initial = editor.current else { throw WalkIssue("The text editor disappeared.") }
@@ -360,7 +365,7 @@ nonisolated final class BehaviourWalk: WalkCase {
             try enter("Z", in: editor, named: name)
             let edited = editor.stringValue
             guard let edited, edited != original else { throw WalkIssue("The text did not change before saving.") }
-            try tap("完成")
+            try tap("保存")
             try see(ownerLink, "AI settings after saving")
             app.launch()
             try tab("设置")
@@ -373,12 +378,12 @@ nonisolated final class BehaviourWalk: WalkCase {
         visit("setting-switch") {
             try tab("设置")
             try openRow(row("通知"), "notification settings")
-            let toggle = app.switches["来短信"].firstMatch
-            try see(toggle, "the 来短信 switch")
+            let toggle = app.switches["短信"].firstMatch
+            try see(toggle, "the 短信 switch")
             let previous = toggle.stringValue
             guard ["0", "1"].contains(previous) else { throw WalkIssue("The notification switch has no on/off value.") }
             let wanted = previous == "1" ? "0" : "1"
-            try tapSwitch(toggle, "来短信")
+            try tapSwitch(toggle, "短信")
             try wait("The switch did not change.") { toggle.stringValue == wanted }
             app.launch()
             try tab("设置")
@@ -406,7 +411,7 @@ nonisolated final class BehaviourWalk: WalkCase {
                 }
                 return false
             }
-            try see(button("没有通讯录权限，在设置里打开"), "the reason contacts cannot be shown")
+            try see(button("没有通讯录权限，去 iPhone 设置里打开"), "the reason contacts cannot be shown")
             guard toggle.stringValue == "0" else { throw WalkIssue("The contacts switch stayed on after access was refused.") }
         }
     }
@@ -424,11 +429,11 @@ nonisolated final class BehaviourWalk: WalkCase {
             try tap("拒接")
             try control("rules-declined")
             try wait("Declining did not return to call settings.") {
-                !button("接听").exists && !row("AI 正在替你接").exists && visible(button("添加"))
+                !button("接听").exists && !row("AI 正在替你接").exists && visible(button("直接挂断"))
             }
 
-            let quiet = app.switches["免打扰"].firstMatch
-            try tapSwitch(quiet, "免打扰")
+            let quiet = app.switches["每天定时"].firstMatch
+            try tapSwitch(quiet, "每天定时")
             try control("rules-quiet")
             try shot("settings-quiet-now")
             try modem("call", ["from": "13900000082"])
@@ -446,7 +451,7 @@ nonisolated final class BehaviourWalk: WalkCase {
             try see(row("AI 正在替你接", "139 0000 0083"), "pickup when the modem is ready", seconds: 20)
             try modem("hangup")
             try control("rules-idle")
-            try tapSwitch(quiet, "免打扰")
+            try tapSwitch(quiet, "每天定时")
             try wait("Quiet hours did not turn off.") { quiet.stringValue == "0" && quiet.isEnabled }
 
             try addHangupRule()
@@ -474,29 +479,29 @@ nonisolated final class BehaviourWalk: WalkCase {
             XCTAssertFalse(visible(row("139 0000 0002")), "Blocked caller offered for callback on Home.")
             try tab("通话")
             try tap(record, "the blocked call record")
-            let header = try see(label("来电规则：直接挂断"), "the rule under the caller")
+            let rule = row("来电规则", "直接挂断")
+            try reveal(rule, "the caller's rule")
             try shot("call-detail-rule")
-            header.press(forDuration: 1)
-            try tap("为这个号码设规则")
+            try tap(rule, "the caller's rule")
             try see(app.navigationBars["编辑规则"], "the existing rule from call details")
             XCTAssertEqual(app.textFields["rule.number"].firstMatch.stringValue, "13900000002")
-            try tap(app.segmentedControls.buttons["始终响铃"].firstMatch, "change the existing rule")
+            try tap(app.segmentedControls.buttons["只响铃"].firstMatch, "change the existing rule")
             try tap("保存")
             try control("rules-edited")
-            try see(label("来电规则：始终响铃"), "updated call detail rule")
+            try see(row("来电规则", "只响铃"), "updated call detail rule")
             try see(app.staticTexts["按你的规则挂断了"].firstMatch, "the original outcome after editing")
             try tab("设置")
-            let saved = row("139 0000 0002", "始终响铃")
+            let saved = row("139 0000 0002", "只响铃")
             try reveal(saved, "the rule to remove")
             saved.swipeLeft()
             try tap("删除")
             try control("rules-deleted")
-            try see(label("还没有号码规则"), "empty list after deleting the rule")
+            try wait("The deleted rule stayed in the list.") { !saved.exists }
         }
     }
 
     private func addHangupRule() throws {
-        try tap("添加")
+        try openRow(button("添加号码规则"), "add a number rule")
         try tap(app.segmentedControls.buttons["直接挂断"].firstMatch, "hangup rule")
         let number = app.textFields["rule.number"].firstMatch
         try tap(number, "the rule number")
@@ -571,7 +576,7 @@ nonisolated final class BehaviourWalk: WalkCase {
         try tab("设置")
         try openRow(row("连接"), "the connection")
         let address = NSPredicate(format: "(label == %@ AND value == %@) OR label MATCHES %@",
-                                  "服务器", "127.0.0.1:9191", #"(?:服务器[，、,:：\s]+)?127\.0\.0\.1:9191"#)
+                                  "地址", "127.0.0.1:9191", #"(?:地址[，、,:：\s]+)?127\.0\.0\.1:9191"#)
         try see(app.descendants(matching: .any).matching(address).firstMatch, "the paired simulator address")
         try tab("SIM 卡")
         if !singleCardWalk { try tap(app.segmentedControls.buttons["主号"].firstMatch, "主号") }
@@ -725,7 +730,7 @@ nonisolated final class BehaviourWalk: WalkCase {
         visit("removed-phone") {
             try control("remove")
             try see(label(pairingTitle), "the pairing page after admin removal", seconds: 20)
-            try see(label("这台手机已被移除，请重新扫码"), "the removal explanation")
+            try see(label("这台手机在网页上被移除了，要用请重新扫码"), "the removal explanation")
         }
     }
 }

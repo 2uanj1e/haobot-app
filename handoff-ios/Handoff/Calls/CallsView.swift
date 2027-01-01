@@ -18,8 +18,9 @@ struct CallsView: View {
         .toolbarTitleDisplayMode(.inlineLarge)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("拨号盘", systemImage: "circle.grid.3x3.fill") { model.callPage = .dial() }
+                Button("拨号键盘", systemImage: "circle.grid.3x3.fill") { model.callPage = .dial() }
                     .disabled(!model.canDial)
+                    .accessibilityIdentifier("calls.dial")
             }
         }
         .task(id: isVisible && model.live?.link == .online ? library.calls : nil) {
@@ -51,22 +52,24 @@ struct CallsView: View {
         List {
             Group {
                 if typeSize.isAccessibilitySize {
-                    filterPicker.pickerStyle(.inline)
+                    filterPicker.pickerStyle(.inline).labelsHidden()
                 } else {
                     filterPicker.pickerStyle(.segmented)
                 }
             }
             .listRowSeparator(.hidden)
             let tags = library.cardTags
-            if !tags.isEmpty {
+            if !tags.isEmpty && !rows.isEmpty {
                 CardLegend(tags: tags)
                     .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 8, trailing: 16))
                     .listRowSeparator(.hidden)
             }
             if rows.isEmpty {
                 Group {
-                    if model.waitingForFirstSync && kind == .all {
+                    if model.waitingForFirstSync && library.calls.isEmpty {
                         ProgressView().frame(maxWidth: .infinity)
+                    } else if model.isOffline && library.calls.isEmpty {
+                        ContentUnavailableView("连上家里才能看到通话记录", systemImage: "phone")
                     } else {
                         ContentUnavailableView(emptyTitle, systemImage: "phone")
                     }
@@ -78,8 +81,16 @@ struct CallsView: View {
                 CallHistoryRow(call: call, now: now, name: model.names.name(call.number, server: call.name),
                                card: library.cardTag(for: call.deviceId))
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 11, trailing: 16))
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 58 }
                     .contextMenu {
-                        if dialNumber(from: call.number) != nil {
+                        if let number = dialNumber(from: call.number) {
+                            Button("回拨") { model.dial(number, cardID: call.deviceId) }
+                                .disabled(!model.canDial || library.callIssue(cardID: call.deviceId) != nil)
+                            if !call.peer.isEmpty {
+                                Button("发短信") {
+                                    model.openMessages(Conversation.ID(cardID: call.deviceId, peer: call.peer))
+                                }
+                            }
                             Button("拷贝号码") { model.copy(call.number.filter { !$0.isWhitespace }) }
                         }
                     }
@@ -91,7 +102,7 @@ struct CallsView: View {
             }
         }
         .listStyle(.plain)
-        .refreshable { await model.run { try await library.sync(.calls) } }
+        .refreshable { await model.refresh { try await library.sync(.calls) } }
     }
 
     private var isVisible: Bool {

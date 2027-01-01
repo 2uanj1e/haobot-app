@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 
 public struct Conversation: Identifiable, Equatable, Sendable {
     public struct ID: Hashable, Sendable {
@@ -21,6 +22,12 @@ public struct Conversation: Identifiable, Equatable, Sendable {
 
 extension Message {
     public var conversationID: Conversation.ID { .init(cardID: deviceId, peer: peer) }
+
+    /// Its code while that may still work. With an older one it is a message like any other.
+    public func freshCode(now: Date) -> String? {
+        guard let code, !code.isEmpty, aroundNow(now).contains(sentAt) else { return nil }
+        return code
+    }
 
     fileprivate var order: (Date, Int) { (sentAt, id) }
     fileprivate var isUnread: Bool { direction == "in" && !read }
@@ -91,6 +98,30 @@ public func smsParts(_ text: String) -> Int {
     return septets <= 160 ? 1 : (septets + 152) / 153
 }
 
+/// The gateway refuses a longer message.
+public let maxSMSParts = 10
+
+extension Card {
+    /// Why no SMS can be sent with this card, nil when one can. Names the card if it isn't the only one.
+    /// The gateway refuses by the same: texts go the way of the card's calls.
+    public func smsIssue(named: Bool) -> String? {
+        let why: String
+        if !online || !connected || !enabled || modem.sim != "READY" || modem.functionality == 4 || !smsReady {
+            let now = state
+            why = now.tone == .good ? "没准备好" : now.label
+        } else if let voice, voice.state == .switching {
+            why = voice.label
+        } else if voice?.using == .host, voice?.state == .down || voice?.state == .starting {
+            why = modem.registered ? "主机还没登记上" : "无服务"
+        } else if voice?.using == .module, voice?.state == .down, modem.registered {
+            why = "模组自带的 VoLTE 关着"
+        } else {
+            return nil
+        }
+        return (named ? smsLabel : "") + "现在发不了：" + why
+    }
+}
+
 public func smsRecipient(_ text: String) -> String? {
     let number = String(text.unicodeScalars.filter {
         let category = $0.properties.generalCategory
@@ -119,7 +150,9 @@ public func smsRecipient(_ text: String) -> String? {
 
     public init(_ library: Library) { self.library = library }
 
-    public var canSend: Bool { state != .sending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    public var canSend: Bool {
+        state != .sending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && smsParts(text) <= maxSMSParts
+    }
 
     public func send(to number: String, cardID: String, finished: () -> Void = {}) async {
         guard canSend else { return }
@@ -135,13 +168,18 @@ public func smsRecipient(_ text: String) -> String? {
             }
             state = .idle
         } catch APIError.untrusted {
-            state = .failed("家里的证书没通过检查，没发出去")
+            state = .failed("家里的证书过期或不受信任，没发出去")
             shouldSync = false
         } catch APIError.unreachable {
             state = .failed("连不上家里，没发出去")
             shouldSync = false
         } catch APIError.rejected(let reason) {
-            state = .failed(reason)
+            let text = switch reason {
+            case "模组未连接": "卡没连上，没发出去"
+            case "SIM 卡未就绪，暂时无法发送短信": "卡还没准备好，没发出去"
+            default: operationErrorText(APIError.rejected(reason)) ?? reason
+            }
+            state = .failed(text)
             shouldSync = false
         } catch APIError.unpaired {
             state = .idle
@@ -165,7 +203,7 @@ public func smsRecipient(_ text: String) -> String? {
         }
         switch state {
         case .failed: return .toast("给 \(name) 的短信没发出去")
-        case .unsure: return .toast("网断了，不确定给 \(name) 的短信有没有发出去")
+        case .unsure: return .toast("家里没回应，不确定给 \(name) 的短信有没有发出去")
         default: return .none
         }
     }
@@ -174,6 +212,34 @@ public func smsRecipient(_ text: String) -> String? {
 private extension MMSPart {
     var mediaType: String {
         contentType.prefix { $0 != ";" }.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+}
+
+private func sizeText(_ bytes: Int) -> String {
+    let label = bytes.formatted(.byteCount(style: .binary, allowedUnits: .all).locale(Locale(identifier: "zh_CN")))
+    return label.replacingOccurrences(of: "\u{a0}", with: " ").uppercased()
+}
+
+extension MMSPart {
+    /// How the thread lists it when it is no picture.
+    public var label: String {
+        let given = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (given.isEmpty ? "附件" : given) + (size > 0 ? " · " + sizeText(size) : "")
+    }
+
+    /// For the file a viewer opens, which goes by the extension. The sender chose the name: keep it out of other folders.
+    var fileName: String {
+        let given = (name ?? "").split { $0 == "/" || $0 == "\\" }.last.map(String.init) ?? ""
+        var title = given.components(separatedBy: .controlCharacters).joined()
+        var type = (title as NSString).pathExtension
+        if !type.isEmpty, UTType(filenameExtension: type)?.isDynamic == false {
+            title = (title as NSString).deletingPathExtension
+        } else {
+            type = UTType(mimeType: mediaType)?.preferredFilenameExtension ?? ""
+        }
+        title = String(title.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).prefix(60))
+        if title.isEmpty { title = isImage ? "图片" : "附件" }
+        return type.isEmpty ? title : "\(title).\(type)"
     }
 }
 
@@ -186,25 +252,21 @@ public extension Message {
     func mmsInfo(now: Date) -> String {
         guard kind == "mms", !isDownloadedMMS else { return "" }
         var info: [String] = []
-        let subject = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !subject.isEmpty { info.append("主题：\(subject)") }
-        if let size = mmsSize, size > 0 {
-            let label = size.formatted(.byteCount(style: .binary, allowedUnits: .all).locale(Locale(identifier: "zh_CN")))
-            info.append(label.replacingOccurrences(of: "\u{a0}", with: " ").uppercased())
-        }
+        // Otherwise the bubble itself says it.
+        if mmsState == "failed", !mmsSubject.isEmpty { info.append("主题：\(mmsSubject)") }
+        if let size = mmsSize, size > 0 { info.append(sizeText(size)) }
         if let expiry = mmsExpiry {
             let date = Calendar(identifier: .gregorian).dateComponents([.month, .day], from: expiry)
             info.append(expiry <= now ? "已过期，可能下载不到" : "\(date.month!)月\(date.day!)日前可下载")
         }
-        switch mmsClass {
-        case "advertisement": info.append("运营商标为广告")
-        case "personal": info.append("运营商标为个人")
-        case "informational": info.append("运营商标为资讯")
-        case "auto": info.append("运营商标为自动消息")
-        default: break
-        }
         return info.joined(separator: " · ")
     }
+
+    /// Of a picture message that is still at the carrier; its body holds nothing else.
+    private var mmsSubject: String { body.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Whether its text is what was sent, and not this app's words about it.
+    var hasOwnText: Bool { isDownloadedMMS ? !mmsText.isEmpty : kind != "mms" && !binary && !body.isEmpty }
 
     var mmsText: String {
         guard isDownloadedMMS else { return "" }
@@ -229,26 +291,32 @@ public extension Message {
             return labels.isEmpty ? "彩信内容为空" : labels.joined(separator: " ")
         }
         if kind == "mms" {
-            if mmsState == "downloading" { return "彩信正在下载" }
             if mmsState == "failed" {
                 guard let mmsError, !mmsError.isEmpty else { return "彩信下载失败" }
                 return "彩信下载失败：\(mmsError)"
             }
-            return "彩信，点下面的按钮下载"
+            return mmsSubject.isEmpty ? "彩信" : "彩信：\(mmsSubject)"
         }
         if binary { return "这条内容显示不了" }
         return body
     }
 }
 
-public func links(in text: String) -> [URL] {
+/// Every web address in a text, with its place.
+public func webLinks(in text: String) -> [(range: Range<String.Index>, url: URL)] {
     guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return [] }
-    var seen: Set<URL> = []
-    return detector.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
-        guard let url = $0.url, let scheme = url.scheme?.lowercased(),
-              ["http", "https"].contains(scheme), seen.insert(url).inserted else { return nil }
-        return url
+    var found: [(range: Range<String.Index>, url: URL)] = []
+    for match in detector.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+        guard let url = match.url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let range = Range(match.range, in: text) else { continue }
+        found.append((range, url))
     }
+    return found
+}
+
+public func links(in text: String) -> [URL] {
+    var seen: Set<URL> = []
+    return webLinks(in: text).map { $0.url }.filter { seen.insert($0).inserted }
 }
 
 @MainActor @Observable public final class MessageDrafts {
@@ -257,10 +325,23 @@ public func links(in text: String) -> [URL] {
     public private(set) var sheet: Composer
     public var recipient = ""
     public var cardID: String?
+    /// The system's contact list gives the name of whoever is picked there, without access to the contacts.
+    private var picked: (number: String, name: String)?
 
     public init(_ library: Library) {
         self.library = library
         sheet = Composer(library)
+    }
+
+    public func pick(_ number: String, name: String) {
+        recipient = number
+        picked = (number, name)
+    }
+
+    /// Nil once the number is another one.
+    public var pickedName: String? {
+        guard let picked, picked.number == recipient, !picked.name.isEmpty else { return nil }
+        return picked.name
     }
 
     public func thread(_ id: Conversation.ID) -> Composer {
@@ -273,6 +354,7 @@ public func links(in text: String) -> [URL] {
     public func clearSheet() {
         recipient = ""
         cardID = nil
+        picked = nil
         sheet = Composer(library)
     }
 

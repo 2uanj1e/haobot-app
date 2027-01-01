@@ -48,6 +48,18 @@ extension Color {
     }
 }
 
+extension CardState.Tone {
+    /// For the words that say how the card is.
+    var color: Color {
+        switch self {
+        case .warning: .warningOrange
+        case .bad: .red
+        case .off: .secondary
+        case .good: .green
+        }
+    }
+}
+
 /// The card's number on a coloured disc.
 struct CardDot: View {
     let tag: CardTag

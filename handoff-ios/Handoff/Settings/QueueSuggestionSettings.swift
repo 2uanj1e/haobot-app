@@ -1,4 +1,3 @@
-import FoundationModels
 import SwiftUI
 
 enum QueuePreferences {
@@ -19,45 +18,41 @@ struct QueueSuggestionSettings: View {
         List {
             if #available(iOS 26, *) {
                 Section {
-                    Toggle("本机识别电话提示", isOn: $enabled)
+                    Toggle("排队时问我要不要 AI 帮我等", isOn: $enabled)
                         .accessibilityIdentifier("settings.localQueue")
                 } footer: {
-                    Text("外呼接通且通话页在前台时，iPhone 在本机识别排队话术和持续的等待音乐，仅提示你是否开启。不会为此调用千问或保存转写。")
+                    Text("通话页开着时才听。只在这台 iPhone 上识别，不上传也不保存")
                 }
                 if enabled {
                     Section {
                         Toggle("遇到语音信箱继续重拨", isOn: $voicemail)
                             .accessibilityIdentifier("settings.localVoicemail")
                     } footer: {
-                        Text("自动重拨接通后，请保持通话页打开。前 20 秒内识别到明确的语音信箱播报会自动挂断再拨。没有本机语音资源时，仍会比对已知的标准信箱播报。红色挂断键始终停止。")
+                        Text("自动重拨接通后，20 秒内听到信箱播报就挂断再拨")
                     }
                     QueueLanguageSettings(language: $language)
                 }
             } else {
                 Section {
-                    Text("本机排队提示需要 iOS 26 或更高版本。")
+                    Text("iOS 26 起才能听出在排队").foregroundStyle(.secondary)
                 }
             }
             Section {
                 Toggle("接通后请客服稍等", isOn: $speak)
                     .accessibilityIdentifier("settings.queueGreeting")
-                if speak {
-                    Text("您好，我是机主的电话助手，正在通知本人接听，请稍等一下。")
-                        .foregroundStyle(.secondary)
-                }
+                // A row of its own: with the largest text it would push the switch off the screen.
+                Text("听到真人就放一次：「您好，我是机主的电话助手，正在通知本人接听，请稍等一下。」")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .listRowSeparator(.hidden, edges: .top)
             } header: {
                 Text("AI 帮我等")
             } footer: {
-                Text("默认关闭。下次从这台 iPhone 开启排队后，明确识别到人工客服时只播放一次固定问候，接手即停。不会代办业务。")
-            }
-            Section("手动开启") {
-                Text("通话中点「更多」也能找到「AI 帮我等」。只有主动开启后，才将对方的声音交给千问识别，可能产生费用。开启前听到的明确按键要求由你确认。")
-                Text("提醒接手时可以查看和回听刚才的开场白。内容只在通话期间临时保留，通知不显示原话。")
-                    .foregroundStyle(.secondary)
+                Text("通话中点「更多」开启。对方的声音会传给阿里云百炼识别，可能收费；听到的内容只在通话期间保留")
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("排队提示")
+        .navigationTitle("排队和重拨")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -72,41 +67,33 @@ private struct QueueLanguageSettings: View {
 
     var body: some View {
         Section {
-            Picker("语音识别语言", selection: $language) {
+            Picker("对方说", selection: $language) {
                 Text("普通话").tag("zh-CN")
                 Text("英语").tag("en-US")
             }
+            .pickerStyle(.segmented)
             .disabled(installing)
             if installing {
                 HStack { ProgressView(); Text("正在下载语音资源") }
             } else {
                 switch status {
-                case .installed:
-                    Label("本机语音资源已就绪", systemImage: "checkmark.circle")
-                        .foregroundStyle(.secondary)
+                case .installed, nil:
+                    EmptyView()
                 case .downloadable:
-                    Button("下载本机语音资源") { install() }
+                    Button("下载语音资源") { install() }
                 case .downloading:
-                    Label("系统正在下载语音资源", systemImage: "arrow.down.circle")
+                    HStack { ProgressView(); Text("正在下载语音资源") }
                 case .unsupported:
-                    Text("此设备暂不支持该语言的转写。排队请从「更多」手动开启。").foregroundStyle(.secondary)
-                case nil:
-                    ProgressView("正在检查语音资源")
+                    Text("这台 iPhone 听不懂这种语言。排队时点「更多」，选「AI 帮我等」").foregroundStyle(.secondary)
                 }
             }
             if failed {
-                Text("下载未完成，请稍后重试。").foregroundStyle(.secondary)
+                Text("没下载完，等一会儿再试").foregroundStyle(.secondary)
             }
+        } header: {
+            Text("对方说的语言")
         } footer: {
-            if status == .installed {
-                if SystemLanguageModel.default.availability == .available && SystemLanguageModel.default.supportsLocale(Locale(identifier: language)) {
-                    Text("遇到不明确的客服话术，Apple Intelligence 会在本机辅助判断。")
-                } else {
-                    Text("Apple Intelligence 当前不可用，仅根据明确的排队用语提示。")
-                }
-            } else {
-                Text("语音资源用于本机识别排队和更多信箱话术。缺少资源时仍可检测等待音乐，通话中不会自动下载。")
-            }
+            if status == .downloadable { Text("不下载的话，排队时只能听出等待音乐") }
         }
         .task(id: language + (phase == .active ? ".active" : ".inactive")) {
             guard phase == .active else { return }

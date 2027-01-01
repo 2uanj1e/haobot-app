@@ -46,9 +46,9 @@ extension StubServer {
     server.reply(403, #"{"error":"不行"}"#)
     await expectError(.rejected("不行"))
     server.reply(503, "no response")
-    await expectError(.rejected("家里的号小助出错了（503）"))
+    await expectError(.rejected("家里的号码托管出错了（503）"))
     server.reply(500, #"{"error":""}"#)
-    await expectError(.rejected("家里的号小助出错了（500）"))
+    await expectError(.rejected("家里的号码托管出错了（500）"))
     for code: URLError.Code in [.notConnectedToInternet, .cannotConnectToHost] {
         server.fail(code)
         await expectError(.unreachable)
@@ -145,7 +145,7 @@ private func requestBody(_ request: URLRequest) throws -> Data {
                                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid] {
         #expect(APIError.transport(code, bytesSent: 0) == .untrusted)
     }
-    #expect(operationErrorText(APIError.untrusted) == "家里的证书没通过检查，没有连")
+    #expect(operationErrorText(APIError.untrusted) == "家里的证书过期或不受信任，没有连")
 }
 
 private func milliseconds(_ date: Date = .now) -> Int64 { Int64(date.timeIntervalSince1970 * 1000) }

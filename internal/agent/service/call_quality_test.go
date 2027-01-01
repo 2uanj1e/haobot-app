@@ -222,7 +222,7 @@ func (stuckPort) Close() error { return nil }
 func TestStuckModemIsNotThePhone(t *testing.T) {
 	b := &audioBridge{
 		rate: pcm.Narrow, frame: audioFrame, port: newPacedPort(stuckPort{}, audioFrame),
-		done: make(chan struct{}), up: make(chan []byte, 10), phone: quality.Meter{Limits: quality.AMR},
+		done: make(chan struct{}), phone: quality.Meter{Limits: quality.AMR},
 	}
 	s := &Service{audio: b, hub: NewHub()}
 	a := &AudioStream{svc: s}

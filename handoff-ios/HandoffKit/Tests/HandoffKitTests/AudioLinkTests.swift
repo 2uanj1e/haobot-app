@@ -79,6 +79,20 @@ private final class Dialer: Sendable {
         }
     }
 
+    /// With a headset iOS hands over up to 400 ms of the microphone at once.
+    @Test func sendsALumpWhole() async throws {
+        let dialer = Dialer(), socket = TestSocket()
+        let link = AudioLink(connect: dialer.connect, retry: [])
+        defer { link.stop() }
+        link.start { _ in }
+        dialer.succeed(socket)
+        try await waitUntil { link.state == .open }
+        let lump = (0..<20).map { Data([$0]) }
+        for frame in lump { link.send(frame) }
+        try await waitUntil { socket.sent.withLock { $0.count } >= lump.count }
+        #expect(socket.sent.withLock { $0 } == lump)
+    }
+
     @Test func sendWhileDownIsDropped() async throws {
         let dialer = Dialer(), first = TestSocket(), next = TestSocket()
         let link = AudioLink(connect: dialer.connect, retry: [.zero])

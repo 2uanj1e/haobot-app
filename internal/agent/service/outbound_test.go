@@ -253,7 +253,7 @@ func TestQueueAudioAndTakeover(t *testing.T) {
 		}
 		l.Write(voice)
 		s.audioMu.Lock()
-		buffered := len(s.audio.up)
+		buffered := len(s.audio.up.waiting)
 		s.audioMu.Unlock()
 		if buffered != 0 {
 			t.Fatal("mic opened before explicit takeover")
@@ -266,7 +266,7 @@ func TestQueueAudioAndTakeover(t *testing.T) {
 		}
 		l.Write(voice)
 		s.audioMu.Lock()
-		buffered = len(s.audio.up)
+		buffered = len(s.audio.up.waiting)
 		s.audioMu.Unlock()
 		if buffered != 1 {
 			t.Fatal("manual control did not return")

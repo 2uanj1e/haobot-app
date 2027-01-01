@@ -28,10 +28,19 @@ func (s *Service) attachLocked(a CallTarget, speak bool, best int) *AudioStream 
 	}
 	s.listeners[l] = true
 	if speak {
-		s.speaker = l
+		s.speakLocked(l)
 	}
 	s.publishListeners()
 	return l
+}
+
+// speakLocked gives the microphone to l, or to nobody. What the one before had
+// said and is not sent yet never is.
+func (s *Service) speakLocked(l *AudioStream) {
+	if s.speaker != l && s.audio != nil {
+		s.audio.up.clear()
+	}
+	s.speaker = l
 }
 
 func (s *Service) publishListeners() {
@@ -48,7 +57,7 @@ func (s *Service) removeListenerLocked(l *AudioStream, replacing bool) {
 	}
 	delete(s.listeners, l)
 	if s.speaker == l {
-		s.speaker = nil
+		s.speakLocked(nil)
 		if s.audio != nil {
 			// Never resume an automated utterance after losing its owner.
 			if !replacing {
@@ -56,14 +65,6 @@ func (s *Service) removeListenerLocked(l *AudioStream, replacing bool) {
 				if q := s.audio.queue; q != nil {
 					q.cancel()
 				}
-			}
-			for {
-				select {
-				case <-s.audio.up:
-					continue
-				default:
-				}
-				break
 			}
 		}
 	}
@@ -104,7 +105,7 @@ func (s *Service) publishMedia(c CallInfo) {
 			if !c.Owner.sameOwner(l.target) {
 				s.dropLocked(l)
 			} else if s.ai == nil {
-				s.speaker = l
+				s.speakLocked(l)
 			}
 		}
 	}
@@ -242,10 +243,10 @@ func (s *Service) takeover(ctx context.Context) error {
 		t.byAI = false
 		t.info.Owner = a
 		s.media = t.info
-		s.speaker = nil
+		s.speakLocked(nil)
 		for l := range s.listeners {
 			if a.sameOwner(l.target) {
-				s.speaker = l
+				s.speakLocked(l)
 			} else {
 				s.dropLocked(l)
 			}

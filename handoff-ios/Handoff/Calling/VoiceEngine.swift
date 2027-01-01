@@ -9,6 +9,7 @@ import UIKit
 private extension AVAudioSessionRouteDescription {
     // Log port types only. Port names and UIDs can identify the owner or device.
     var outputTypes: String { outputs.map(\.portType.rawValue).joined(separator: ",") }
+    var inputTypes: String { inputs.map(\.portType.rawValue).joined(separator: ",") }
 
     var callOutput: SpeakerRoute.Output {
         guard outputs.count == 1 else { return .accessory }
@@ -74,18 +75,28 @@ private nonisolated final class Playout: Sendable {
 // Construct both callbacks outside MainActor. Each tap owns its own converter
 // and bounded stream, so muting drops any partial packet and queued samples.
 private nonisolated final class Capture: Sendable {
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "app.phonehandoff.ios", category: "audio")
+
     let encoder: FrameEncoder
-    let packets = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(10))
+    let packets = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(AudioLink.backlog))
+    private let largest = Mutex<AVAudioFrameCount>(0)
 
     init(rate: Double, call: PCM.Rate) { encoder = FrameEncoder(input: rate, rate: call) }
 
     func install(on input: AVAudioInputNode, format: AVAudioFormat) {
-        input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate / 50), format: format) { [self] buffer, _ in
+        // 100 ms is the least a tap can be asked for. With a headset it may still give more.
+        input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate / 10), format: format) { [self] buffer, _ in
             consume(buffer)
         }
     }
 
     func consume(_ buffer: AVAudioPCMBuffer) {
+        let count = buffer.frameLength
+        let larger = largest.withLock { largest in
+            defer { largest = max(largest, count) }
+            return count > largest
+        }
+        if larger { Self.log.notice("microphone buffer frames=\(count) rate=\(buffer.format.sampleRate)") }
         for frame in encoder.frames(PCM.microphoneChannel(buffer)) { packets.continuation.yield(frame) }
     }
 }
@@ -482,6 +493,9 @@ private nonisolated final class Capture: Sendable {
             Self.log.error("engine invalid input id=\(id) processing=\(processing) \(formats, privacy: .public)")
             throw APIError.badData
         }
+        let microphone = AVAudioSession.sharedInstance().currentRoute.inputTypes
+        let formats = "hardware=\(hardware.channelRate) tap=\(format.channelRate)"
+        Self.log.notice("microphone tap id=\(id) input=\(microphone, privacy: .public) \(formats, privacy: .public)")
         let capture = Capture(rate: format.sampleRate, call: callRate)
         self.capture = capture
         capture.install(on: input, format: format)

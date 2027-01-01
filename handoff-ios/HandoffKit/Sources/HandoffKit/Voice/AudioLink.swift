@@ -133,6 +133,10 @@ private final class LiveAudioSocket: AudioSocket {
 
     private let connect: @Sendable () async throws -> any AudioSocket
     public nonisolated static let retrySchedule: [Duration] = [1, 2, 3, 4, 5, 5, 5, 5].map { .seconds($0) }
+    /// How many frames of the microphone may wait to be sent: two lots of the 400 ms
+    /// that iOS may hand over at once. The gateway keeps fewer, so what comes too
+    /// late is left out there, where it counts.
+    public nonisolated static let backlog = 40
     private let retry: [Duration]
     private let silence: Duration
     private let grace: Duration
@@ -304,7 +308,7 @@ private final class LiveAudioSocket: AudioSocket {
             }
         }
         // One bounded writer preserves frame order. Each connection gets a fresh queue.
-        let (frames, outbound) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(10))
+        let (frames, outbound) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(Self.backlog))
         self.outbound = outbound
         writer = Task {
             do {

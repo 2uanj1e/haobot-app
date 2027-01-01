@@ -437,7 +437,7 @@ func (s *Service) startAssistant(ctx context.Context, t *trackedCall) {
 	}
 	s.audioMu.Lock()
 	s.ai = c
-	s.speaker = nil
+	s.speakLocked(nil)
 	if s.audio != nil {
 		s.audio.byAI = true
 	}

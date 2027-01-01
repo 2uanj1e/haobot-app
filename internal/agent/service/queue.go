@@ -143,12 +143,7 @@ func (s *Service) ConfigureQueue(ctx context.Context, enable bool, options Queue
 		b.queue = q
 		// Discard buffered speech as well as blocking new writes. The
 		// microphone must not play old samples when the caller returns.
-		for len(b.up) > 0 {
-			select {
-			case <-b.up:
-			default:
-			}
-		}
+		b.up.clear()
 		s.audioMu.Unlock()
 		t.queue = q
 		info := &QueueInfo{State: "starting", Greeting: "off"}

@@ -615,7 +615,7 @@ def controls(part, sim, launcher, gateway_pid, appearance, paste, variant=None):
                         check_rules(self.path)
                 elif part == "behaviour" and self.path == "/history-ringing":
                     until("History did not show the new ringing call.", 5, lambda: any(
-                        c.get("name") == "老王" and c["status"] == "ringing" for c in admin("/api/calls")["items"]
+                        c["number"] == "13900000005" and c["status"] == "ringing" for c in admin("/api/calls")["items"]
                     ))
                 elif part == "offline" and self.path in ("/appearance-light", "/appearance-dark"):
                     appearance.set(self.path.removeprefix("/appearance-"))

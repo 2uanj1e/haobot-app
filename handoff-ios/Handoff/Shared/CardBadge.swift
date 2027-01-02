@@ -113,7 +113,7 @@ struct CardName: View {
     }
 }
 
-/// Says which card each number on the avatars stands for.
+/// Says which card each number on the avatars stands for, above the rows of a list.
 struct CardLegend: View {
     let tags: [CardTag]
 
@@ -127,6 +127,8 @@ struct CardLegend: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("card.legend")
+        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 8, trailing: 16))
+        .listRowSeparator(.hidden)
     }
 
     private var names: some View {

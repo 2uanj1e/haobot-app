@@ -292,12 +292,12 @@ nonisolated final class BehaviourWalk: WalkCase {
             }
             try wait("Opening call history did not clear the existing badge.") { !hasBadge() }
             try tab("首页")
-            try modem("call", ["from": "13900000004"])
+            try modem("call", ["from": "13900000005"]) // no other test leaves a missed call from here
             do {
                 // The button first: until it is there, the name may be found in
                 // the banner on its way out, whose place fails the hit test.
                 try see(button("接听"), "the ringing call's answer button", seconds: 12)
-                try see(app.staticTexts["老王"].firstMatch, "the caller on the full-screen incoming call")
+                try see(app.staticTexts["139 0000 0005"].firstMatch, "the caller on the full-screen incoming call")
                 try control("history-ringing")
             } catch {
                 try? modem("hangup")
@@ -305,14 +305,15 @@ nonisolated final class BehaviourWalk: WalkCase {
             }
             let deadline = now + 5
             try modem("hangup")
-            let callback = row("老王", "未接") // no length if it rang for less than a second
+            let callback = row("139 0000 0005", "未接") // no length if it rang for less than a second
             try eventually("The missed call and its badge did not reach 待回电 within 5 s.", until: deadline) {
-                visible(callback) && label("待回电").exists && hasBadge()
+                callback.exists && label("待回电").exists && hasBadge()
             }
+            // A hit test fails while the call page still covers the row on its way out.
+            try settlePage()
+            try see(callback, "the missed call in 待回电")
             try tab("通话")
-            try eventually("The missed call did not appear in 通话 within 5 s.", until: deadline) {
-                visible(row("老王", "未接"))
-            }
+            try see(row("139 0000 0005", "未接"), "the missed call in 通话")
             try wait("Opening 通话 did not clear the new missed call badge.") { !hasBadge() }
         }
     }

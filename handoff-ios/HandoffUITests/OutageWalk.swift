@@ -61,6 +61,20 @@ nonisolated final class OutageWalk: WalkCase {
         try control("appearance-light")
         app.launch()
         try see(label(bannerText), "the offline banner after returning to light mode", seconds: 15)
+        visit("offline-lists") {
+            var places: [[CGRect]] = []
+            for name in ["短信", "通话"] {
+                try tab(name)
+                let banner = try see(app.staticTexts[bannerText].firstMatch, "the banner on " + name)
+                try settlePage()
+                places.append(try [frame(of: banner, named: "the banner")] + rowPlaces)
+            }
+            XCTAssertGreaterThan(min(places[0].count, places[1].count), 4)
+            for (index, (message, call)) in zip(places[0], places[1]).enumerated() {
+                XCTAssertEqual(message.minY, call.minY, accuracy: 0.5, "Offline, place \(index) moves from tab to tab.")
+                XCTAssertEqual(message.height, call.height, accuracy: 0.5, "Offline, place \(index) changes its height.")
+            }
+        }
         visit("offline-copy") {
             try tab("短信")
             try see(row("384921"), "the cached bank code")

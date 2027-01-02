@@ -5,6 +5,8 @@ struct CallsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// As high as the search field of iOS 26 and later, which stands in this place on the page of messages.
+    @ScaledMetric(relativeTo: .body) private var filterHeight: CGFloat = 44
     @State private var kind: CallKind = .all
     @State private var deletion: CallRecord?
     let library: Library
@@ -38,6 +40,13 @@ struct CallsView: View {
             Text(call.hasRecording ? "录音也会删掉，删除后找不回来" : "删除后找不回来")
         }
         .modifier(PageFeedback())
+        .modifier(FilterBar {
+            if !typeSize.isAccessibilitySize {
+                filterPicker.pickerStyle(.segmented)
+                    .frame(height: filterHeight)
+                    .padding(EdgeInsets(top: 0, leading: 16, bottom: 10, trailing: 16))
+            }
+        })
     }
 
     private var filterPicker: some View {
@@ -50,38 +59,20 @@ struct CallsView: View {
 
     private func callList(_ rows: [CallRecord], now: Date) -> some View {
         List {
-            Group {
-                if typeSize.isAccessibilitySize {
-                    filterPicker.pickerStyle(.inline).labelsHidden()
-                } else {
-                    filterPicker.pickerStyle(.segmented)
-                }
+            if typeSize.isAccessibilitySize {
+                filterPicker.pickerStyle(.inline).labelsHidden().listRowSeparator(.hidden)
             }
-            .listRowSeparator(.hidden)
             let tags = library.cardTags
             if !tags.isEmpty && !rows.isEmpty {
                 CardLegend(tags: tags)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 8, trailing: 16))
-                    .listRowSeparator(.hidden)
             }
-            if rows.isEmpty {
-                Group {
-                    if model.waitingForFirstSync && library.calls.isEmpty {
-                        ProgressView().frame(maxWidth: .infinity)
-                    } else if model.isOffline && library.calls.isEmpty {
-                        ContentUnavailableView("连上家里才能看到通话记录", systemImage: "phone")
-                    } else {
-                        ContentUnavailableView(emptyTitle, systemImage: "phone")
-                    }
-                }
-                .allowsHitTesting(false)
-                .listRowSeparator(.hidden)
+            if rows.isEmpty && typeSize.isAccessibilitySize {
+                nothing.listRowSeparator(.hidden)
             }
             ForEach(rows) { call in
                 CallHistoryRow(call: call, now: now, name: model.names.name(call.number, server: call.name),
                                card: library.cardTag(for: call.deviceId))
-                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 11, trailing: 16))
-                    .alignmentGuide(.listRowSeparatorLeading) { _ in 58 }
+                    .recordRowInsets(first: call.id == rows.first?.id)
                     .contextMenu {
                         if let number = dialNumber(from: call.number) {
                             Button("回拨") { model.dial(number, cardID: call.deviceId) }
@@ -102,7 +93,23 @@ struct CallsView: View {
             }
         }
         .listStyle(.plain)
+        // Another choice starts at its newest call. In the largest text the choice is itself a row, which keeps its place.
+        .id(typeSize.isAccessibilitySize ? .all : kind)
+        .overlay { if rows.isEmpty && !typeSize.isAccessibilitySize { nothing } }
         .refreshable { await model.refresh { try await library.sync(.calls) } }
+    }
+
+    private var nothing: some View {
+        Group {
+            if model.waitingForFirstSync && library.calls.isEmpty {
+                ProgressView().frame(maxWidth: .infinity)
+            } else if model.isOffline && library.calls.isEmpty {
+                ContentUnavailableView("连上家里才能看到通话记录", systemImage: "phone")
+            } else {
+                ContentUnavailableView(emptyTitle, systemImage: "phone")
+            }
+        }
+        .allowsHitTesting(false)
     }
 
     private var isVisible: Bool {
@@ -114,6 +121,20 @@ struct CallsView: View {
         case .all: "没有通话记录"
         case .missed: "没有未接来电"
         case .assistant: "AI 还没接过电话"
+        }
+    }
+}
+
+/// Keeps the filter where the system puts a page's search field: under the title and above the offline banner.
+private struct FilterBar<Filter: View>: ViewModifier {
+    @ViewBuilder let filter: Filter
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            // A bar of its own gets a hard line under it; a search field does not.
+            content.scrollEdgeEffectStyle(.soft, for: .top).safeAreaBar(edge: .top, spacing: 0) { filter }
+        } else {
+            content.safeAreaInset(edge: .top, spacing: 0) { filter.background(Color(uiColor: .systemBackground)) }
         }
     }
 }
@@ -130,43 +151,19 @@ private struct CallHistoryRow: View {
         let time = timeText(call.startedAt, now: now)
         let line = call.line
         let sound = showsSound ? call.sound : nil
-        let header = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
-            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
         NavigationLink(value: call.id) {
-            HStack(alignment: typeSize.isAccessibilitySize ? .firstLine : .center, spacing: 12) {
-                AvatarView(name: name, path: call.avatar)
-                    .cardCorner(card)
-                VStack(alignment: .leading, spacing: 2) {
-                    header {
-                        header {
-                            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                                if call.direction == "out" {
-                                    Image(systemName: "phone.arrow.up.right")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text(verbatim: name)
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(call.status == "missed" ? Color.red : .primary)
-                                    .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
-                                    .marksFirstLine()
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(time)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
-                    }
-                    if !line.isEmpty {
+            RecordRow(name: name, avatar: call.avatar, card: card, time: time,
+                      nameColor: call.status == "missed" ? .red : .primary) {
+                if !line.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        if call.direction == "out" { Image(systemName: "phone.arrow.up.right") }
                         Text(verbatim: line)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : (sound == nil ? 2 : 1))
                     }
-                    if let sound { CallSound(text: sound) }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
                 }
+                if let sound { CallSound(text: sound) }
             }
         }
         .navigationLinkIndicatorVisibility(.hidden)

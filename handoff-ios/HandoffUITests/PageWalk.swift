@@ -465,6 +465,95 @@ nonisolated final class PageWalk: WalkCase {}
         }
     }
 
+    /// From one tab to the other only the contents change: both lists put every row in the same place.
+    func test42ListsLineUp() throws {
+        try prepare()
+        try connected()
+        // The largest text runs on for as many lines as it needs, so there the rows cannot match.
+        guard environment("WALK_PART") != "large" else { return }
+        let page = app.launchArguments
+        for (size, name) in [("L", "lists"), ("XS", "lists-small"), ("XXXL", "lists-big")] {
+            visit(name) {
+                app.launchArguments = page + ["-showsCallSound", "YES",
+                                              "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategory" + size]
+                app.launch()
+                try tab("短信")
+                try see(row("702618"), "the seeded railway code")
+                try shot(name + "-messages")
+                let messages = rowPlaces
+                let field = try frame(of: search, named: "the search field")
+                try tab("通话")
+                try see(row("未接，响了"), "the seeded missed call")
+                try shot(name + "-calls")
+                let calls = rowPlaces
+                let filter = try frame(of: app.segmentedControls.firstMatch, named: "the filter")
+                print("WALK-LISTS \(size) messages=\(messages) calls=\(calls) search=\(field) filter=\(filter)")
+                XCTAssertEqual(filter.midY, field.midY, accuracy: 1, "The filter is not where the search field is, size \(size).")
+                XCTAssertGreaterThan(min(messages.count, calls.count), 4)
+                for (index, (message, call)) in zip(messages, calls).enumerated() {
+                    XCTAssertEqual(message.minY, call.minY, accuracy: 0.5, "Row \(index) moves from tab to tab, size \(size).")
+                    XCTAssertEqual(message.height, call.height, accuracy: 0.5, "Row \(index) changes its height, size \(size).")
+                }
+            }
+        }
+    }
+
+    /// A filter chosen far down the list shows its newest conversation, not the middle of what is left.
+    func test43FilterStartsAtTop() throws {
+        try prepare()
+        try connected()
+        guard ["light", "dark"].contains(environment("WALK_PART")) else { return } // needs two cards
+        visit("filter-from-below") {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"]
+            app.launch()
+            try tab("短信")
+            let newest = row("招商银行")
+            try see(newest, "the newest conversation")
+            for _ in 0..<2 { swipe(up: true) }
+            try wait("The list of messages did not scroll.") {
+                (newest.current?.frame.minY ?? -1) < (search.current?.frame.minY ?? 0)
+            }
+            try tap("筛选")
+            try tap("主号")
+            try wait("The filtered list does not start at its newest conversation.") {
+                (newest.current?.frame.minY ?? -1) > (search.current?.frame.maxY ?? .infinity)
+            }
+            try shot("filter-from-below")
+        }
+    }
+
+    /// Runs last: it deletes the missed call.
+    func test44EmptyListsLineUp() throws {
+        try prepare()
+        try connected()
+        guard environment("WALK_PART") != "large" else { return }
+        visit("lists-empty") {
+            try tab("短信")
+            let read = button("全部已读")
+            if read.exists {
+                try tap(read, "mark all as read")
+                let confirm = app.alerts.buttons["全部已读"].firstMatch
+                if confirm.waitForExistence(timeout: 1) { try tap(confirm, "the confirmation") }
+                try wait("The button that marks all as read stayed.") { !read.exists }
+            }
+            try tap("筛选")
+            try tap("未读")
+            let noMessages = try see(app.staticTexts["没有未读短信"].firstMatch, "the empty list of messages")
+            try shot("lists-empty-messages")
+            let message = try frame(of: noMessages, named: "the text of the empty messages")
+            try tab("通话")
+            try tap("未接")
+            let missed = row("未接，响了")
+            try see(missed, "the seeded missed call").swipeLeft()
+            try tap("删除")
+            try tap(app.alerts.buttons["删除"].firstMatch, "the deletion")
+            try wait("The missed call was not deleted.", seconds: 15) { !missed.exists }
+            let noCalls = try see(app.staticTexts["没有未接来电"].firstMatch, "the empty list of calls")
+            try shot("lists-empty-calls")
+            let call = try frame(of: noCalls, named: "the text of the empty calls")
+            XCTAssertEqual(message.midY, call.midY, accuracy: 0.5, "The text of an empty list moves from tab to tab.")
+        }
+    }
 }
 
 @MainActor private extension PageWalk {

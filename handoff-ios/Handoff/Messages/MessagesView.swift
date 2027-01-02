@@ -102,8 +102,6 @@ struct MessagesView: View {
             let tags = library.cardTags
             if !tags.isEmpty && !rows.isEmpty && model.messageFilter.cardID == nil {
                 CardLegend(tags: tags)
-                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 8, trailing: 16))
-                    .listRowSeparator(.hidden)
             }
             ForEach(rows) { row in
                 TimelineView(.everyMinute) { clock in
@@ -111,8 +109,7 @@ struct MessagesView: View {
                                     card: library.cardTag(for: row.cardID),
                                     route: MessageRoute(conversation: row.id, message: model.messageFilter.search.isEmpty ? nil : row.last.id))
                 }
-                    .listRowInsets(EdgeInsets(top: 10, leading: 9, bottom: 11, trailing: 16))
-                    .alignmentGuide(.listRowSeparatorLeading) { _ in 75 }
+                    .recordRowInsets(first: row.id == rows.first?.id)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if !model.isOffline {
                             Button("删除") {
@@ -133,6 +130,8 @@ struct MessagesView: View {
             }
         }
         .listStyle(.plain)
+        // Another choice starts at its newest conversation.
+        .id([model.messageFilter.cardID, model.messageFilter.category, model.messageFilter.unreadOnly ? "" : nil])
         .overlay {
             if rows.isEmpty {
                 Group {
@@ -253,42 +252,36 @@ private struct ConversationRow: View {
         let category = row.category.isEmpty ? nil : row.category
         let preview = (message.direction == "out" ? "你：" : "") + message.displayBody
         let failed = message.direction == "out" && message.status == "failed"
-        let headerLayout = typeSize.isAccessibilitySize
+        let large = typeSize.isAccessibilitySize
+        let previewLayout = large
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+        let previewLine = previewLayout {
+            if let category, promotionCategories.contains(category) { CategoryBadge(category: category) }
+            previewText(preview, failed: failed)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(large ? nil : (code == nil ? 2 : 1))
+        }
         NavigationLink(value: route) {
-            HStack(alignment: typeSize.isAccessibilitySize ? .firstLine : .center, spacing: 12) {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(row.unread > 0 ? Color.accentColor : .clear)
-                        .frame(width: 10, height: 10)
-                    AvatarView(name: name, path: message.avatar)
-                        .cardCorner(card)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    headerLayout {
-                        headerLayout {
-                            Text(verbatim: name)
+            RecordRow(name: name, avatar: message.avatar, card: card, time: time, isUnread: row.unread > 0) {
+                if let code, large {
+                    CodeRow(code: code) { Task { await model.copy(message) } }
+                    previewLine
+                } else if let code {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(codeText(code))
                                 .font(.body.weight(.semibold))
-                                .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
-                                .marksFirstLine()
+                                .monospacedDigit()
+                                .lineLimit(1)
+                            previewLine
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(time)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: true, vertical: false)
+                        CopyCodeButton { Task { await model.copy(message) } }
                     }
-                    if let code {
-                        CodeRow(code: code) { Task { await model.copy(message) } }
-                    }
-                    headerLayout {
-                        if let category, promotionCategories.contains(category) { CategoryBadge(category: category) }
-                        previewText(preview, failed: failed)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(typeSize.isAccessibilitySize ? nil : (code == nil ? 2 : 1))
-                    }
+                } else {
+                    previewLine
                 }
             }
         }
@@ -302,6 +295,8 @@ private struct ConversationRow: View {
                 }
                 if code != nil {
                     CopyCodeButton { Task { await model.copy(message) } }
+                        // Where the one on screen is.
+                        .frame(maxHeight: large ? nil : .infinity, alignment: .bottom)
                 }
             }
         }

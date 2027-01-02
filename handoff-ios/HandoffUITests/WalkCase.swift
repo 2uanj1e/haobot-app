@@ -163,6 +163,12 @@ nonisolated class WalkCase: XCTestCase {
 
     var firstConversation: XCUIElement { list.cells.element(boundBy: rowsAboveConversations) }
 
+    /// The rows above the tab bar, the legend included.
+    var rowPlaces: [CGRect] {
+        let bottom = tabControlsTop
+        return list.cells.allElementsBoundByIndex.compactMap { $0.current?.frame }.filter { !$0.isEmpty && $0.maxY < bottom }
+    }
+
     func onScreen(_ e: XCUIElement) -> Bool {
         guard let frame = e.current?.frame else { return false }
         return !frame.isEmpty && frame.intersects(app.frame)
